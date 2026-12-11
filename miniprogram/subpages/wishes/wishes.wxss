@@ -1,0 +1,73 @@
+.wishes { min-height: 100vh; background: var(--c-bg); color: var(--c-text); }
+.wishes__body { padding: 20rpx 30rpx calc(42rpx + env(safe-area-inset-bottom)); }
+.wish-masthead, .wish-ticket, .wish-skeleton {
+  background: var(--c-surface);
+  border: 1px solid var(--c-divider);
+  border-radius: 22rpx;
+  box-shadow: var(--c-shadow);
+}
+.wish-masthead {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16rpx;
+  padding: 27rpx 24rpx;
+  background: linear-gradient(135deg, var(--c-surface-soft), var(--c-surface) 72%);
+}
+.wish-counts { font-size: 25rpx; line-height: 1.65; }
+.wish-number { font-size: 40rpx; line-height: 1; font-variant-numeric: tabular-nums; }
+button.wish-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 0 18rpx;
+  border: 0;
+  border-radius: 12rpx;
+  background: var(--c-surface);
+  color: var(--c-text);
+  font-size: 25rpx;
+  font-weight: 500;
+  line-height: 1.3;
+}
+button.wish-button::after { border: 0; }
+.wish-nav { display: flex; align-items: center; gap: 6rpx; }
+button.wish-nav__back { width: 44px; padding: 0; background: transparent; }
+.wish-nav__title { font-size: 33rpx; font-weight: 500; }
+button.wish-button--primary { flex: none; background: var(--c-accent-deep); color: var(--c-surface); }
+button.wish-button[disabled] { background: var(--c-surface-soft); color: var(--c-text); }
+.wish-filters { display: grid; grid-template-columns: repeat(3, minmax(44px, 1fr)); gap: 4px; margin: 18rpx 0 8rpx; }
+.wish-filters--categories { grid-template-columns: repeat(5, minmax(44px, 1fr)); margin: 0 0 20rpx; }
+.wish-filters--form { grid-template-columns: repeat(4, minmax(44px, 1fr)); margin: 0; }
+button.wish-filter { width: 100%; padding: 0; font-size: 24rpx; background: transparent; }
+button.wish-filter.is-active { background: var(--c-surface-soft); color: var(--c-text); box-shadow: inset 0 -2px var(--c-accent); }
+.wish-filters--categories button { border-radius: 999px; }
+.wish-ticket { margin-bottom: 20rpx; padding: 22rpx 23rpx 12rpx; }
+.wish-ticket--done { padding: 0; }
+.wish-ticket__face { min-height: 44px; padding: 22rpx 23rpx; }
+.wish-ticket__story { display: flex; align-items: flex-start; gap: 16rpx; }
+.wish-ticket__ring { box-sizing: border-box; flex: none; width: 24rpx; height: 24rpx; margin-top: 9rpx; border: 1px solid var(--c-accent); border-radius: 50%; }
+.wish-ticket__copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.wish-ticket__title { font-size: 34rpx; line-height: 1.32; }
+.wish-ticket__category { display: inline-block; margin-left: 12rpx; padding: 3rpx 10rpx; border-radius: 8rpx; background: var(--c-surface-soft); font-size: 21rpx; }
+.wish-ticket__note { display: block; margin-top: 8rpx; font-size: 25rpx; line-height: 1.55; white-space: pre-wrap; }
+.wish-ticket__cover { flex: none; width: 100rpx; height: 100rpx; border-radius: 8rpx; background: var(--c-surface-soft); }
+.wish-ticket__actions { display: flex; justify-content: space-between; gap: 10rpx; margin-top: 16rpx; border-top: 1px dashed var(--c-divider); }
+button.wish-button--action { color: var(--c-text); text-decoration: underline; text-underline-offset: 4rpx; }
+button.wish-button--more { width: 44px; min-height: 44px; padding: 0; font-size: 38rpx; }
+.wish-ticket--done { position: relative; }
+.wish-ticket__done-actions { position: absolute; top: 3rpx; right: 10rpx; }
+.wish-ticket__done-actions button.wish-button--more { background: transparent; color: var(--c-muted); }
+.wish-stamp { width: fit-content; margin: 0 44px 14rpx auto; padding: 4rpx 10rpx; border: 1px solid var(--c-accent); border-radius: 6rpx; color: var(--c-accent-deep); font-size: 22rpx; transform: rotate(-4deg); }
+.wish-form, .wish-menu { display: grid; gap: 14rpx; padding: 10rpx 0 18rpx; color: var(--c-text); font-size: 26rpx; }
+.wish-menu button, .wish-form .wish-button--primary { width: 100%; }
+.wish-input { box-sizing: border-box; width: 100%; min-height: 44px; padding: 14rpx; border: 1px solid var(--c-divider); border-radius: 10rpx; background: var(--c-surface-soft); color: var(--c-text); }
+.wish-input--note { height: 150rpx; }
+.wish-placeholder { color: var(--c-muted); }
+.wish-error { display: flex; align-items: center; justify-content: space-between; gap: 12rpx; margin-bottom: 16rpx; }
+.wish-skeleton { padding: 30rpx; margin-bottom: 20rpx; }
+.wish-skeleton view { width: 55%; height: 20rpx; margin-bottom: 16rpx; background: var(--c-surface-soft); border-radius: 8rpx; }
+.wish-skeleton view + view { width: 34%; margin-bottom: 0; }

@@ -1,43 +1,377 @@
+<template name="anniversary-fields">
+  <textarea class="add-panel__input" cursor-spacing="36" aria-label="纪念日名称" placeholder="名称，如：在一起" placeholder-class="u-placeholder" value="{{titleDraft}}" disabled="{{submitting}}" bindinput="onTitleInput" bindblur="onTitleBlur" maxlength="-1" auto-height />
+  <picker mode="date" value="{{dateDraft}}" aria-label="日期：{{dateDraft || '请选择'}}" disabled="{{submitting}}" bindchange="onPickDate">
+    <view class="add-panel__picker" hover-class="u-press">
+      <ui-icon name="calendar" size="30" color="muted" />
+      <text>日期</text>
+      <text class="add-panel__value">{{dateDraft || '请选择'}}</text>
+      <ui-icon name="chevron-right" size="28" color="muted" />
+    </view>
+  </picker>
+  <picker range="{{repeatOptions}}" value="{{yearlyDraft ? 0 : 1}}" aria-label="重复：{{yearlyDraft ? '每年' : '一次性'}}" disabled="{{submitting}}" bindchange="onPickRepeat">
+    <view class="add-panel__picker" hover-class="u-press">
+      <ui-icon name="refresh" size="30" color="muted" />
+      <text>重复</text>
+      <text class="add-panel__value">{{yearlyDraft ? '每年' : '一次性'}}</text>
+      <ui-icon name="chevron-right" size="28" color="muted" />
+    </view>
+  </picker>
+  <text wx:if="{{saveError}}" class="head__sub">{{saveError}}</text>
+</template>
+
+<template name="anniversary-edit-confirmation">
+  <view wx:if="{{savedDraftCleanup}}" class="item__actions item__actions--edit">
+    <button class="btn-action" hover-class="u-press" bindtap="onRetrySavedDraftCleanup">重试清除草稿</button>
+  </view>
+  <block wx:else>
+    <text wx:if="{{editNotice}}" class="head__sub">{{editNotice}}</text>
+    <text wx:elif="{{!editStorageRetry}}" class="head__sub">{{editPending === 'once' ? (editingMissing && listVerified ? '列表无法确认上次修改是否已保存。' : '上次修改结果待确认。') : '当前云端无法确认上次修改。'}}</text>
+    <view class="item__actions item__actions--edit">
+      <button wx:if="{{editStorageRetry}}" class="btn-action" hover-class="u-press" disabled="{{submitting}}" bindtap="onRetryEditStorage">重试保存草稿</button>
+      <button wx:elif="{{editPending === 'once'}}" class="btn-action" hover-class="u-press" disabled="{{submitting}}" bindtap="onConfirmEdit">确认上次修改</button>
+      <button wx:if="{{!editingMissing && !editStorageRetry}}" class="btn-action btn-action--ghost" hover-class="u-press" disabled="{{loading || submitting}}" bindtap="onRestartEdit">刷新后重新编辑</button>
+      <button class="btn-action btn-action--ghost" hover-class="u-press" disabled="{{submitting}}" bindtap="onCancelEdit">放弃草稿</button>
+    </view>
+  </block>
+</template>
+
+<template name="day-memory-neighbors">
+  <view wx:if="{{neighbors.length}}" class="item__actions day-memories__controls">
+    <button wx:for="{{neighbors}}" wx:for-item="neighbor" wx:key="id" class="btn-action btn-action--ghost" hover-class="u-press"
+      data-id="{{neighbor.id}}" data-date="{{neighbor.date}}" data-step="{{neighbor.step}}" data-revision="{{revision}}"
+      disabled="{{disabled}}"
+      aria-label="{{neighbor.step === -1 ? '上一个纪念日' : '下一个纪念日'}}：{{neighbor.title || '未命名'}}，查看 {{neighbor.date}} 的回忆"
+      bindtap="onShowNeighborDayMemories">{{neighbor.step === -1 ? '上一个纪念日' : '下一个纪念日'}}：{{neighbor.title || '未命名'}}</button>
+  </view>
+</template>
+
+<template name="day-memory-recovery">
+  <block wx:if="{{dayMemories.status === 'stale'}}">
+    <text class="head__sub">{{loading ? '正在核对这一天的回忆…' : (loadError ? '回忆尚未重新核对，请重试刷新。' : (dayMemories.timelineChanged ? '回忆已有更新，请重新查找。仍显示上次加载的内容。' : '回忆尚未重新核对。'))}}</text>
+    <view wx:if="{{!loading}}" class="item__actions day-memories__controls">
+      <button wx:if="{{loadError}}" class="btn-action btn-action--ghost" hover-class="u-press"
+        data-revision="{{dayMemories.revision}}" data-refresh-revision="{{listRefreshRevision}}" bindtap="onRetryMemoryAnniversaryList">重试刷新纪念日</button>
+      <button wx:else class="btn-action btn-action--ghost" hover-class="u-press" data-id="{{dayMemories.id}}" data-revision="{{dayMemories.revision}}"
+        disabled="{{submitting || deletePending || !!editingId}}" bindtap="onRetryStaleDayMemories">重新查找</button>
+    </view>
+  </block>
+  <text wx:elif="{{dayMemories.status === 'loading'}}" class="head__sub">正在查找这一天的回忆…</text>
+  <block wx:elif="{{dayMemories.status === 'error'}}">
+    <text class="head__sub">回忆查找失败，请重试。{{dayMemories.entries.length ? '仍显示上次加载的内容。' : ''}}</text>
+    <view class="item__actions day-memories__controls">
+      <button class="btn-action btn-action--ghost" hover-class="u-press" data-id="{{dayMemories.id}}" data-revision="{{dayMemories.revision}}"
+        disabled="{{deletePending}}" bindtap="onRetryDayMemories">重试查找</button>
+    </view>
+  </block>
+</template>
+
+<template name="anniversary-card-menu">
+  <bottom-sheet visible="{{true}}" title="{{activeMenuItem.title}}" bind:close="onCloseCardMenu">
+    <view class="card-menu">
+      <button wx:if="{{activeMenuItem.daysLeft !== null}}" class="card-menu__action" hover-class="u-press" data-action="day"
+        data-id="{{activeMenuItem.id}}" data-date="{{activeMenuItem.date}}" disabled="{{memoryDisabled}}" bindtap="onCardMenuAction"><ui-icon name="calendar" size="30" color="muted" /><text>查看这一天的回忆</text></button>
+      <button wx:if="{{activeMenuItem.yearly && activeMenuItem.daysLeft !== null}}" class="card-menu__action" hover-class="u-press" data-action="history"
+        data-id="{{activeMenuItem.id}}" data-date="{{activeMenuItem.date}}" data-today="{{historyBusinessDate}}"
+        disabled="{{memoryDisabled}}" bindtap="onCardMenuAction"><ui-icon name="refresh" size="30" color="muted" /><text>查看往年同日</text></button>
+      <button wx:if="{{activeMenuItem.hasDistinctOccurrenceDay}}" class="card-menu__action" hover-class="u-press" data-action="occurrence"
+        data-id="{{activeMenuItem.id}}" data-revision="{{occurrenceListRevision}}" disabled="{{memoryDisabled}}"
+        aria-label="看 {{activeMenuItem.occurrenceDate}} 往年同日的回忆" bindtap="onCardMenuAction"><ui-icon name="calendar" size="30" color="muted" /><text>看本次同日回忆</text></button>
+      <button wx:if="{{activeMenuItem.occurrenceDate}}" class="card-menu__action" hover-class="u-press" data-action="copy"
+        data-id="{{activeMenuItem.id}}" data-revision="{{occurrenceListRevision}}" disabled="{{copyDisabled}}"
+        aria-label="复制本次日期 {{activeMenuItem.occurrenceDate}}" bindtap="onCardMenuAction"><ui-icon name="copy" size="30" color="muted" /><text>复制本次日期</text></button>
+      <button class="card-menu__action" hover-class="u-press" data-action="edit" data-id="{{activeMenuItem.id}}"
+        disabled="{{editDisabled}}" bindtap="onCardMenuAction"><ui-icon name="edit" size="30" color="muted" /><text>编辑纪念日</text></button>
+      <button class="card-menu__action card-menu__action--danger" hover-class="u-press" data-action="delete" data-id="{{activeMenuItem.id}}"
+        disabled="{{editDisabled || deleteUnconfirmed || deleteNeedsRefresh}}" bindtap="onCardMenuAction"><ui-icon name="trash" size="30" color="danger" /><text>删除纪念日</text></button>
+    </view>
+  </bottom-sheet>
+</template>
+
 <view class="page grain" style="{{themeStyle}}">
   <view class="head">
-    <text class="head__title serif">纪念日</text>
-    <text class="head__sub">每年重复 · 首页显示最近一个倒计时</text>
-  </view>
-
-  <view wx:if="{{loadError}}" class="refresh-status card-soft">
-    <text class="refresh-status__title">纪念日列表刷新失败</text>
-    <text wx:if="{{!empty}}" class="refresh-status__detail">正在显示上次加载的纪念日</text>
-    <button class="btn-action btn-action--ghost refresh-status__retry" disabled="{{loading}}" bindtap="onRetryRefresh">{{loading ? '刷新中…' : '重试刷新'}}</button>
-  </view>
-
-  <view class="list" wx:if="{{!empty}}">
-    <view class="item card-soft" wx:for="{{list}}" wx:key="id">
-      <view class="item__main">
-        <text class="item__title">{{item.title}}</text>
-        <text class="item__date">{{item.date}}</text>
-      </view>
-      <text class="item__countdown accent">{{item.label}}</text>
-      <text class="item__del" data-id="{{item.id}}" bindtap="onDelete">删除</text>
+    <text class="head__title serif" aria-role="heading">纪念日</text>
+    <view class="head__actions">
+      <button wx:if="{{!empty}}" class="head__icon" hover-class="u-press" aria-label="{{lookupOpen || nameQuery ? '收起查找' : '查找纪念日'}}"
+        aria-expanded="{{!!(lookupOpen || nameQuery)}}" bindtap="onToggleLookup">
+        <ui-icon name="{{lookupOpen || nameQuery ? 'close' : 'search'}}" size="36" color="muted" />
+      </button>
+      <button wx:if="{{!editingId}}" class="head__add" hover-class="u-press" disabled="{{submitting || savedDraftCleanup || deletePending}}"
+        aria-expanded="{{showAdd}}" aria-label="{{showAdd ? '收起添加表单' : (titleDraft || addDateFixed || !yearlyDraft ? '继续添加纪念日' : '添加纪念日')}}" bindtap="onToggleAdd">
+        <ui-icon name="{{showAdd ? 'close' : 'plus'}}" size="30" color="white" />
+        <text>{{showAdd ? '收起' : (titleDraft || addDateFixed || !yearlyDraft ? '继续添加' : '添加')}}</text>
+      </button>
     </view>
   </view>
 
-  <view wx:elif="{{loading && !loadError}}" class="empty-stage">加载纪念日…</view>
-  <view wx:elif="{{!loadError}}" class="empty-stage">
-    <text class="key">还没有纪念日</text>
-    <text>添加在一起、生日等特殊日子</text>
+  <view wx:if="{{(loadError && (!editConflict || editingMissing)) || deleteUnconfirmed || deleteNeedsRefresh}}" class="refresh-status card-soft">
+    <text class="refresh-status__title">{{deleteNeedsRefresh ? '纪念日已修改，请刷新后重新确认删除' : (deleteUnconfirmed ? '删除结果待确认' : '纪念日列表刷新失败')}}</text>
+    <text wx:if="{{!empty}}" class="refresh-status__detail">正在显示上次加载的纪念日</text>
+    <text wx:if="{{empty && listUpdatedAt}}" class="refresh-status__detail">上次加载时还没有纪念日</text>
+    <text wx:if="{{listUpdatedAt}}" class="refresh-status__detail">上次更新 {{listUpdatedAt}}</text>
+    <button class="btn-action btn-action--ghost refresh-status__retry" hover-class="u-press" disabled="{{loading}}"
+      data-refresh-revision="{{listRefreshRevision}}" bindtap="onRetryRefresh">{{loading ? '刷新中…' : '重试刷新'}}</button>
   </view>
 
-  <view class="add-panel card-soft" wx:if="{{showAdd}}">
-    <input class="add-panel__input" placeholder="名称，如：在一起" value="{{titleDraft}}" disabled="{{submitting}}" bindinput="onTitleInput" />
-    <picker mode="date" value="{{dateDraft}}" disabled="{{submitting}}" bindchange="onPickDate">
-      <view class="add-panel__picker">日期：{{dateDraft}}</view>
-    </picker>
-    <text wx:if="{{saveUnconfirmed}}" class="head__sub">上次保存结果待确认。原内容可重试，改名称或日期后保存会新增。</text>
-    <view class="btn-action {{submitting ? 'is-disabled' : ''}}" bindtap="onSubmitAdd">{{submitting ? '保存中…' : '保存'}}</view>
+  <view wx:if="{{deletePending && !deleteUnconfirmed && !deleteNeedsRefresh}}" class="refresh-status card-soft" aria-role="status">
+    <text class="refresh-status__title">正在等待删除结果…</text>
   </view>
 
-  <view class="footer">
-    <view class="btn-action btn-action--ghost" bindtap="onToggleAdd">{{showAdd ? '收起' : '添加纪念日'}}</view>
+  <view id="anniversary-add-form" class="add-panel anniversary-form card-soft" wx:if="{{showAdd}}">
+    <text class="form-title serif">添加纪念日</text>
+    <template is="anniversary-fields" data="{{titleDraft, dateDraft, yearlyDraft, repeatOptions, submitting: submitting || savedDraftCleanup, saveError}}" />
+    <text wx:if="{{saveUnconfirmed}}" class="head__sub">上次保存结果待确认。用原内容重试可确认，修改内容后保存会新增。</text>
+    <button wx:if="{{savedDraftCleanup}}" class="btn-action form-button" hover-class="u-press" bindtap="onRetrySavedDraftCleanup">重试清除草稿</button>
+    <button wx:else class="btn-action form-button" hover-class="u-press" disabled="{{submitting || deletePending}}" bindtap="onSubmitAdd">{{submitting ? '保存中…' : '保存'}}</button>
+    <text class="head__sub">最近的日子会在首页倒计时，暂时没有微信提醒。</text>
+  </view>
+  <view wx:if="{{addedAnniversaryId && !showAdd && !editingId}}" class="add-controls">
+    <button class="btn-action btn-action--ghost form-button" hover-class="u-press" data-id="{{addedAnniversaryId}}"
+      disabled="{{submitting || deletePending}}" bindtap="onViewAddedAnniversary">查看刚添加的纪念日</button>
   </view>
 
+  <view class="add-panel anniversary-form card-soft" wx:if="{{editingMissing}}">
+    <text wx:if="{{editPending && !savedDraftCleanup && !editStorageRetry}}" class="head__sub">{{listVerified ? '这条纪念日未出现在最新列表中。' : '尚未从云端确认这条纪念日是否仍在列表中。'}}</text>
+    <text wx:else class="head__sub">{{(savedDraftCleanup || editPending || editRestart) ? '这条纪念日已不在当前列表中。' : '这条纪念日已不在列表中，无法保存修改。你可以复制下方的名称再关闭表单。'}}</text>
+    <text wx:if="{{saveError}}" class="head__sub">{{saveError}}</text>
+    <text class="item__title" user-select="{{true}}">{{titleDraft}}</text>
+    <text class="head__sub">日期：{{dateDraft || '未选择'}} · {{yearlyDraft ? '每年' : '一次性'}}</text>
+    <template wx:if="{{savedDraftCleanup || editPending || editRestart}}" is="anniversary-edit-confirmation" data="{{editPending, editingMissing, listVerified, loading, submitting, editNotice, editStorageRetry, savedDraftCleanup}}" />
+    <button wx:else class="btn-action btn-action--ghost form-button edit-button" hover-class="u-press" disabled="{{submitting}}" bindtap="onCancelEdit">关闭编辑</button>
+  </view>
+
+  <view class="list" wx:if="{{!empty}}">
+    <view wx:if="{{lookupOpen || nameQuery}}" class="name-lookup" id="anniversary-name-lookup">
+      <view class="name-lookup__controls">
+        <input class="name-lookup__input" cursor-spacing="24" type="text" aria-label="按名称、本次或原始日期查找纪念日，日期如 2025-08-01 或 8月1日" placeholder="按名称、本次或原始日期查找" placeholder-class="u-placeholder"
+          value="{{nameQuery}}" maxlength="-1" confirm-type="search" bindinput="onNameLookupInput" />
+        <button wx:if="{{nameQuery}}" class="btn-action btn-action--ghost name-lookup__clear" hover-class="u-press" data-query="{{nameQuery}}" bindtap="onClearNameLookup">清空</button>
+      </view>
+      <block wx:if="{{nameQuery}}">
+        <view wx:for="{{nameMatches}}" wx:key="id" class="name-lookup__result">
+          <button class="btn-action btn-action--ghost name-lookup__match" hover-class="u-press"
+            data-id="{{item.id}}" data-query="{{nameQuery}}" aria-selected="{{nameMatchId === item.id}}" bindtap="onJumpToNameMatch">
+            <text class="name-lookup__title">{{item.title}}</text>
+            <text class="name-lookup__detail">{{item.date ? '原始日期 ' + item.date : '日期未设置'}}</text>
+            <text wx:if="{{item.canOpenMemories}}" class="name-lookup__detail">{{item.yearly ? '每年重复' : '一次性'}} · {{item.label}}</text>
+            <text wx:elif="{{item.date}}" class="name-lookup__detail">{{item.label}}</text>
+            <text wx:if="{{item.occurrenceLabel}}" class="name-lookup__detail">{{item.occurrenceLabel}}</text>
+            <text wx:if="{{nameMatchId === item.id}}" class="name-lookup__detail accent">刚查看</text>
+          </button>
+          <view wx:if="{{item.canOpenMemories || listVerified}}" class="name-lookup__actions">
+            <button wx:if="{{item.occurrenceDate}}" class="btn-action btn-action--ghost name-lookup__memories" hover-class="u-press"
+              data-id="{{item.id}}" data-query="{{nameQuery}}" data-revision="{{occurrenceListRevision}}"
+              disabled="{{editingId === item.id}}" aria-label="复制{{item.title}}本次日期 {{item.occurrenceDate}}"
+              bindtap="onCopyOccurrenceDate">复制本次日期</button>
+            <button wx:if="{{item.canOpenMemories}}" class="btn-action btn-action--ghost name-lookup__memories name-lookup__primary" hover-class="u-press"
+              data-id="{{item.id}}" data-date="{{item.date}}" data-query="{{nameQuery}}"
+              disabled="{{submitting || deletePending || !!editingId}}"
+              aria-label="查看{{item.title}}（{{item.date}}）当天的回忆" bindtap="onOpenNameMatchMemories">看当天回忆</button>
+            <button wx:if="{{item.canOpenHistory}}" class="btn-action btn-action--ghost name-lookup__memories" hover-class="u-press"
+              data-id="{{item.id}}" data-date="{{item.date}}" data-query="{{nameQuery}}" data-history="{{true}}" data-today="{{historyBusinessDate}}"
+              disabled="{{submitting || deletePending || !!editingId}}"
+              aria-label="查看{{item.title}}的{{item.historyToday ? '往年今天' : '往年同日'}}"
+              bindtap="onOpenNameMatchMemories">{{item.historyToday ? '往年今天' : '往年同日'}}</button>
+            <button wx:if="{{item.hasDistinctOccurrenceDay}}" class="btn-action btn-action--ghost name-lookup__memories" hover-class="u-press"
+              data-id="{{item.id}}" data-date="{{item.date}}" data-query="{{nameQuery}}" data-history="{{true}}" data-today="{{historyBusinessDate}}"
+              data-occurrence-date="{{item.occurrenceDate}}" data-revision="{{occurrenceListRevision}}"
+              disabled="{{submitting || deletePending || !!editingId}}"
+              aria-label="查看{{item.title}}本次日期 {{item.occurrenceDate}} 的往年同日回忆"
+              bindtap="onOpenNameMatchMemories">看本次同日回忆</button>
+            <button wx:if="{{listVerified && nameComposeStartDate && item.date >= nameComposeStartDate && item.date <= historyBusinessDate}}"
+              class="btn-action btn-action--ghost name-lookup__memories" hover-class="u-press" data-id="{{item.id}}" data-date="{{item.date}}"
+              data-query="{{nameQuery}}" data-revision="{{occurrenceListRevision}}" disabled="{{loading || submitting || deletePending || !!editingId}}"
+              aria-label="补记{{item.title}}原始日期 {{item.date}} 的回忆" bindtap="onComposeNameMatch">补记原日</button>
+            <button wx:if="{{listVerified && !loadError}}" class="btn-action btn-action--ghost name-lookup__memories" hover-class="u-press"
+              data-id="{{item.id}}" data-date="{{item.date}}" data-query="{{nameQuery}}" data-revision="{{occurrenceListRevision}}"
+              disabled="{{loading || submitting || savedDraftCleanup || deletePending || !!editingId}}"
+              aria-label="编辑{{item.title}}{{item.date ? '，原始日期 ' + item.date : ''}}" bindtap="onEditNameMatch">编辑</button>
+          </view>
+        </view>
+        <text wx:if="{{!nameMatches.length}}" class="head__sub" aria-role="status">没有匹配的纪念日</text>
+      </block>
+    </view>
+    <view wx:if="{{groupShortcuts.length}}" id="anniversary-group-shortcuts" class="list__shortcuts">
+      <button wx:for="{{groupShortcuts}}" wx:for-item="group" wx:key="key"
+        class="btn-action btn-action--ghost list__shortcut" hover-class="u-press" data-key="{{group.key}}"
+        aria-label="跳到{{group.title}}，{{group.count}}条纪念日" bindtap="onJumpToGroup">{{group.title}} {{group.count}}</button>
+    </view>
+    <block wx:for="{{list}}" wx:key="id">
+    <text wx:if="{{index === 0 || item.groupKey !== list[index - 1].groupKey}}" id="anniversary-group-{{item.groupKey}}"
+      class="list__heading" aria-role="heading">{{item.groupTitle}}</text>
+    <text wx:if="{{index === 0 && item.groupKey === 'upcoming'}}" class="head__sub list__upcoming-summary">从今天起 7 天内有 {{upcomingWeekCount}} 个纪念日</text>
+    <view class="item card-soft {{index === 0 && item.groupKey === 'upcoming' && editingId !== item.id ? 'item--hero' : ''}}"
+      id="{{item.id === addedAnniversaryId ? 'anniversary-just-added' : item.cardId}}">
+      <view wx:if="{{nameMatchId === item.id}}" class="item__actions">
+        <button class="btn-action btn-action--ghost" hover-class="u-press" data-id="{{item.id}}" data-query="{{nameQuery}}"
+          bindtap="onReturnToNameMatches">返回查找结果（{{nameMatches.length}} 条）</button>
+      </view>
+      <view wx:if="{{editingId === item.id}}" class="anniversary-form">
+        <text class="item__title">编辑 {{item.title}}</text>
+        <template is="anniversary-fields" data="{{titleDraft, dateDraft, yearlyDraft, repeatOptions, submitting: submitting || savedDraftCleanup || !!editPending || editRestart, saveError}}" />
+        <view wx:if="{{editConflict}}" class="anniversary-form">
+          <text class="head__sub">{{editConflict}}你的草稿已保留。</text>
+          <block wx:if="{{editCurrent}}">
+            <text class="item__title" user-select="{{true}}">当前名称：{{editCurrent.title || '无名称'}}</text>
+            <text class="head__sub">当前日期：{{editCurrent.date || '未设置'}} · 当前重复：{{editCurrent.yearly ? '每年' : '一次性'}}</text>
+            <text class="head__sub">继续后，未修改的字段会采用当前值。再次保存会应用你的修改。</text>
+            <button class="btn-action btn-action--ghost form-button edit-button" hover-class="u-press" bindtap="onContinueEdit">保留我的修改，继续编辑</button>
+          </block>
+          <text wx:elif="{{loading}}" class="head__sub">正在获取当前值…</text>
+          <block wx:else>
+            <text class="head__sub">无法获取当前值。{{loadError}}</text>
+            <button class="btn-action btn-action--ghost form-button edit-button" hover-class="u-press" data-edit-id="{{editingId}}"
+              data-refresh-revision="{{listRefreshRevision}}" bindtap="onRetryRefresh">重试获取当前值</button>
+          </block>
+        </view>
+        <template wx:if="{{savedDraftCleanup || editPending || editRestart}}" is="anniversary-edit-confirmation" data="{{editPending, editingMissing, listVerified, loading, submitting, editNotice, editStorageRetry, savedDraftCleanup}}" />
+        <view wx:else class="item__actions item__actions--edit">
+          <button wx:if="{{editStorageRetry}}" class="btn-action btn-action--ghost" hover-class="u-press" disabled="{{submitting}}" bindtap="onRetryEditStorage">重试保存草稿</button>
+          <button class="btn-action" hover-class="u-press" disabled="{{submitting || !!editConflict}}" bindtap="onSubmitEdit">{{submitting ? '保存中…' : '保存修改'}}</button>
+          <button class="btn-action btn-action--ghost" hover-class="u-press" disabled="{{submitting}}" bindtap="onCancelEdit">取消</button>
+        </view>
+      </view>
+      <block wx:else>
+        <view class="item__row">
+          <view class="item__main">
+            <text class="item__title">{{item.title}}</text>
+            <text class="item__date">{{item.date || '日期未设置'}} · {{item.yearly ? '每年' : '一次性'}}</text>
+            <text wx:if="{{item.occurrenceDate && item.occurrenceDate !== item.date}}" class="item__date item__occurrence">{{item.occurrenceLabel}}</text>
+            <text wx:if="{{item.elapsedLabel}}" class="item__date item__occurrence">{{item.elapsedLabel}}</text>
+          </view>
+          <view class="item__side">
+            <view class="item__tools">
+              <text wx:if="{{index === 0 && item.groupKey === 'upcoming'}}" class="item__month" aria-hidden="true">{{item.stampMonth}}</text>
+              <button class="head__icon item__menu" hover-class="u-press" data-id="{{item.id}}" aria-label="{{item.title}}的更多操作"
+                aria-expanded="{{activeMenuId === item.id}}" bindtap="onOpenCardMenu">
+                <ui-icon name="more" size="34" color="muted" />
+              </button>
+            </view>
+            <view class="item__countdown accent" aria-label="{{item.daysLeft === 0 ? '今天' : item.label}}">
+              <block wx:if="{{index === 0 && item.groupKey === 'upcoming' && item.daysLeft > 1}}">
+                <text class="item__countdown-number">{{item.daysLeft}}</text>
+                <text class="item__countdown-caption">天后</text>
+              </block>
+              <text wx:elif="{{item.daysLeft === 0 || item.daysLeft === 1}}" class="item__countdown-today">{{item.label}} ✦</text>
+              <text wx:else>{{item.label}}</text>
+            </view>
+          </view>
+        </view>
+        <button wx:if="{{item.daysLeft !== null && dayMemories.id !== item.id}}" class="item__memory-action" hover-class="u-press"
+          data-id="{{item.id}}" data-date="{{item.date}}" disabled="{{submitting || deletePending || !!editingId}}"
+          aria-label="查看 {{item.date}} 的回忆" bindtap="onShowDayMemories">
+          <text>回看这一天</text><ui-icon name="chevron-right" size="24" color="accent" />
+        </button>
+        <view wx:if="{{dayMemories.id === item.id}}" id="anniversary-day-memories" class="day-memories">
+          <view class="day-memories__heading">
+            <text class="day-memories__date">{{dayMemories.dateLabel}}</text>
+            <view class="day-memories__secondary">
+              <button wx:if="{{dayMemories.status === 'ready' || (dayMemories.status === 'partial' && dayMemories.entries.length)}}"
+                class="btn-action btn-action--ghost day-memories__copy" hover-class="u-press" data-revision="{{dayMemories.revision}}" bindtap="onCopyMemoryDate">复制回看日期</button>
+              <button class="list__return day-memories__close" hover-class="u-press" data-revision="{{dayMemories.revision}}" bindtap="closeDayMemories">收起回忆</button>
+            </view>
+          </view>
+          <view wx:if="{{item.yearly}}" class="day-memories__tabs" aria-label="回忆日期范围">
+            <button class="memory-tab {{!dayMemories.history ? 'memory-tab--selected' : ''}}" hover-class="u-press"
+              aria-pressed="{{!dayMemories.history}}" data-id="{{item.id}}" data-date="{{item.date}}"
+              disabled="{{submitting || deletePending || !!editingId}}" bindtap="onShowDayMemories">这一天</button>
+            <button class="memory-tab {{dayMemories.history && !dayMemories.occurrenceDate ? 'memory-tab--selected' : ''}}" hover-class="u-press"
+              aria-pressed="{{dayMemories.history && !dayMemories.occurrenceDate}}" data-id="{{item.id}}" data-date="{{item.date}}"
+              data-today="{{historyBusinessDate}}" disabled="{{submitting || deletePending || !!editingId}}"
+              bindtap="onShowHistoricalMemories">{{item.historyToday ? '往年今天' : '往年同日'}}</button>
+          </view>
+          <view wx:if="{{dayMemories.years.length > 1 && (dayMemories.status === 'ready' || dayMemories.status === 'partial')}}" class="item__actions day-memories__controls">
+            <picker mode="selector" aria-label="按年份跳转同日回忆" range="{{dayMemories.years}}" data-revision="{{dayMemories.revision}}"
+              disabled="{{submitting || deletePending || !!editingId}}" bindchange="onSelectMemoryYear">
+              <button class="btn-action btn-action--ghost" hover-class="u-press" disabled="{{submitting || deletePending || !!editingId}}">按年份跳转</button>
+            </picker>
+          </view>
+          <view wx:if="{{!dayMemories.history && dayMemories.canCompose && (dayMemories.status === 'ready' || dayMemories.status === 'partial') && !loading && !loadError && !submitting && !deletePending && !editingId}}"
+            class="item__actions day-memories__controls">
+            <button class="btn-action btn-action--ghost" hover-class="u-press" data-revision="{{dayMemories.revision}}"
+              aria-label="补记 {{dayMemories.date}} 的回忆" bindtap="onComposeDayMemory">补记这一天</button>
+          </view>
+          <view wx:if="{{dayMemories.reopenId && (dayMemories.status === 'ready' || dayMemories.status === 'partial') && !loading && !loadError && !submitting && !deletePending && !editingId}}"
+            class="item__actions day-memories__controls">
+            <button class="btn-action btn-action--ghost day-memories__reopen" hover-class="u-press" data-id="{{dayMemories.reopenId}}"
+              data-panel-id="{{dayMemories.id}}" data-revision="{{dayMemories.revision}}" bindtap="onOpenLastDayMemory">再次打开上次查看的回忆</button>
+          </view>
+          <template is="day-memory-neighbors"
+            data="{{neighbors: item.memoryNeighbors, revision: dayMemories.revision, disabled: submitting || deletePending || !!editingId}}" />
+          <template wx:if="{{dayMemories.status === 'stale' || dayMemories.status === 'loading' || dayMemories.status === 'error'}}"
+            is="day-memory-recovery" data="{{dayMemories, loading, loadError, listRefreshRevision, submitting, deletePending, editingId}}" />
+          <text wx:elif="{{dayMemories.status === 'partial' && !dayMemories.continuation.cursor && !dayMemories.continuation.historyOffset}}" class="head__sub">{{dayMemories.entries.length ? '只显示已找到的回忆，还有记录未查完。' : '还有记录未查完，暂时无法确认这一天有没有回忆。'}}</text>
+          <block wx:elif="{{dayMemories.status === 'ready' && !dayMemories.entries.length}}">
+            <text class="head__sub">{{dayMemories.history ? (dayMemories.historyMonthDay ? '往年同日还没有回忆。' : '往年今天还没有回忆。') : '这一天还没有回忆。'}}</text>
+            <view class="item__actions day-memories__controls">
+              <button class="btn-action btn-action--ghost" hover-class="u-press" data-revision="{{dayMemories.revision}}"
+                disabled="{{submitting || deletePending || !!editingId}}" bindtap="onRefreshEmptyDayMemories">重新查找这一天</button>
+            </view>
+          </block>
+          <text wx:else class="head__sub">已显示 {{dayMemories.entries.length}} 条回忆</text>
+          <button wx:for="{{dayMemories.entries}}" wx:for-item="entry" wx:key="id" class="day-memories__entry" hover-class="u-press"
+            id="{{dayMemories.yearAnchors && dayMemories.yearAnchors[entry.year] === entry.id ? 'anniversary-memory-year-' + entry.year : ''}}"
+            data-id="{{entry.id}}" data-revision="{{dayMemories.revision}}" disabled="{{dayMemories.status !== 'ready' && dayMemories.status !== 'partial'}}" bindtap="onOpenDayMemory">
+            <image wx:if="{{entry.coverUrl && failedDayMemoryCovers[entry.id] !== entry.coverUrl}}"
+              class="day-memories__cover" src="{{entry.coverUrl}}" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" aria-hidden="{{true}}"
+              data-id="{{entry.id}}" data-revision="{{dayMemories.revision}}" data-cover="{{entry.coverUrl}}" binderror="onDayMemoryCoverError" />
+            <view class="day-memories__preview">
+              <view wx:if="{{dayMemories.history || entry.mediaLabel || entry.authorLabel}}" class="day-memories__metadata">
+                <text wx:if="{{dayMemories.history}}" class="day-memories__date-label">{{entry.dateLabel}}</text>
+                <text wx:if="{{entry.authorLabel}}" class="day-memories__author">{{entry.authorLabel}}</text>
+                <text wx:if="{{entry.mediaLabel}}" class="day-memories__media">{{entry.mediaLabel}}</text>
+              </view>
+              <text class="day-memories__title">{{entry.title}}</text>
+              <text wx:if="{{entry.id === dayMemories.selectedId}}" class="day-memories__last-opened">上次打开</text>
+            </view>
+            <ui-icon wx:if="{{dayMemories.status === 'ready' || dayMemories.status === 'partial'}}" class="day-memories__open-cue" name="chevron-right" size="26" color="muted" aria-hidden="{{true}}" />
+          </button>
+          <template wx:if="{{dayMemories.entries.length >= 4 && (dayMemories.status === 'stale' || dayMemories.status === 'loading' || dayMemories.status === 'error')}}"
+            is="day-memory-recovery" data="{{dayMemories, loading, loadError, listRefreshRevision, submitting, deletePending, editingId}}" />
+          <button wx:if="{{dayMemories.continuation && dayMemories.status === 'partial'}}" class="btn-action btn-action--ghost" hover-class="u-press"
+            data-id="{{dayMemories.id}}" data-revision="{{dayMemories.moreRevision}}" disabled="{{dayMemories.loadingMore || submitting || deletePending || !!editingId}}" bindtap="onLoadMoreDayMemories">{{dayMemories.loadingMore ? '正在加载更多回忆…' : (dayMemories.moreError ? '重试加载更多回忆' : '加载更多同日回忆')}}</button>
+          <template wx:if="{{dayMemories.status === 'ready' && dayMemories.entries.length >= 4}}" is="day-memory-neighbors"
+            data="{{neighbors: item.memoryNeighbors, revision: dayMemories.revision, disabled: submitting || deletePending || !!editingId}}" />
+          <view wx:if="{{dayMemories.entries.length >= 4 || (item.yearly && dayMemories.status === 'ready' && nameMatchId === item.id)}}" class="day-memories__secondary day-memories__footer">
+            <button wx:if="{{item.yearly && dayMemories.status === 'ready' && (dayMemories.entries.length >= 4 || nameMatchId === item.id)}}" class="btn-action btn-action--ghost" hover-class="u-press"
+              data-revision="{{dayMemories.revision}}" data-today="{{historyBusinessDate}}" disabled="{{submitting || deletePending || !!editingId}}" bindtap="onSwitchDayMemories">{{dayMemories.history ? '切换到这一天的回忆' : (item.historyToday ? '切换到往年今天' : '切换到往年同日')}}</button>
+            <button wx:if="{{dayMemories.entries.length >= 4}}" class="btn-action btn-action--ghost" hover-class="u-press" data-revision="{{dayMemories.revision}}" bindtap="closeDayMemories">收起这组回忆</button>
+            <button wx:if="{{dayMemories.entries.length >= 4 && nameMatchId === item.id}}" class="btn-action btn-action--ghost" hover-class="u-press"
+              data-id="{{item.id}}" data-query="{{nameQuery}}" bindtap="onReturnToNameMatches">返回查找结果（{{nameMatches.length}} 条）</button>
+          </view>
+        </view>
+        <template wx:if="{{activeMenuId === item.id}}" is="anniversary-card-menu"
+          data="{{activeMenuItem: item, occurrenceListRevision, historyBusinessDate, memoryDisabled: submitting || deletePending || !!editingId, editDisabled: submitting || savedDraftCleanup || deletePending || !!editingId, copyDisabled: editingId === item.id, deleteUnconfirmed, deleteNeedsRefresh}}" />
+      </block>
+    </view>
+    </block>
+    <button wx:if="{{!showAdd && !editingId && groupShortcuts.length}}" class="list__return" hover-class="u-press"
+      bindtap="onReturnToGroupShortcuts">返回分组导航</button>
+    <button wx:if="{{!showAdd && !editingId && list.length >= 5}}" class="btn-action btn-action--ghost form-button" hover-class="u-press"
+      disabled="{{submitting || savedDraftCleanup || deletePending}}" bindtap="onOpenAddFromList">{{titleDraft || addDateFixed || !yearlyDraft ? '继续添加纪念日' : '添加纪念日'}}</button>
+  </view>
+
+  <view wx:elif="{{loading && !loadError}}" class="list anniversary-loading" aria-role="status" aria-label="正在加载纪念日">
+    <view class="item item--hero card-soft" aria-hidden="true">
+      <view class="item__row">
+        <view class="item__main">
+          <view class="anniversary-loading__title skeleton-shimmer"></view>
+          <view class="anniversary-loading__date skeleton-shimmer"></view>
+        </view>
+        <view class="anniversary-loading__count skeleton-shimmer"></view>
+      </view>
+      <view class="anniversary-loading__action skeleton-shimmer"></view>
+    </view>
+    <view wx:for="{{[1, 2]}}" wx:key="*this" class="item card-soft" aria-hidden="true">
+      <view class="item__row">
+        <view class="item__main">
+          <view class="anniversary-loading__title skeleton-shimmer"></view>
+          <view class="anniversary-loading__date skeleton-shimmer"></view>
+        </view>
+        <view class="anniversary-loading__count skeleton-shimmer"></view>
+      </view>
+      <view class="anniversary-loading__action skeleton-shimmer"></view>
+    </view>
+  </view>
+  <empty-state wx:elif="{{!loadError && !showAdd}}" class="anniversary-empty" illustration="stamp" title="还没有纪念日"
+    subtitle="把在一起、生日和每个值得期待的日子记下来" action-text="添加第一个纪念日" bind:action="onToggleAdd" />
 </view>

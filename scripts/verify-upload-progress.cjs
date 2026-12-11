@@ -15,10 +15,11 @@ function compile(file) {
 
 const pool = {}
 compile('miniprogram/utils/async-pool.ts').runInNewContext({ exports: pool })
-const storeScript = compile('miniprogram/services/store.ts')
+const storeScript = compile('miniprogram/pages/compose/compose-store.ts')
+const mediaUploadScript = compile('miniprogram/services/media-upload.ts')
 const nextTurn = () => new Promise(resolve => setImmediate(resolve))
 
-function setup(create = payload => ({ id: 'saved', ...payload })) {
+function setup(create = payload => ({ id: 'saved', ...payload }), previewFixture) {
   const store = {}
   const uploads = [], progress = [], creates = [], released = [], timers = []
   const session = { status: 'ready', coupleId: 'space', openid: 'user' }
@@ -50,28 +51,45 @@ function setup(create = payload => ({ id: 'saved', ...payload })) {
     getVideoInfo: options => options.success({ width: 1920, height: 1080, bitrate: 3000, fps: 30 }),
     compressVideo: options => options.success({ tempFilePath: '/compressed.mp4' }),
   }
+  if (previewFixture) {
+    wx.getImageInfo = ({ src, success }) => success(src.endsWith('.preview.jpg')
+      ? { width: 640, height: 480 } : { width: 1600, height: 1200 })
+    wx.compressImage = ({ src, success }) => success({ tempFilePath: `${src}.preview.jpg` })
+    const fileSystem = wx.getFileSystemManager
+    wx.getFileSystemManager = () => ({ ...fileSystem(), unlink: ({ filePath }) => previewFixture.push(filePath) })
+  }
   const imports = {
-    './cloud-api': {
+    '../../services/cloud-api': {
       async callOurs(action, payload) {
         if (action === 'getPublishedMoment' || action === 'validateMoment') return null
+        if (action === 'registerUploadIntent') return { cloudPath: payload.cloudPath }
         assert.equal(action, 'addMoment')
         creates.push(payload)
         return create(payload)
       },
     },
-    './session': { coupleId: () => session.coupleId, getSession: () => session, requireSession: () => session },
-    './upload-cleanup': {
+    '../../services/session': { coupleId: () => session.coupleId, getSession: () => session, requireSession: () => session },
+    '../../services/upload-cleanup': {
       holdUpload() {},
       releaseUploads(owner, ids, published) { released.push({ ids: [...ids], published: [...published] }) },
       async retryUploadCleanup() {},
     },
-    '../utils/async-pool': pool,
-    '../utils/cloud-url-cache': {},
-    './date': {},
+    '../../utils/async-pool': pool,
+    '../../services/store': {},
+    '../../services/media-upload': {},
   }
+  mediaUploadScript.runInNewContext({ exports: imports['../../services/media-upload'], wx })
   storeScript.runInNewContext({
     exports: store, wx, Error,
-    setTimeout: (run, delay) => timers.push({ run, delay }),
+    setTimeout(run, delay) {
+      const timer = { run, delay }
+      timers.push(timer)
+      return timer
+    },
+    clearTimeout(timer) {
+      const index = timers.indexOf(timer)
+      if (index >= 0) timers.splice(index, 1)
+    },
     require(id) {
       assert.ok(Object.hasOwn(imports, id), `unexpected dependency: ${id}`)
       return imports[id]
@@ -82,6 +100,40 @@ function setup(create = payload => ({ id: 'saved', ...payload })) {
   }, (percent, hint) => progress.push({ percent, hint }))
   return { store, uploads, progress, creates, released, timers, publish }
 }
+
+test('九张照片列表预览最多两个在途，保序后仅发布一次', async () => {
+  const cleaned = []
+  const { uploads, creates, timers, publish } = setup(undefined, cleaned)
+  const paths = Array.from({ length: 9 }, (_, index) => `/photo-${index}.jpg`)
+  const pending = publish({ images: paths })
+  await nextTurn()
+  const heldOriginal = uploads.find(upload => upload.filePath === paths[0])
+  assert.ok(heldOriginal)
+  const settled = new Set()
+  const waves = []
+  while (settled.size < paths.length * 2 - 1) {
+    const next = uploads.filter(upload => upload !== heldOriginal && !settled.has(upload))
+    assert.ok(next.length > 0)
+    const previews = next.filter(upload => upload.cloudPath.includes('/previews/'))
+    if (previews.length) waves.push(previews.length)
+    assert.equal(creates.length, 0)
+    for (const upload of next.reverse()) {
+      upload.succeed()
+      settled.add(upload)
+    }
+    await nextTurn()
+  }
+  assert.equal(creates.length, 0, 'previews finish while the first original still uploads')
+  assert.equal(timers.length, 0, 'the preview deadline starts after the required original uploads')
+  heldOriginal.succeed()
+  await pending
+  assert.equal(timers.length, 0, 'an already-complete preview clears the grace timer')
+  assert.deepEqual(waves, [2, 2, 2, 2, 1])
+  assert.equal(creates.length, 1)
+  assert.deepEqual(Array.from(creates[0].imagePreviews, item => item.image), Array.from(creates[0].images))
+  assert.deepEqual(cleaned.sort(), paths.map(path => `${path}.preview.jpg`).sort())
+  console.log(`九图预览上传波次 ${waves.join('+')}，保存 ${creates.length} 次`)
+})
 
 function assertMonotonic(progress) {
   for (let i = 1; i < progress.length; i++) {
@@ -102,16 +154,46 @@ test('interleaved uploads sum the high-water mark of each file', async () => {
   const afterA = progress.at(-1).percent
   b.report(10)
   const afterB = progress.at(-1).percent
-  assert.deepEqual([afterA, afterB], [28, 32], `A 80%, then B 10%: ${afterA}% → ${afterB}%`)
+  assert.deepEqual([afterA, afterB], [28, 30], `A 80%, then B 10%: ${afterA}% → ${afterB}%`)
   a.report(50)
-  assert.equal(progress.at(-1).percent, 32, 'an out-of-order callback for A keeps its higher value')
+  assert.equal(progress.at(-1).percent, 30, 'an out-of-order callback for A keeps its higher value')
 
   b.succeed()
   await nextTurn()
-  assert.equal(progress.at(-1).percent, 55, 'B success counts as 100% even without a final progress callback')
+  assert.equal(progress.at(-1).percent, 51, 'B success counts as 100% even without a final progress callback')
   a.succeed()
   const moment = await pending
   assert.deepEqual(Array.from(moment.images), [a.fileID, b.fileID], 'out-of-order completion preserves image order')
+  assertMonotonic(progress)
+})
+
+test('round 181: photo progress keeps moving near the end and counts successful uploads', async () => {
+  const { uploads, progress, creates, publish } = setup()
+  const pending = publish({ images: ['/a.jpg', '/b.jpg'] })
+  await nextTurn()
+  const [a, b] = uploads
+
+  a.report(80)
+  b.report(80)
+  const nearEnd = progress.at(-1)
+  a.succeed()
+  await nextTurn()
+  const oneComplete = progress.at(-1)
+  b.report(95)
+  const almostDone = progress.at(-1)
+  b.report(100)
+  const bytesSent = progress.at(-1)
+  const writesBeforeSuccess = creates.length
+  b.succeed()
+  await pending
+
+  assert.ok(nearEnd.percent < oneComplete.percent && oneComplete.percent < almostDone.percent,
+    `the gauge moves as the remaining photo uploads: ${nearEnd.percent}% → ${oneComplete.percent}% → ${almostDone.percent}%`)
+  assert.equal(nearEnd.hint, '上传图片 · 已完成 0/2')
+  assert.equal(oneComplete.hint, '上传图片 · 已完成 1/2')
+  assert.equal(bytesSent.hint, '上传图片 · 已完成 1/2', '100% of bytes sent still awaits the upload result')
+  assert.equal(writesBeforeSuccess, 0)
+  assert.ok(progress.some(event => event.hint === '上传图片 · 已完成 2/2'))
   assertMonotonic(progress)
 })
 
@@ -122,24 +204,24 @@ test('per-file retry keeps its highest progress and does not restart its peer', 
   const [a, b] = uploads
   a.report(40)
   b.report(20)
-  assert.equal(progress.at(-1).percent, 21)
+  assert.equal(progress.at(-1).percent, 24)
 
   a.fail()
   await nextTurn()
   assert.deepEqual(timers.map(timer => timer.delay), [600])
   b.report(30)
-  assert.equal(progress.at(-1).percent, 25, 'the other file keeps uploading during backoff')
+  assert.equal(progress.at(-1).percent, 26, 'the other file keeps uploading during backoff')
   timers.shift().run()
   await nextTurn()
   assert.deepEqual(uploads.map(upload => upload.filePath), ['/a.jpg', '/b.jpg', '/a.jpg'])
   const retry = uploads[2]
   assert.equal(retry.cloudPath, a.cloudPath)
   retry.report(5)
-  assert.equal(progress.at(-1).percent, 25, 'the retry does not clear progress already reported for A')
+  assert.equal(progress.at(-1).percent, 26, 'the retry does not clear progress already reported for A')
   a.report(100)
-  assert.equal(progress.at(-1).percent, 25, 'callbacks from the failed attempt no longer contribute')
+  assert.equal(progress.at(-1).percent, 26, 'callbacks from the failed attempt no longer contribute')
   retry.report(60)
-  assert.equal(progress.at(-1).percent, 32)
+  assert.equal(progress.at(-1).percent, 30)
   retry.succeed()
   b.succeed()
   const moment = await pending
@@ -159,13 +241,15 @@ test('phase boundaries are monotonic and success without any progress callback f
     voices: [{ path: '/voice.mp3', duration: 3 }],
   })
   await nextTurn()
-  assert.deepEqual(progress.map(event => event.percent), [2, 4, 10])
+  assert.deepEqual(progress.map(event => event.percent), [2, 3, 4, 10, 10])
+  assert.equal(progress[1].hint, '检查发布条件…')
+  assert.deepEqual(progress.at(-1), { percent: 10, hint: '上传图片 · 已完成 0/1' })
   uploads[0].report(1)
-  assert.deepEqual(progress.at(-1), { percent: 10, hint: '上传图片 1/1' })
+  assert.deepEqual(progress.at(-1), { percent: 10, hint: '上传图片 · 已完成 0/1' })
   uploads[0].succeed()
   await nextTurn()
   assert.equal(uploads[1].filePath, '/compressed.mp4')
-  assert.deepEqual(progress.at(-1), { percent: 55, hint: '上传图片 1/1' })
+  assert.deepEqual(progress.at(-1), { percent: 55, hint: '上传图片 · 已完成 1/1' })
   uploads[1].succeed()
   await nextTurn()
   assert.deepEqual(progress.slice(-2), [

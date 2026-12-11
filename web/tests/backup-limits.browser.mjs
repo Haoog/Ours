@@ -197,6 +197,7 @@ test('manifest limit rolls back edits and permits a real backup without losing t
 
   await page.reload();
   await page.locator('#search').fill('边界原稿');
+  await page.locator('.memory-card').filter({ hasText: '边界原稿' }).getByRole('button', { name: '回忆操作' }).click();
   await page.locator('.memory-card').filter({ hasText: '边界原稿' }).getByText('编辑', { exact: true }).click();
   const draft = '编辑草稿' + '琴'.repeat(1000);
   await page.locator('#memory-text').fill(draft);
@@ -224,7 +225,7 @@ test('manifest limit rolls back edits and permits a real backup without losing t
 
 test('new and copied drafts at the record limit remain intact and the existing library can be downloaded', { timeout: 120000 }, async t => {
   const page = await fixture(t);
-  await page.locator('#search').fill('数目边界');
+  assert.equal(await page.locator('#search').isVisible(), false);
   await page.evaluate(async () => {
     const { importMemories } = await import('./storage.js');
     const { MAX_RECORDS } = await import('./backup.js');
@@ -233,7 +234,9 @@ test('new and copied drafts at the record limit remain intact and the existing l
     })));
     window.dispatchEvent(new Event('hashchange'));
   });
-  await page.waitForFunction(() => document.querySelector('#memory-count').textContent.includes('已经收藏 9999 条回忆'));
+  await page.waitForFunction(() => document.querySelector('#memory-count').textContent === '9999 条回忆');
+  await page.locator('#search').fill('数目边界');
+  await page.getByText('没有找到相关回忆').waitFor();
   await page.locator('.journal-heading-actions [data-new]').click();
   await page.locator('#memory-date').fill('2024-01-01');
   await page.locator('#memory-text').fill('数目边界成功');
@@ -259,12 +262,13 @@ test('new and copied drafts at the record limit remain intact and the existing l
   assert.equal(await page.locator('#memory-text').inputValue(), '数目边界草稿');
   await page.locator('[data-close-editor]').last().click();
 
+  await page.locator('.memory-card').filter({ hasText: '数目边界成功' }).getByRole('button', { name: '回忆操作' }).click();
   await page.locator('.memory-card').filter({ hasText: '数目边界成功' }).getByText('编辑', { exact: true }).click();
   await page.locator('#memory-text').fill('保留的复制草稿');
   await page.evaluate(async () => {
     const { readLocal, saveMemory } = await import('./storage.js');
     const state = await readLocal();
-    const record = state.memories.find(item => item.id === 'seed-0');
+    const record = state.memories.find(item => item.text === '数目边界成功');
     await saveMemory({ ...record, text: '另一页面的修改' });
   });
   await page.locator('#save-memory').click();
@@ -280,11 +284,10 @@ test('new and copied drafts at the record limit remain intact and the existing l
   const after = await page.evaluate(async () => {
     const state = await (await import('./storage.js')).readLocal();
     return { revision: state.revision, count: state.memories.length,
-      original: state.memories.some(item => item.text === '数目边界成功'),
       otherEdit: state.memories.some(item => item.text === '另一页面的修改'),
       copied: state.memories.some(item => item.text === '保留的复制草稿') };
   });
-  assert.deepEqual(after, { ...before, original: true, otherEdit: true, copied: false });
+  assert.deepEqual(after, { ...before, otherEdit: true, copied: false });
 });
 
 test('sync rejects an oversized merge before publishing while the local library remains exportable', { timeout: 120000 }, async t => {

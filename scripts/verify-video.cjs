@@ -10,7 +10,11 @@ function compile(path, context) {
   vm.runInNewContext(source, context)
 }
 const live = {}
-compile('miniprogram/utils/live-photo.ts', { exports: live })
+compile('miniprogram/pages/compose/live-photo-util.ts', { exports: live })
+
+function tapUploadCancel(page) {
+  page.onCancelUpload({ currentTarget: { dataset: { attempt: page.data.uploadAttempt } } })
+}
 
 async function main() {
   let page, picker, modal, failSave = false, addCalls = 0
@@ -23,10 +27,23 @@ async function main() {
     switchTab() {},
   }
   const modules = {
-    '../../utils/live-photo': live,
-    '../../services/store': { getCouple: () => ({ quota: { maxMediaPerMoment: 12, maxMediaItems: 100 }, usage: { mediaItems: 0 } }), addMoment: async () => { addCalls++ } },
-    '../../services/session': { getSession: () => session },
-    '../../services/compose-draft': { saveComposeDraft: async draft => { if (failSave) throw new Error('磁盘已满'); saved.push(draft) }, clearComposeDraft() {} },
+    './live-photo-util': live,
+    '../../services/store': { getCouple: () => ({ quota: { maxMediaPerMoment: 12, maxMediaItems: 100 }, usage: { mediaItems: 0 } }),
+    },
+    './compose-store': { addMoment: async () => { addCalls++ },
+    },
+    '../../services/session': {
+      getSession: () => session, syncSession: async () => session,
+      captureCoupleWriteSession: () => ({ getCurrent: () => session }),
+    },
+    '../../services/compose-draft': {
+      async saveComposeDraft(draft) {
+        if (failSave) throw new Error('磁盘已满')
+        saved.push(draft)
+        return { draft, missingMedia: false, temporaryMedia: false, isCurrent: () => true }
+      },
+      clearComposeDraft() {},
+    },
     '../../services/date': { todayKey: () => '2026-01-01' },
     '../../services/theme': { getThemeStyle: () => '' },
   }
@@ -36,8 +53,13 @@ async function main() {
     console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, Date, Math, Number, Error,
   })
   function fresh() {
-    page.data = { ...page.data, content: '', images: [], livePhotos: [], video: '', videoCover: '', voice: null, editing: false, pendingResult: false }
+    page.data = { ...page.data, content: '', images: [], livePhotos: [], video: '', videoCover: '', voice: null, editing: false,
+      pendingResult: false, publishCorrection: false, existingMomentId: '', saved: false, returning: false, returnFailed: false,
+      missingDraftMedia: false, draftSaveStatus: '' }
+    page.clearReturnTimer()
     page.requestId = 'test'; page.editId = ''; page.skipDraftSaveOnUnload = false; page.draftIdentity = { ...session }
+    page.restoredDraftRequestId = ''
+    page.pageHidden = false; page.pendingMediaReceipts = []; page.trustedUploadReceipts = []
     page.draftSaveQueue = Promise.resolve()
     page.setData = values => Object.assign(page.data, values)
     saved.length = 0; toasts.length = 0; picker = null; modal = null; failSave = false; addCalls = 0
@@ -55,11 +77,18 @@ async function main() {
   assert.equal(page.data.mediaRemaining, 9); await page.draftSaveQueue; assert.equal(saved.at(-1).images[0], '/photo.jpg')
   page.onPickAlbum()
   assert.deepEqual(Array.from(picker.mediaType), ['image'], 'An existing video leaves only photos available in the album')
-  page.onRemoveVideo()
+  picker.fail({ errMsg: 'chooseMedia:fail cancel' })
+  page.onRemoveVideo({ currentTarget: { dataset: { src: page.data.video } } })
   page.onPickAlbum()
   assert.deepEqual(Array.from(picker.mediaType), ['image', 'video'])
+  picker.fail({ errMsg: 'chooseMedia:fail cancel' })
   await page.draftSaveQueue
-  fresh(); page.onPickLivePhoto(); assert.match(modal.content, /视频/); modal.success({ confirm: true }); picker.success({ tempFiles: [video(3)] })
+  fresh(); page.onPickLivePhoto(); assert.match(modal.content, /整段视频.*循环播放.*普通视频/); modal.success({ confirm: true })
+  assert.deepEqual(Array.from(picker.mediaType), ['video'])
+  assert.equal(live.canUseAsLivePhoto({ ...video(3), fileType: 'image' }), false, 'an explicit image type beats a video-looking suffix')
+  assert.equal(live.canUseAsLivePhoto({ ...video(3), fileType: undefined }), true, 'older picker results can use a video suffix')
+  picker.success({ tempFiles: [video(120)] })
+  assert.equal(page.data.livePhotos[0].duration, 120, 'the explicit picker keeps the whole selected compatible video')
   assert.equal(page.data.livePhotos.length, 1); assert.equal(page.data.video, ''); assert.equal(page.data.canPost, true)
   assert.equal(page.data.mediaRemaining, 10); await page.draftSaveQueue; assert.equal(saved.at(-1).livePhotos[0].video, '/movie.mp4')
   fresh(); page.onPickLivePhoto(); modal.success({ confirm: true }); picker.success({ tempFiles: [{ fileType: 'image', tempFilePath: '/photo.jpg' }] })
@@ -75,12 +104,52 @@ async function main() {
   picker.success({ tempFiles: [video(3)] }); assert.equal(page.data.video, ''); assert.match(toasts.at(-1), /两个媒体名额/)
   fresh(); page.onPickVideo(); page.data.images = Array.from({ length: 11 }, (_, i) => String(i))
   picker.success({ tempFiles: [video(3)] }); assert.equal(page.data.video, ''); assert.match(toasts.at(-1), /两个媒体名额/)
-  fresh(); page.onPickVideo(); page.data.video = '/other.mp4'; picker.success({ tempFiles: [video(3)] }); assert.equal(page.data.video, '/other.mp4'); assert.match(toasts.at(-1), /已有一条视频/)
-  fresh(); page.data.images = Array.from({ length: 12 }, (_, i) => String(i)); page.onPickVideo(); assert.equal(picker, null); assert.match(toasts.at(-1), /名额已满/)
-  fresh(); failSave = true; page.saveDraft(); await new Promise(resolve => setTimeout(resolve, 0)); assert.ok(toasts.some(t => /草稿未能保存/.test(t)))
-  await page.onSubmit(); assert.equal(addCalls, 0); assert.ok(toasts.some(t => /草稿未能保存/.test(t)))
-  failSave = false; await page.onSubmit(); assert.equal(addCalls, 1); assert.equal(saved.at(-1).pendingResult, false)
-  let current = { coupleId: 'A', role: 'A', openid: 'alice' }, copy
+  fresh()
+  page.onPickVideo()
+  page.data.video = '/other.mp4'
+  page.data.videoCover = '/other-cover.jpg'
+  picker.success({ tempFiles: [video(3)] })
+  await page.draftSaveQueue
+  assert.equal(page.data.video, '/other.mp4')
+  assert.equal(page.data.videoCover, '/other-cover.jpg')
+  assert.equal(saved.length, 0, 'A stale picker must not save a draft after the video changes')
+  assert.deepEqual(toasts, [], 'An ignored picker result should stay silent')
+
+  fresh()
+  page.data.images = Array.from({ length: 12 }, (_, i) => String(i))
+  await page.onPickVideo()
+  await page.draftSaveQueue
+  assert.equal(page.data.video, '')
+  assert.equal(page.data.mediaRemaining, 0)
+  assert.equal(picker, null)
+  assert.deepEqual(toasts, ['媒体名额已满'])
+  assert.equal(saved.length, 0)
+  fresh()
+  const composeTemplate = fs.readFileSync('miniprogram/pages/compose/compose.wxml', 'utf8')
+  assert.match(composeTemplate, /<view\b[^>]*\bwx:if="\{\{draftSaveStatus === 'failed'\}\}"[^>]*>草稿未能保存<\/view>/)
+  page.data.content = '写盘失败后仍可重试'
+  failSave = true
+  await assert.rejects(page.saveDraft(), /磁盘已满/)
+  assert.equal(page.data.draftSaveStatus, 'failed')
+  assert.equal(saved.length, 0)
+  assert.deepEqual(toasts, [])
+
+  const failedSubmit = page.onSubmit()
+  assert.equal(page.data.draftSaveStatus, 'saving')
+  await failedSubmit
+  assert.equal(page.data.draftSaveStatus, 'failed')
+  assert.equal(addCalls, 0)
+  assert.equal(saved.length, 0)
+  assert.equal(page.data.content, '写盘失败后仍可重试')
+  assert.deepEqual(toasts, ['磁盘已满'])
+
+  failSave = false
+  await page.onSubmit()
+  assert.equal(addCalls, 1)
+  assert.equal(saved.at(-1).content, '写盘失败后仍可重试')
+  assert.equal(saved.at(-1).pendingResult, false)
+  assert.equal(page.data.draftSaveStatus, 'saved')
+  let current = { status: 'ready', coupleId: 'A', role: 'A', openid: 'alice' }, copy
   const storage = new Map([['OURS_DRAFT_V2_B_B_new', { content: 'B原有草稿' }]])
   const draftService = {}
   const fileSystem = {
@@ -97,12 +166,19 @@ async function main() {
   })
   compile('miniprogram/services/compose-draft.ts', {
     exports: draftService,
-    require: id => id === './session' ? { requireSession: () => current, coupleId: () => current.coupleId } : { todayKey: () => '2026-01-01' },
+    require: id => id === './session' ? {
+      requireSession: () => current,
+      getVerifiedReadySession: () => current.status === 'ready' ? current : null,
+      captureCoupleWriteSession: () => {
+        const { coupleId, role, openid } = current
+        return { getCurrent: () => current.coupleId === coupleId && current.role === role && current.openid === openid ? current : null }
+      },
+    } : { todayKey: () => '2026-01-01' },
     wx,
     Promise, Date, Math, Map, Error,
   })
   for (const changed of [{ coupleId: 'B', role: 'B', openid: 'bob' }, { coupleId: 'A', role: 'A', openid: 'other' }, { coupleId: 'A', role: 'B', openid: 'alice' }]) {
-    current = { coupleId: 'A', role: 'A', openid: 'alice' }
+    current = { status: 'ready', coupleId: 'A', role: 'A', openid: 'alice' }
     const pending = draftService.saveComposeDraft({ requestId: Math.random().toString(), images: ['/photo.jpg'], video: '', videoCover: '', livePhotos: [], voice: null })
     current = changed; copy.success()
     await assert.rejects(pending, /切换/)
@@ -118,6 +194,7 @@ async function main() {
     callFunction: async ({ data: { action, payload } }) => {
       calls.push({ action, payload })
       if (action === 'addMoment') return createResult(payload)
+      if (action === 'registerUploadIntent') return { result: { ok: true, data: { cloudPath: payload.cloudPath } } }
       return { result: { ok: true, data: action === 'getPublishedMoment' ? published : null } }
     },
     uploadFile(options) {
@@ -139,10 +216,19 @@ async function main() {
     '../utils/async-pool': pool,
     './session': { coupleId: () => session.coupleId, requireSession: () => session, getSession: () => session },
   }
-  compile('miniprogram/services/store.ts', {
-    exports: store, require: id => storeModules[id] || fallback, wx, Error, setTimeout: setImmediate,
+  const mediaUpload = {}
+  compile('miniprogram/services/media-upload.ts', { exports: mediaUpload, wx })
+  compile('miniprogram/pages/compose/compose-store.ts', {
+    exports: store, wx, Error, setTimeout: setImmediate,
+    require: id => ({
+      '../../services/cloud-api': storeModules['./cloud-api'],
+      '../../services/session': storeModules['./session'],
+      '../../services/store': modules['../../services/store'],
+      '../../services/media-upload': mediaUpload,
+      '../../utils/async-pool': pool,
+    })[id] || fallback,
   })
-  Object.assign(modules['../../services/store'], store)
+  Object.assign(modules['./compose-store'], store)
   Object.assign(modules['../../services/compose-draft'], draftService)
   const storedDraft = () => draftService.readComposeDraft()
   const created = () => calls.filter(call => call.action === 'addMoment')
@@ -159,7 +245,7 @@ async function main() {
   const cancelled = page.onSubmit()
   await nextTurn()
   assert.equal(copy.srcPath, '/photo.jpg')
-  page.onCancelUpload()
+  tapUploadCancel(page)
   copy.success()
   await nextTurn()
   assert.equal(uploads.length, 0, '取消后完成草稿复制不能触发上传')
@@ -168,11 +254,14 @@ async function main() {
   assert.equal(page.data.posting, false)
   assert.equal(storedDraft().content, '原草稿')
   assert.match(storedDraft().images[0], /^\/data\/ours-draft-test\//)
+  const verifiedCopy = storedDraft().images[0]
+  fileSystem.accessSync = file => assert.notEqual(file, '/photo.jpg', 'original temporary file expired')
   editContent('手动重试')
   createResult = createSuccess
   const retried = page.onSubmit()
   await nextTurn()
   assert.equal(uploads.length, 1)
+  assert.equal(uploads[0].options.filePath, verifiedCopy, '#22 upload uses the verified draft copy')
   uploads[0].options.success({ fileID: 'cloud://test/photo' })
   await retried
   assert.equal(created().length, 1)
@@ -204,9 +293,9 @@ async function main() {
   assert.equal(storedDraft().pendingResult, false)
   editContent('语音失败后仍可编辑')
   assert.equal(page.data.content, '语音失败后仍可编辑')
-  assert.ok(toasts.includes('语音上传失败'))
+  assert.ok(toasts.includes('上传语音失败 · 第 1 个文件，请重试'))
 
-  page.onRemoveVoice()
+  page.onRemoveVoice({ currentTarget: { dataset: { path: page.data.voice.path } } })
   clearTimeout(page.draftTimer)
   createResult = () => ({ result: { ok: false, error: '发布被拒绝' } })
   await page.onSubmit()
@@ -221,7 +310,7 @@ async function main() {
   const unconfirmed = page.onSubmit()
   await nextTurn()
   assert.equal(page.data.canCancelUpload, false)
-  page.onCancelUpload()
+  tapUploadCancel(page)
   assert.ok(!toasts.includes('正在取消…'))
   await unconfirmed
   assert.equal(created().length, 3, '创建请求按原有策略重试一次')
@@ -237,6 +326,136 @@ async function main() {
   await page.onSubmit()
   assert.equal(created().length, 3, '确认已有记录时不得再次创建')
   assert.equal(storedDraft(), null)
+  console.log('PASS #22: 发布上传使用已校验草稿副本')
+
+  fresh()
+  page.requestId = 'copy-failure'
+  page.data.content = '本地复制受限时的新文字'
+  page.data.images = ['/photo.jpg']
+  const existingFiles = new Set(['/photo.jpg'])
+  fileSystem.accessSync = file => assert.ok(existingFiles.has(file))
+  fileSystem.copyFile = options => options.fail(new Error('draft directory full'))
+  calls.length = 0
+  uploads.length = 0
+  published = null
+  createResult = payload => {
+    const draft = storedDraft()
+    assert.equal(draft.requestId, 'copy-failure')
+    assert.equal(draft.content, page.data.content)
+    assert.equal(draft.pendingResult, true, 'the outgoing receipt must be protected before create')
+    assert.equal(draft.pendingMediaReceipts, undefined)
+    assert.equal(draft.trustedUploadReceipts.length, 1)
+    assert.deepEqual(JSON.parse(draft.trustedUploadReceipts[0])[0], [payload.images[0]])
+    published = createSuccess(payload).result.data
+    throw new Error('create response lost')
+  }
+  const resultLost = page.onSubmit()
+  await nextTurn()
+  assert.equal(uploads.length, 1)
+  assert.equal(uploads[0].options.filePath, '/photo.jpg', 'a readable original remains eligible for upload')
+  assert.equal(storedDraft().pendingResult, false, 'copy fallback itself is not a sent request')
+  uploads[0].options.success({ fileID: 'cloud://test/fallback' })
+  await resultLost
+  assert.equal(created().length, 2)
+  assert.ok(created().every(({ payload }) => payload.images[0] === 'cloud://test/fallback'))
+  existingFiles.delete('/photo.jpg')
+  fresh()
+  await page.restoreDraft()
+  assert.equal(page.data.pendingResult, true)
+  assert.equal(page.data.missingDraftMedia, true)
+  const callsBeforeConfirmation = calls.length
+  await page.onSubmit()
+  assert.deepEqual(calls.slice(callsBeforeConfirmation).map(({ action }) => action), ['getPublishedMoment'])
+  assert.equal(uploads.length, 1, 'reopening confirms the existing record without another upload')
+  assert.equal(storedDraft(), null)
+
+  fresh()
+  page.requestId = 'rejected-fallback'
+  page.data.content = '发布被明确拒绝时保留草稿'
+  page.data.images = ['/photo.jpg']
+  existingFiles.add('/photo.jpg')
+  published = null
+  calls.length = 0
+  uploads.length = 0
+  createResult = () => {
+    assert.equal(storedDraft().pendingResult, true)
+    assert.equal(storedDraft().trustedUploadReceipts.length, 1)
+    return { result: { ok: false, error: '发布被拒绝' } }
+  }
+  const rejectedFallback = page.onSubmit()
+  await nextTurn()
+  assert.equal(uploads.length, 1)
+  uploads[0].options.success({ fileID: 'cloud://test/rejected-fallback' })
+  await rejectedFallback
+  assert.equal(created().length, 1)
+  assert.equal(storedDraft().pendingResult, false)
+  assert.equal(storedDraft().trustedUploadReceipts.length, 0)
+  assert.equal(storedDraft().images[0], '/photo.jpg')
+  assert.equal(toasts.at(-1), '发布被拒绝')
+  existingFiles.delete('/photo.jpg')
+
+  fresh()
+  page.requestId = 'unreadable-original'
+  page.data.content = '原素材已失效时仍保留文字'
+  page.data.images = ['/photo.jpg']
+  published = null
+  calls.length = 0
+  uploads.length = 0
+  await page.onSubmit()
+  assert.equal(calls.length, 0)
+  assert.equal(uploads.length, 0)
+  assert.equal(storedDraft().content, page.data.content)
+  assert.equal(storedDraft().pendingResult, false)
+  assert.equal(page.data.missingDraftMedia, true)
+  assert.equal(page.data.images.length, 0, 'a newly detected missing image is removed from the current page')
+  fresh()
+  await page.restoreDraft()
+  await page.onSubmit()
+  assert.equal(calls.length, 0, 'reopening a filtered draft cannot silently publish without its media')
+  page.onSkipMissingDraftMedia()
+  assert.equal(page.data.missingDraftMedia, true, 'opening the dialog does not acknowledge the loss')
+  modal.success({ confirm: true })
+  await page.draftSaveQueue
+  assert.equal(storedDraft().missingMedia, false)
+  assert.equal(calls.length, 0, 'confirming the skip only saves the draft')
+  createResult = createSuccess
+  await page.onSubmit()
+  assert.equal(created().length, 1)
+  assert.deepEqual(Array.from(created()[0].payload.images), [])
+  console.log('PASS #23: 原素材回退、发出前持久化请求保护、失效素材阻止发布及重开确认')
+
+  for (const cancelDuring of ['metadata', 'compression']) {
+    fresh()
+    page.requestId = `cancel-${cancelDuring}`
+    page.data.video = '/movie.mp4'
+    existingFiles.add('/movie.mp4')
+    fileSystem.copyFile = options => { existingFiles.add(options.destPath); options.success() }
+    calls.length = 0
+    uploads.length = 0
+    let metadata, compression
+    wx.getVideoInfo = options => { metadata = options }
+    wx.compressVideo = options => { compression = options }
+    const cancelling = page.onSubmit()
+    await nextTurn()
+    assert.ok(metadata, 'the actual submit reached video metadata')
+    assert.match(metadata.src, /^\/data\/ours-draft-cancel-/)
+    if (cancelDuring === 'compression') {
+      metadata.success({ width: 1280, height: 720, bitrate: 1500, fps: 30 })
+      await nextTurn()
+      assert.ok(compression)
+    }
+    const actionsBeforeCancel = calls.map(({ action }) => action)
+    tapUploadCancel(page)
+    if (cancelDuring === 'metadata') metadata.success({ width: 1280, height: 720 })
+    else compression.success({ tempFilePath: '/compressed.mp4' })
+    await cancelling
+    if (cancelDuring === 'metadata') assert.equal(compression, undefined)
+    assert.deepEqual(calls.map(({ action }) => action), actionsBeforeCancel, 'no further validation or create after cancellation')
+    assert.equal(uploads.length, 0)
+    assert.equal(page.data.pendingResult, false)
+    assert.ok(toasts.includes('已取消上传'))
+  }
+  console.log('PASS #25: 取消后到达的视频信息与压缩回调均不推进发布')
   console.log('视频、实况与发布草稿行为回归通过')
 }
 main().catch(error => { console.error(error); process.exitCode = 1 })

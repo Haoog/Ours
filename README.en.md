@@ -20,11 +20,26 @@ This repository includes the Mini Program, cloud functions, and a standalone web
 | Places, collections, and recaps | View recorded locations on a map, browse collections by tag or place, and explore monthly statistics and photo recaps across years. |
 | Shared interactions | Comment on memories and leave likes. Authors can edit an entry's text, date, tag, and location. |
 | Days together and anniversaries | Track your days together, manage anniversaries, and see the next anniversary countdown on the home page. |
-| Personal settings | Update your own avatar, nickname, and relationship start date. Choose from Lavender, Peach, Mint, and Sky themes. |
+| Personal settings | Update your own avatar, nickname, and relationship start date. Choose from five themes: Lavender (Warm Paper), Peach (Dusk), Mint (Forest Mist), Sky (Sea Salt), and Darkroom. |
 | Memory backups | Export records and original media as ZIP volumes, including records, a media manifest, and an export status report. |
 | Standalone admin console | Administrators can issue access codes, inspect spaces and members, adjust quotas, browse records and media, and delete spaces. |
 
 The Mini Program currently has three tabs: **Home (首页) / Memories (回忆) / Us (我们)**. Drafts are saved locally, with reliability handling for publishing retries, like retries, and media cleanup.
+
+### Eight companion features
+
+| Feature | Where to find it |
+| --- | --- |
+| Desk notes | On Home, write, reply to, acknowledge, and browse notes. Your newest unread incoming note appears first. |
+| Pick an old memory | Draw a past entry on Home, then open it, draw again, or save a postcard. |
+| Mood stamps | Add one of eight stamps when writing or editing: Sunny, Rainy, Snowy, Sunset, Cozy, Tipsy, In Love, or Healing. |
+| Time capsules | Set an opening date when writing a memory. Home highlights capsules that open today. Content, location, and media stay sealed until then. |
+| First visits | The places map shows the earliest valid memory date for each stop and city. |
+| Memory reels | Browse memories in sequence from Collections and Recaps. |
+| Year in review | Memories → Recaps shows daily activity and anniversaries in a yearly heatmap. |
+| Shared wishes | Open the wish list from Home or Us to add wishes together, mark them fulfilled, and link memories. |
+
+Shared collections support adding memories from their detail page and rearranging entries together. Sealed capsules can be added once they open. Postcards are also available from Us and monthly recaps.
 
 ## Technology
 
@@ -32,7 +47,7 @@ The Mini Program currently has three tabs: **Home (首页) / Memories (回忆) /
 | --- | --- |
 | WeChat Mini Program | Native Mini Program APIs, TypeScript, WXML, WXSS |
 | Application backend | WeChat Cloud Development, Node.js, `wx-server-sdk`, cloud database and storage |
-| Web admin console | React 18, TypeScript, Vite 5, CloudBase Web SDK |
+| Web admin console | React 18, TypeScript, Vite 6, CloudBase Web SDK |
 | Admin API | Node.js, `@cloudbase/node-sdk`, administrator allowlist checks |
 | Backup export | `archiver`, producing ZIP files with JSON records and original media |
 
@@ -42,14 +57,30 @@ The Mini Program currently has three tabs: **Home (首页) / Memories (回忆) /
 .
 |-- miniprogram/               # WeChat Mini Program
 |   |-- pages/                # Home, memories, profile, composer, details, activation, invites
-|   |-- subpages/             # Source for anniversaries, the places map, backup, and other subpages
-|   |-- components/           # Live Photo and places map components
+|   |-- custom-tab-bar/       # Custom bottom navigation
+|   |-- subpages/             # Anniversaries, places map, backup, and other subpages
+|   |   |-- curated/          # Shared collections
+|   |   `-- wishes/           # Shared wishes
+|   |-- components/           # Shared components (also includes Live Photo and the places map)
+|   |   |-- bottom-sheet/
+|   |   |-- collection-cover/
+|   |   |-- empty-state/
+|   |   |-- memory-reel/
+|   |   |-- nav-bar/
+|   |   |-- postcard-sheet/
+|   |   |-- thumbnail-image/
+|   |   |-- ui-icon/
+|   |   `-- voice-wave/
+|   |-- cos-trial/            # COS trial subpackage
 |   |-- services/             # Sessions, data access, drafts, themes, and caches
 |   |-- utils/                # Date, media, and timeline utilities
 |   `-- config/env.ts         # Mini Program cloud environment configuration
 |-- cloudfunctions/
 |   |-- ours/                 # Mini Program application backend
-|   `-- admin-api/            # Web admin console backend
+|   |   |-- curated.js        # Shared collection operations
+|   |   `-- wishes.js         # Shared wish operations
+|   |-- admin-api/            # Web admin console backend
+|   `-- cos-trial/            # COS trial backend
 |-- admin-web/                # Standalone React admin console
 |-- cloud/README.md           # Cloud deployment, collections, and indexes
 |-- docs/                     # Product documentation
@@ -59,7 +90,7 @@ The Mini Program currently has three tabs: **Home (首页) / Memories (回忆) /
 `-- README.en.md              # English README
 ```
 
-Available page routes are defined in [`miniprogram/app.json`](./miniprogram/app.json).
+The nine subpackages are `pages/moment-detail`, `pages/compose`, `pages/bind`, `subpages/curated`, `subpages/map`, `subpages/anniversaries`, `subpages/wishes`, `subpages/backup`, and the independent `cos-trial` package. See [`miniprogram/app.json`](./miniprogram/app.json). Wishes use `couples.wishes` and `couples.wishVersion`. Memories store optional `moments.mood` and `moments.unlockDate`.
 
 ## Getting started
 
@@ -176,6 +207,9 @@ Run these commands from the **repository root**:
 | `npm --prefix cloudfunctions/admin-api ci` | Install admin cloud function dependencies for the SDK smoke test. |
 | `npm run typecheck` | Check Mini Program TypeScript types. |
 | `npm run verify:core` | Verify core workflows with a local mock database and WeChat APIs, without connecting to production data. |
+| `npm run verify:frontend` | Run regressions for page interactions, lifecycle, and accessibility. |
+| `npm run verify:features` | Verify features such as search, media, uploads, and backups. |
+| `npm run verify:curated` | Verify curated collections and collection covers. |
 | `npm --prefix admin-web ci` | Install admin console dependencies. |
 | `npm run admin:dev` | Start the admin development server; configure `admin-web/.env` first. |
 | `npm run admin:build` | Type-check and build the admin console into `admin-web/dist/`. |

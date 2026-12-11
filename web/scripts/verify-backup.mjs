@@ -29,6 +29,10 @@ await assert.rejects(readBackup(backup.slice(0, backup.size - 1)), /不完整/);
 await assert.rejects(readBackup(new Blob([backup, new Uint8Array([0])])), /长度不匹配/);
 await assert.rejects(readBackup(await createBackup([original, original])), /无效或重复/);
 await assert.rejects(readBackup(await createBackup([{ ...original, date: '2023-02-29' }])), /无效或重复/);
+for (const type of ['image/svg+xml', 'image/svg', 'image/vendor+xml', 'video/html']) {
+  const media = [{ ...original.media[0], type }];
+  await assert.rejects(readBackup(await createBackup([{ ...original, media }])), /媒体信息无效/);
+}
 assert.equal(validDate('2024-02-29'), true);
 assert.equal(validDate('1900-02-29'), false);
 console.log('Backup round trip, byte integrity, corruption, duplicate IDs and dates: passed.');

@@ -1,36 +1,46 @@
 <view class="page grain" style="{{themeStyle}}">
   <view class="poster fade-in card-soft">
-    <text class="poster__tag tag tag--accent">邀请她</text>
-    <text class="poster__title serif">{{youName}} &amp; {{themName}}</text>
-    <text class="poster__sub">从 {{startDate}} 起，一起使用 Ours</text>
+    <ui-icon name="sparkles" color="accent" size="44" />
+    <text class="poster__tag">OURS · 双人邀请</text>
+    <text class="poster__title serif">{{youName + ' & ' + themName}}</text>
+    <view class="poster__ornament" aria-hidden="true"><ui-icon name="rings" size="30" color="accent" /></view>
+    <text wx:if="{{startDate}}" class="poster__sub">始于 {{startDate}}</text>
   </view>
 
-  <view class="steps">
-    <view class="step card-soft">
-      <text class="step__no">1</text>
-      <text class="step__text">点击下方按钮分享给她</text>
-    </view>
-    <view class="step card-soft">
-      <text class="step__no">2</text>
-      <text class="step__text">她打开卡片即可加入</text>
-    </view>
-    <view class="step card-soft">
-      <text class="step__no">3</text>
-      <text class="step__text">记录只属于你们两个人</text>
-    </view>
-  </view>
-
-  <text wx:if="{{inviteError}}" class="note">{{inviteError}}</text>
-  <text wx:if="{{inviteLoading}}" class="note">正在准备邀请链接…</text>
-  <block wx:elif="{{inviteAvailable}}">
-    <block wx:if="{{inviteReady}}">
-      <button open-type="share" class="share-btn">分享给她</button>
-      <button class="btn-action btn-action--ghost note" bindtap="onGenerateInvite">重新生成链接</button>
+  <view class="invite-actions">
+    <text wx:if="{{inviteNotice}}" class="note note--status" aria-role="status">{{inviteNotice}}</text>
+    <text wx:if="{{inviteError && !inviteChecking}}" class="note note--status" aria-role="status">{{inviteError}}</text>
+    <text wx:if="{{joinedNavigationError}}" class="note note--status" aria-role="status">{{joinedNavigationError}}</text>
+    <block wx:if="{{joinedRevision}}">
+      <button hover-class="u-press" class="btn-action invite-button" loading="{{joinedNavigating}}" disabled="{{joinedNavigating}}" data-joined-revision="{{joinedRevision}}" bindtap="onContinueHome">前往首页</button>
+      <button hover-class="u-press" wx:if="{{joinedRefreshing || inviteError}}" class="btn-action btn-action--ghost" loading="{{joinedRefreshing}}" disabled="{{joinedRefreshing}}" data-joined-revision="{{joinedRevision}}" bindtap="onRetryJoinedMembers">{{joinedRefreshing ? '正在刷新成员信息…' : '刷新成员信息'}}</button>
     </block>
-    <button wx:else class="share-btn" bindtap="onGenerateInvite">生成邀请链接</button>
-    <text class="note">邀请链接有效期为 7 天，且只能连接一位成员</text>
-  </block>
-  <button wx:elif="{{inviteError}}" class="share-btn" bindtap="refreshInvite">重试</button>
-  <text wx:else class="note">当前空间无需邀请</text>
+    <text wx:elif="{{inviteLoading}}" class="note">正在准备邀请链接…</text>
+    <button wx:elif="{{inviteChecking}}" class="btn-action invite-button" loading disabled>{{inviteCheckFailed ? '正在重新校验邀请链接…' : '正在准备邀请函…'}}</button>
+    <block wx:elif="{{inviteCheckFailed}}">
+      <button hover-class="u-press" class="btn-action invite-button" bindtap="onRetryInviteValidation">重新校验邀请链接</button>
+      <button hover-class="u-press" class="btn-action btn-action--ghost" bindtap="onGenerateInvite">重新生成链接</button>
+      <text class="note">重新生成后，之前发出的邀请卡会失效。</text>
+    </block>
+    <button hover-class="u-press" wx:elif="{{invitePending}}" class="btn-action invite-button" bindtap="refreshInvite">恢复邀请链接</button>
+    <block wx:elif="{{inviteAvailable}}">
+      <block wx:if="{{inviteReady}}">
+        <button wx:if="{{shareRevision}}" open-type="share" hover-class="u-press" data-share-revision="{{shareRevision}}" class="btn-action invite-button">分享给 TA</button>
+        <button hover-class="u-press" wx:else class="btn-action invite-button" bindtap="onPrepareInvite">校验邀请链接</button>
+        <button hover-class="u-press" class="btn-action btn-action--ghost" bindtap="onGenerateInvite">重新生成链接</button>
+      </block>
+      <button wx:else class="btn-action invite-button" hover-class="u-press" bindtap="onGenerateInvite">生成邀请链接</button>
+      <text wx:if="{{shareConfirmationExpired}}" class="note">邀请函已过期，重新准备一份吧</text>
+      <text wx:elif="{{offerInviteReshare && !shareRevision}}" class="note">如需再次分享，请先校验这条邀请链接</text>
+      <text wx:else class="note">发给 TA 打开即可加入。邀请函 7 天内有效，只属于你们两个人。</text>
+    </block>
+    <button hover-class="u-press" wx:elif="{{inviteError}}" class="btn-action invite-button" bindtap="refreshInvite">重试</button>
+    <text wx:else class="note">两人已连结，无需再发邀请</text>
+  </view>
 
+  <view wx:if="{{!joinedRevision && !inviteLoading && (inviteAvailable || invitePending)}}" class="partner-check">
+    <button hover-class="u-press" class="btn-action btn-action--ghost partner-check__button" loading="{{checkingPartner}}" disabled="{{checkingPartner}}"
+      bindtap="onCheckPartner">{{checkingPartner ? '正在看看 TA 来了吗…' : '看看 TA 来了吗'}}</button>
+    <text wx:if="{{partnerCheckNotice}}" class="note" aria-role="status">{{partnerCheckNotice}}</text>
+  </view>
 </view>

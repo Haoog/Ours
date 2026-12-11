@@ -315,6 +315,7 @@ function validateManifest(manifest) {
 // mentioning a cloud:// URL is not itself a media reference.
 function validateReferences(records, manifestByID) {
   const references = new Set();
+  const previews = new Set();
   function add(value, required = false) {
     if (value === undefined || value === null || value === '') {
       if (required) fail('MEDIA', '记录中的媒体条目缺少文件引用。');
@@ -333,7 +334,13 @@ function validateReferences(records, manifestByID) {
     return value;
   }
   for (const record of [...records.moments, ...records.rants]) {
-    for (const value of list(record, 'images')) add(value, true);
+    const images = list(record, 'images');
+    for (const value of images) add(value, true);
+    for (const item of list(record, 'imagePreviews')) {
+      if (!isObject(item) || !images.includes(item.image) || images.includes(item.fileID) ||
+          typeof item.fileID !== 'string' || !item.fileID.startsWith('cloud://')) fail('MEDIA', '记录中的列表预览引用无效。');
+      previews.add(item.fileID);
+    }
     for (const value of list(record, 'videos')) add(value, true);
     add(record.videoCover);
     for (const item of list(record, 'livePhotos')) {
@@ -345,14 +352,19 @@ function validateReferences(records, manifestByID) {
       add(item.fileID, true);
     }
   }
+  let unpackedAvatars = 0;
   for (const key of ['memberA', 'memberB']) {
     const member = records.space[key];
     if (member === undefined || member === null) continue;
     if (!isObject(member)) fail('MEDIA', '空间成员信息无效。');
-    add(member.avatarUrl);
+    const avatar = member.avatarUrl;
+    if (typeof avatar === 'string' && avatar && !avatar.startsWith('cloud://')) unpackedAvatars++;
+    else add(avatar);
   }
   for (const id of references) if (!manifestByID.has(id)) fail('MEDIA', '记录引用的媒体未列入清单。');
-  for (const id of manifestByID.keys()) if (!references.has(id)) fail('MEDIA', '媒体清单包含记录中未引用的文件。');
+  for (const id of manifestByID.keys()) if (!references.has(id) && !previews.has(id)) fail('MEDIA', '媒体清单包含记录中未引用的文件。');
+  for (const id of references) previews.delete(id);
+  return { optionalPreviews: previews, unpackedAvatars };
 }
 
 /**
@@ -365,7 +377,7 @@ export async function parseWxBackup(selectedFiles) {
   const files = [];
   let totalArchiveBytes = 0;
   for (const file of selectedFiles) {
-    if (files.length >= WX_IMPORT_LIMITS.maxParts) fail('LIMIT', '所选分卷数量超过上限。');
+    if (files.length >= WX_IMPORT_LIMITS.maxParts) fail('LIMIT', `网页版每批最多导入 ${WX_IMPORT_LIMITS.maxParts} 卷。请只选同一批的全部 ZIP；旧备份超过上限时，可在小程序重新生成可拆分的备份。`);
     try { Blob.prototype.slice.call(file, 0, 0); } catch { fail('INVALID_INPUT', '所选内容必须是文件。'); }
     if (!Number.isSafeInteger(file.size) || file.size < 1 || file.size > WX_IMPORT_LIMITS.maxVolumeBytes) fail('LIMIT', '所选分卷为空或超过单卷大小上限。');
     totalArchiveBytes += file.size;
@@ -374,7 +386,8 @@ export async function parseWxBackup(selectedFiles) {
   }
   if (!files.length) fail('INVALID_INPUT', '请选择全部备份分卷。');
 
-  let recordsBytes, manifestBytes, records, manifest, manifestIndex, expectedParts, totalEntries = 0, totalMediaBytes = 0;
+  let recordsBytes, manifestBytes, records, manifest, manifestIndex, optionalPreviews, unpackedAvatars, expectedParts, batch;
+  let totalEntries = 0, totalMediaBytes = 0;
   const seenParts = new Set(), mediaEntries = new Map();
   for (const blob of files) {
     const entries = await readDirectory(blob);
@@ -386,18 +399,37 @@ export async function parseWxBackup(selectedFiles) {
     const statusBytes = await readJSONEntry(blob, byName.get('backup-status.json'), WX_IMPORT_LIMITS.maxStatusJsonBytes);
     const status = parseJSON(statusBytes, 'backup-status.json');
     if (!isObject(status) || !Number.isSafeInteger(status.part) || !Number.isSafeInteger(status.parts) || status.parts < 1 ||
-        status.parts > WX_IMPORT_LIMITS.maxParts || status.part < 0 || status.part >= status.parts || !Array.isArray(status.missing) || status.missing.length !== 0) {
+        status.part < 0 || status.part >= status.parts || !Array.isArray(status.missing)) {
       fail('PARTS', '分卷编号、总数或缺失媒体状态无效。');
     }
-    if (expectedParts === undefined) expectedParts = status.parts;
+    if (status.parts > WX_IMPORT_LIMITS.maxParts) {
+      fail('PARTS', `此备份共 ${status.parts} 卷，网页版每批最多导入 ${WX_IMPORT_LIMITS.maxParts} 卷。请在小程序重新生成可拆分的备份，可保留原日期范围，再逐批导入。`);
+    }
+    const volume = status.volumeManifest;
+    const hasBatch = isObject(volume) && (own(volume, 'batch') || own(volume, 'batches'));
+    if (hasBatch && (!Number.isSafeInteger(volume.batch) || !Number.isSafeInteger(volume.batches) ||
+        volume.batch < 1 || volume.batch > volume.batches || typeof volume.snapshotId !== 'string' || !/^[a-f0-9]{24}$/.test(volume.snapshotId) ||
+        volume.volume !== status.part + 1 || volume.volumes !== status.parts)) fail('PARTS', '分卷的备份批次信息无效。');
+    if (expectedParts === undefined) {
+      expectedParts = status.parts;
+      if (hasBatch) batch = { id: volume.snapshotId, number: volume.batch, total: volume.batches };
+    }
+    if (Boolean(batch) !== hasBatch || (hasBatch && (batch.id !== volume.snapshotId || batch.number !== volume.batch || batch.total !== volume.batches))) {
+      fail('PARTS', '所选 ZIP 来自不同备份批次。请只选同一批的全部分卷。');
+    }
     if (status.parts !== expectedParts || seenParts.has(status.part)) fail('PARTS', '分卷总数不一致或分卷重复。');
     seenParts.add(status.part);
     if (!recordsBytes) {
       recordsBytes = thisRecords; manifestBytes = thisManifest;
       records = parseJSON(recordsBytes, 'records.json'); validateRecords(records);
       manifest = parseJSON(manifestBytes, 'media-manifest.json'); manifestIndex = validateManifest(manifest);
+      ({ optionalPreviews, unpackedAvatars } = validateReferences(records, manifestIndex.byID));
     } else if (!equalBytes(recordsBytes, thisRecords) || !equalBytes(manifestBytes, thisManifest)) {
       fail('PARTS', '各分卷的记录或完整媒体清单不一致。');
+    }
+    const requiredMissing = status.missing.filter(item => !optionalPreviews.has(item?.fileID));
+    if (requiredMissing.length) {
+      fail('PARTS', `第 ${status.part + 1} 卷有 ${requiredMissing.length} 个媒体缺失，无法导入此批次。请查看卷内的 backup-status.json，恢复源文件后重新生成备份。`);
     }
     for (const entry of entries) {
       if (FIXED_FILES.has(entry.name)) continue;
@@ -407,26 +439,31 @@ export async function parseWxBackup(selectedFiles) {
       if (own(item, 'size') && item.size !== entry.size) fail('MEDIA', '媒体文件大小与清单不一致。');
       totalMediaBytes += entry.size;
       if (totalMediaBytes > WX_IMPORT_LIMITS.maxTotalMediaBytes) fail('LIMIT', '媒体总大小超过上限。');
-      mediaEntries.set(entry.name, { blob, entry, item });
+      mediaEntries.set(entry.name, { blob, entry });
     }
   }
   if (files.length !== expectedParts || seenParts.size !== expectedParts) fail('PARTS', '备份分卷不完整，请选择所有分卷。');
   for (let part = 0; part < expectedParts; part++) if (!seenParts.has(part)) fail('PARTS', '备份缺少分卷。');
-  if (mediaEntries.size !== manifest.length) fail('MEDIA', '备份缺少媒体清单中的文件。');
-  validateReferences(records, manifestIndex.byID);
-
   const mediaByFileID = new Map();
   for (const item of manifest) {
-    const { blob, entry } = mediaEntries.get(item.path);
+    const archived = mediaEntries.get(item.path);
+    if (!archived) {
+      if (optionalPreviews.has(item.fileID)) continue;
+      fail('MEDIA', '备份缺少媒体清单中的文件。');
+    }
+    const { blob, entry } = archived;
     await verifyMediaCRC(blob, entry);
     mediaByFileID.set(item.fileID, Blob.prototype.slice.call(blob, entry.dataOffset, entry.dataOffset + entry.size));
   }
+  const allKnownMediaReferencesPresent = [...optionalPreviews].every(id => mediaByFileID.has(id));
   return {
     records, manifest, mediaByFileID, parts: expectedParts, limits: WX_IMPORT_LIMITS,
-    checks: Object.freeze({ zipCRC32: true, allKnownMediaReferencesPresent: true, crossBackupIdentityVerified: false, mediaAuthenticityVerified: false }),
+    ...(batch ? { batch } : {}),
+    checks: Object.freeze({ zipCRC32: true, allKnownMediaReferencesPresent, crossBackupIdentityVerified: !!batch, mediaAuthenticityVerified: false }),
     warnings: [
-      '仅检查小程序已知媒体字段及成员头像；未知自定义字段可能包含未识别的引用。',
-      '旧备份没有可靠的跨卷备份标识；即使记录和清单相同，也无法保证分卷来自同一次备份。',
+      '已检查小程序已知媒体字段和云端头像。自定义字段可能含有未识别的引用。',
+      ...(unpackedAvatars ? [`${unpackedAvatars} 个历史头像未打包。网页版会跳过这些头像，回忆仍可预览。`] : []),
+      ...(batch ? [] : ['旧备份没有可靠的跨卷备份标识；即使记录和清单相同，也无法保证分卷来自同一次备份。']),
       '媒体没有可信内容哈希；ZIP CRC-32 只能发现常见损坏，不能证明媒体内容真实或未被篡改。',
       '解析不会写入数据；后续导入必须由用户确认并明确冲突处理策略，不能自动覆盖。',
     ],

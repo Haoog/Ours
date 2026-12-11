@@ -1,5 +1,9 @@
 {
-  "navigationBarTitleText": "邀请码激活",
-  "navigationBarBackgroundColor": "#F5F3FA",
-  "navigationBarTextStyle": "black"
+  "navigationBarTitleText": "开启 Ours",
+  "navigationBarBackgroundColor": "#F6F2EC",
+  "navigationBarTextStyle": "black",
+  "backgroundColor": "#F6F2EC",
+  "usingComponents": {
+    "ui-icon": "/components/ui-icon/ui-icon"
+  }
 }

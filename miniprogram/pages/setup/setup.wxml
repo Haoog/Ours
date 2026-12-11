@@ -1,41 +1,69 @@
 <view class="page grain" style="{{themeStyle}}">
   <view class="hero fade-in">
-    <text class="hero__tag tag tag--accent">Ours</text>
-    <text class="hero__title serif">激活我们的空间</text>
-    <text class="hero__sub">请输入管理员提供的邀请码后开始使用</text>
+    <ui-icon name="sparkles" color="accent" size="42" />
+    <text class="hero__tag">OURS</text>
+    <block wx:if="{{activated}}">
+      <text class="hero__title serif">我们的空间</text>
+      <text class="hero__sub">从这里开始，留住你们的日常。</text>
+    </block>
+    <block wx:elif="{{connection === 'needsInviteCode'}}">
+      <text class="hero__title serif">开启我们的空间</text>
+      <text class="hero__sub">输入你们的专属口令，开启双人日记</text>
+    </block>
+    <block wx:else>
+      <text class="hero__title serif">连接我们的空间</text>
+      <text class="hero__sub">准备好后，就可以一起记录日常。</text>
+    </block>
   </view>
 
-  <view class="form card-soft">
+  <view wx:if="{{connection === 'needsInviteCode' && !activated}}" class="form card-soft">
     <view class="field">
       <text class="field__label">邀请码</text>
-      <input class="field__input field__input--code" placeholder="例如：OURS-7K9P-X2QD" value="{{accessCode}}" bindinput="onCodeInput" />
+      <input class="field__input field__input--code" cursor-spacing="24" confirm-type="next" aria-label="邀请码" placeholder="例如：OURS-7K9P-X2QD" placeholder-class="u-placeholder" value="{{accessCode}}" disabled="{{submitting || activated}}" bindinput="onCodeInput" />
+      <text wx:if="{{submissionError && submissionError.field !== 'date' && submissionError.field !== 'nickname'}}" class="field__error">{{submissionError.message}}</text>
     </view>
 
     <view class="field field--avatar">
       <text class="field__label">你的头像</text>
-      <button class="avatar-pick" open-type="chooseAvatar" bind:chooseavatar="onChooseAvatar">
+      <button class="avatar-pick" hover-class="u-press" aria-label="{{avatarUrl ? '更换我的头像' : '选择我的头像'}}" open-type="chooseAvatar" disabled="{{submitting || activated}}" bind:chooseavatar="onChooseAvatar">
         <image wx:if="{{avatarUrl}}" class="avatar-pick__img" src="{{avatarUrl}}" mode="aspectFill"></image>
-        <text wx:else class="avatar-pick__ph">＋</text>
+        <ui-icon wx:else name="camera" color="accent" size="36" />
       </button>
     </view>
 
     <view class="field">
       <text class="field__label">你的昵称</text>
-      <input class="field__input" type="nickname" placeholder="例如：我" value="{{nickname}}" bindinput="onNicknameInput" />
+      <input class="field__input" type="nickname" maxlength="128" cursor-spacing="32" confirm-type="done" aria-label="你的昵称" placeholder="例如：我" placeholder-class="u-placeholder" value="{{nickname}}" disabled="{{submitting || activated}}" bindinput="onNicknameInput" bindblur="onNicknameInput" />
+      <text wx:if="{{submissionError && submissionError.field === 'nickname'}}" class="field__error">{{submissionError.message}}</text>
     </view>
 
-    <picker mode="date" value="{{startDate}}" bindchange="onPickDate">
-      <view class="field field--picker">
+    <picker mode="date" value="{{startDate}}" end="{{dateEnd}}" disabled="{{submitting || activated}}" bindchange="onPickDate"
+      aria-role="button" aria-label="选择在一起的开始日期，当前 {{startDate || '未设置'}}">
+      <view class="field field--picker" hover-class="u-press">
         <text class="field__label">在一起从</text>
         <text class="field__val">{{startDate}}</text>
+        <ui-icon name="chevron-right" color="muted" size="26" />
       </view>
     </picker>
+    <text wx:if="{{submissionError && submissionError.field === 'date'}}" class="field__error">{{submissionError.message}}</text>
   </view>
 
-  <view class="setup-tip card-soft">
+  <view wx:if="{{activated || connection === 'needsInviteCode'}}" class="setup-tip {{statusMessage || (submissionError && !submissionError.uncertain) ? 'setup-tip--alert' : ''}}">
     <text wx:if="{{statusMessage}}">{{statusMessage}}</text>
-    <text wx:else>邀请码只能使用一次。激活后，你可以在“我们”页面邀请另一位成员加入。</text>
+    <text wx:elif="{{!activated}}">口令仅可使用一次。开启后，可在「我们」页邀请 TA 一起加入。</text>
+    <text wx:else>空间已连接。</text>
+  </view>
+  <view wx:else class="setup-tip {{statusMessage || (submissionError && !submissionError.uncertain) ? 'setup-tip--alert' : ''}}" aria-role="status">
+    <text wx:if="{{submissionError && !submissionError.uncertain}}">{{submissionError.message}}</text>
+    <text wx:elif="{{connection === 'connecting'}}">正在连接，请稍候…</text>
+    <text wx:elif="{{connection === 'unavailable'}}">空间暂未开启，稍后再试</text>
+    <text wx:else>暂时无法确认空间状态，请重试连接。</text>
   </view>
 
-  <view class="btn-action" hover-class="u-press" bindtap="onSubmit">{{submitting ? '正在激活…' : activated ? '进入首页' : '激活并开始使用'}}</view>
+  <button wx:if="{{!activated && (connection === 'retry' || connection === 'unavailable')}}" class="btn-action" hover-class="u-press" bindtap="onRetryConnection">{{connection === 'unavailable' ? '重新试试' : '重试连接'}}</button>
+
+  <button wx:if="{{avatarRetry && !avatarNeedsReselect}}" class="btn-action btn-action--ghost" hover-class="u-press" disabled="{{submitting || homeNavigationPending}}" bindtap="onRetryAvatar">重试保存头像</button>
+  <button wx:if="{{avatarRetry}}" class="btn-action btn-action--ghost" hover-class="u-press" open-type="chooseAvatar" disabled="{{submitting || homeNavigationPending}}" bind:chooseavatar="onChooseReplacementAvatar">重新选择头像</button>
+  <button wx:if="{{activated && detailNavigationFailed && !submitting}}" class="btn-action btn-action--ghost" hover-class="u-press" disabled="{{homeNavigationPending}}" bindtap="onFallbackHome">进入首页</button>
+  <button wx:if="{{activated || connection === 'needsInviteCode'}}" class="btn-action" hover-class="u-press" disabled="{{submitting || activationChecking || homeNavigationPending}}" loading="{{submitting}}" bindtap="onSubmit">{{submitting ? (activated ? '正在保存头像…' : '正在激活…') : activated ? (avatarRetry ? (returnToDetail ? '暂不设置头像，打开原回忆' : '暂不设置头像，进入首页') : (returnToDetail ? '打开原回忆' : '进入首页')) : '激活并开始使用'}}</button>
 </view>

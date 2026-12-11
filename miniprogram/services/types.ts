@@ -41,6 +41,9 @@ export interface MomentLocation {
   address: string
   latitude: number
   longitude: number
+  city?: string
+  addressComponent?: { city?: string }
+  address_component?: { city?: string }
 }
 
 export interface MomentVoice {
@@ -54,8 +57,99 @@ export interface MomentLivePhoto {
   duration: number
 }
 
-export type MomentTag = 'daily' | 'travel' | 'rant' | ''
+export type MomentTag = 'daily' | 'travel' | 'rant' | 'food' | 'date' | 'walk' | 'festival' | ''
+
+export type MomentMood = '' | 'sunny' | 'rainy' | 'snowy' | 'sunset' | 'cozy' | 'tipsy' | 'heart' | 'healing'
+
+export interface MomentEditFields {
+  images?: string[]
+  videoMedia?: { videos: string[]; videoCover: string }
+  livePhotos?: MomentLivePhoto[]
+  voices?: MomentVoice[]
+  content?: string
+  momentDate?: string
+  tag?: MomentTag
+  location?: MomentLocation | null
+  mood?: MomentMood
+  unlockDate?: string | null
+}
+
+export type MomentEditVersions = Partial<Record<keyof MomentEditFields, string>>
+
+export interface MomentEditBaseline {
+  fields: MomentEditFields
+  versions?: MomentEditVersions
+}
+
+export type WishCategory = 'travel' | 'food' | 'home' | 'ritual'
+
+export interface WishItem {
+  id: string
+  title: string
+  category: WishCategory
+  note?: string
+  createdAt: number
+  createdByRole: 'A' | 'B'
+  fulfilled: boolean
+  fulfilledAt?: number | null
+  fulfilledDate?: string | null
+  fulfilledByRole?: 'A' | 'B' | null
+  momentId?: string | null
+  coverUrl?: string
+}
+
+export interface WishListResponse {
+  items: WishItem[]
+  version: number
+  counts: { total: number; open: number; done: number }
+}
+
+export interface CapsuleSummaryItem {
+  id: string
+  unlockDate: string
+  daysLeft?: number
+  authorRole: 'A' | 'B'
+  createdAt: number
+}
+
+export interface CapsuleSummary {
+  lockedCount: number
+  nextLocked: CapsuleSummaryItem | null
+  unlockedToday: CapsuleSummaryItem[]
+}
+
+export interface YearHeatmapDay {
+  date: string
+  count: number
+  level: 0 | 1 | 2 | 3 | 4
+  anniversaryTitle?: string
+}
+
+export interface YearHeatmap {
+  year: number
+  totalMoments: number
+  activeDays: number
+  longestStreak: number
+  days: YearHeatmapDay[]
+}
+
+export interface MomentFilters {
+  tag?: MomentTag
+  mediaFilter?: 'image' | 'voice' | 'live' | 'video' | ''
+  authorFilter?: 'me' | 'partner' | ''
+  keyword?: string
+  locationName?: string
+  locationKey?: string
+  year?: number
+  month?: number
+  momentDate?: string
+}
 export type MomentKind = 'post' | 'system'
+
+export interface MomentImagePreview {
+  image: string
+  fileID: string
+}
 
 export interface Moment {
   id: string
@@ -67,6 +161,7 @@ export interface Moment {
   livePhotos?: MomentLivePhoto[]
   voices?: MomentVoice[]
   location: MomentLocation | null
+  locationKey?: string
   authorOpenid: string
   authorRole: 'A' | 'B'
   createdAt: number
@@ -75,17 +170,38 @@ export interface Moment {
   /** 列表排序用时间戳（由 momentDate + 发布时间衍生） */
   sortAt?: number
   tag?: MomentTag
+  mood?: MomentMood
+  unlockDate?: string | null
+  capsuleLocked?: boolean
+  capsuleUnlocked?: boolean
+  capsuleDaysLeft?: number
   kind?: MomentKind
   systemKind?: 'checkin' | null
   meta?: { date?: string; streakDays?: number }
   /** 列表接口聚合字段 */
   coverUrl?: string
   previewImages?: string[]
-  commentCount?: number
+  storedPreviewURLs?: string[]
+  /** Per-moment preview source to original file ID. Resolve the original only on demand. */
+  previewOriginals?: Record<string, string>
+  imagePreviews?: MomentImagePreview[]
+  commentCount?: number | null
   likeCount?: number
   likedByMe?: boolean
+  likesUnknown?: boolean
   mediaItems?: number
   mediaBytes?: number
+}
+
+export interface RecapSameDay {
+  date: string
+  a: { id: string; content: string }
+  b: { id: string; content: string }
+}
+
+export interface RecapRecordedDay {
+  date: string
+  count: number
 }
 
 export interface MomentsStats {
@@ -95,17 +211,32 @@ export interface MomentsStats {
   countA: number
   countB: number
   placeCount: number
+  mappedPlaceCount?: number
+  historicalPlaces?: MomentCollectionPlace[]
   topTag: string
+  recordedDays?: RecapRecordedDay[]
+  sameDayStatus?: 'complete' | 'incomplete'
+  sameDay?: RecapSameDay[]
 }
 
-export interface MomentCollectionTag {
+export interface CollectionCoverSource {
+  latestDate?: string
+  latestAt?: number
+  coverId?: string
+  coverHasPhoto?: boolean
+}
+
+export interface MomentCollectionTag extends CollectionCoverSource {
   key: string
   label: string
   count: number
 }
 
-export interface MomentCollectionPlace {
+export interface MomentCollectionPlace extends CollectionCoverSource {
+  key?: string
   name: string
+  aliases?: string[]
+  address?: string
   count: number
 }
 
@@ -114,6 +245,17 @@ export interface MomentNeighbors {
   nextId: string | null
   index: number
   total: number
+  timelineVersion?: number
+  filterKey?: string
+}
+
+export interface MomentNeighborPositionHint {
+  fromId: string
+  direction: 'prev' | 'next'
+  index: number
+  total: number
+  timelineVersion: number
+  filterKey: string
 }
 
 export interface MomentsBriefStats {
@@ -137,7 +279,24 @@ export interface Anniversary {
   yearly: boolean
   remind: boolean
   createdAt: number
-  daysLeft?: number
+  version?: number
+  daysLeft?: number | null
+}
+
+export interface AnniversaryFields {
+  title: string
+  date: string
+  yearly: boolean
+}
+
+export interface PendingAnniversaryAdd extends AnniversaryFields {
+  requestId: string
+  titleDraft: string
+}
+
+export interface AnniversaryListCache {
+  list: Anniversary[]
+  updatedAt: number
 }
 
 export interface AnniversaryNext {
@@ -158,16 +317,26 @@ export interface Rant {
   createdAt: number
 }
 
-export interface LoveNote {
+export interface NoteItem {
   id: string
-  coupleId: string
   content: string
   fromRole: 'A' | 'B'
   toRole: 'A' | 'B'
+  fromNickname?: string
   readAt: number | null
   createdAt: number
   isMine?: boolean
   isUnread?: boolean
+}
+
+export interface LoveNote extends NoteItem {
+  coupleId: string
+}
+
+export interface LatestNoteSummary {
+  unread: NoteItem | null
+  latest: NoteItem | null
+  unreadCount: number
 }
 
 export interface MomentComment {
@@ -178,12 +347,17 @@ export interface MomentComment {
   authorOpenid: string
   authorRole: 'A' | 'B'
   createdAt: number
+  replyToCommentId?: string
 }
 
 export interface MomentLikes {
   likedByA: boolean
   likedByB: boolean
   count: number
+}
+
+export interface MomentLikeReceipt extends MomentLikes {
+  summaryUnavailable?: boolean
 }
 
 export interface MapPlace {

@@ -58,6 +58,24 @@ export interface AdminMedia {
   voices: Array<MediaItem & { duration: number }>
 }
 
+export type MomentMood = 'sunny' | 'rainy' | 'snowy' | 'sunset' | 'cozy' | 'tipsy' | 'heart' | 'healing'
+
+export interface SpaceDetailResult {
+  space: Space
+  license: Omit<AccessCode, 'id'> | null
+  wishCounts?: { total: number; open: number; done: number }
+  wishes?: Array<{ id: string; title: string; category: string; fulfilled: boolean; fulfilledDate?: string }>
+}
+
+export interface AdminNote {
+  id: string
+  fromRole: 'A' | 'B'
+  toRole: 'A' | 'B'
+  content: string
+  createdAt: number
+  readAt?: number | null
+}
+
 export interface AdminMoment {
   id: string
   content: string
@@ -72,6 +90,9 @@ export interface AdminMoment {
   momentDate?: string
   kind?: 'post' | 'system'
   tag?: string
+  mood?: MomentMood | ''
+  unlockDate?: string
+  capsuleLocked?: boolean
   mediaItems?: number
   mediaBytes?: number
   media: AdminMedia
@@ -85,6 +106,7 @@ export interface PageResult<T> {
 
 export interface Overview {
   spaces: number
+  activeSpaces?: number
   accessCodes: number
   moments: number
   storageBytes: number

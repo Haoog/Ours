@@ -42,7 +42,7 @@ export async function weightedAsyncPool<T, R>(
       while (next < items.length) {
         const i = next
         const w = Math.max(1, getWeight(items[i]))
-        if (activeWeight + w > maxWeight) break
+        if (activeWeight > 0 && activeWeight + w > maxWeight) break
         next += 1
         activeWeight += w
         const idx = i

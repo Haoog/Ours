@@ -1,0 +1,52 @@
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10rpx;
+  padding: 40rpx 28rpx;
+  text-align: center;
+}
+
+.empty-state__art {
+  display: block;
+  width: 210rpx;
+  height: 210rpx;
+}
+
+.empty-state__title {
+  color: var(--c-text);
+  font-family: 'Songti SC', 'Noto Serif CJK SC', SimSun, serif;
+  font-size: 36rpx;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.empty-state__subtitle {
+  max-width: 460rpx;
+  color: var(--c-muted);
+  font-size: 26rpx;
+  line-height: 1.6;
+}
+
+button.empty-state__action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto !important;
+  max-width: 100%;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 16rpx 0 0;
+  padding: 0 36rpx;
+  border: 0;
+  border-radius: 999rpx;
+  background: var(--c-accent-gradient);
+  color: #fff;
+  font-size: 26rpx;
+  font-weight: 500;
+  line-height: 1.5;
+  box-shadow: 0 6rpx 20rpx rgba(var(--c-shadow-rgb), 0.18);
+}
+
+.empty-state__action::after { border: 0; }
+.u-press { opacity: 0.84; transform: scale(0.985); }

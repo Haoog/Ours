@@ -83,7 +83,7 @@ test('damaged sync metadata pauses sync but leaves memory and media exportable',
   assert.deepEqual(after, damaged, 'export must not reset damaged metadata or pending journal');
 
   const restored = await open();
-  await restored.locator('.app-header [data-open-backup]').click();
+  await restored.locator('.app-sidebar [data-open-backup]').click();
   await restored.locator('#import-input').setInputFiles({ name: 'synthetic.ours', mimeType: 'application/octet-stream', buffer: backup });
   await restored.getByText('导入完成：新增 1 条', { exact: false }).waitFor();
   const recovered = await restored.evaluate(async () => {

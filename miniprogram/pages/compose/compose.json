@@ -1,9 +1,12 @@
 {
   "navigationBarTitleText": "记一条",
-  "navigationBarBackgroundColor": "#F5F3FA",
+  "navigationBarBackgroundColor": "#F6F2EC",
   "navigationBarTextStyle": "black",
-  "backgroundColor": "#F5F3FA",
+  "backgroundColor": "#F6F2EC",
   "usingComponents": {
-    "live-photo": "/components/live-photo/live-photo"
+    "live-photo": "/components/live-photo/live-photo",
+    "ui-icon": "/components/ui-icon/ui-icon",
+    "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
+    "voice-wave": "/components/voice-wave/voice-wave"
   }
 }

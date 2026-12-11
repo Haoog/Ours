@@ -1,0 +1,104 @@
+<wxs module="selection">
+function contains(items, id) {
+  for (var i = 0; i < items.length; i++) if (items[i].id === id) return true;
+  return false;
+}
+function firstAvailable(items) {
+  for (var i = 0; i < items.length; i++) if (!items[i].unavailable) return items[i].id;
+  return '';
+}
+module.exports.contains = contains;
+module.exports.firstAvailable = firstAvailable;
+module.exports.hasPhotos = function(items) {
+  for (var i = 0; i < items.length; i++) if (items[i].hasPhoto && !items[i].unavailable) return true;
+  return false;
+};
+</wxs>
+<view class="sheet grain" style="{{themeStyle}}">
+  <view wx:if="{{error}}" class="notice">{{error}}<button class="link" bindtap="refresh" hover-class="u-press" disabled="{{busy}}">重新读取</button></view>
+  <view wx:if="{{!ready && busy && !error}}" aria-role="status" aria-label="正在加载合辑书架">
+    <view class="book card-soft" wx:for="{{[1, 2, 3]}}" wx:key="*this" aria-hidden="{{true}}">
+      <view class="book-mark skeleton-shimmer" />
+      <view class="book-copy">
+        <view class="book-skeleton-title skeleton-shimmer" />
+        <view class="book-skeleton-count skeleton-shimmer" />
+      </view>
+    </view>
+  </view>
+  <view wx:elif="{{ready && busy && !refreshingBook}}" class="meta" aria-role="status">正在同步…</view>
+  <block wx:if="{{ready}}">
+    <block wx:if="{{!book}}">
+      <view class="shelf-heading">
+        <view class="title serif">{{addingFromDetail ? '收录到哪本合辑？' : '一起编的合辑'}}</view>
+        <button class="link shelf-create" bindtap="toggleCreate" disabled="{{busy}}" aria-expanded="{{creating}}" hover-class="u-press">
+          <ui-icon wx:if="{{!creating}}" name="plus" size="24" color="accent" />{{creating ? '取消' : '新建合辑'}}
+        </button>
+      </view>
+      <view wx:if="{{creating}}" class="form shelf-form">
+        <input maxlength="32" cursor-spacing="24" aria-label="新合辑名称" placeholder="给新合辑起个名字" placeholder-class="u-placeholder" value="{{titleSeed}}" focus="{{creating && !busy}}" bindinput="inputTitle" confirm-type="done" bindconfirm="create" />
+        <button class="btn-action" disabled="{{busy || !canCreate}}" bindtap="create" hover-class="u-press"><ui-icon name="plus" size="26" color="{{busy || !canCreate ? 'muted' : 'white'}}" />{{addingFromDetail ? '新建并收录' : '新建'}}</button>
+      </view>
+      <button class="book card-soft" wx:for="{{books}}" wx:key="id" data-id="{{item.id}}" bindtap="enter" hover-class="u-press" disabled="{{busy}}">
+        <collection-cover wx:if="{{item.coverId && item.coverHasPhoto !== false}}" class="book-cover" source-id="{{item.coverId}}" photo="{{true}}" compact="{{true}}" hide-excerpt="{{true}}" version="{{item.version || 0}}" />
+        <view wx:else class="book-mark"><ui-icon name="book" color="accent" /></view>
+        <view class="book-copy"><text class="book-name serif">{{item.title}}</text><text class="meta">{{item.count}} 条回忆</text></view>
+        <ui-icon name="chevron-right" size="28" color="muted" />
+      </button>
+      <empty-state wx:if="{{!books.length}}" illustration="book" title="还没有一起编的合辑" subtitle="把两个人的珍藏收进同一本合辑"
+        action-text="{{!creating && !busy ? '新建合辑' : ''}}" bind:action="toggleCreate" />
+    </block>
+    <block wx:else>
+      <button class="link back" bindtap="back" hover-class="u-press" disabled="{{busy}}"><ui-icon name="chevron-left" size="28" color="accent" />{{picking ? '返回合辑' : '全部合辑'}}</button>
+      <view class="reader-heading">
+        <view class="reader-copy">
+          <view class="title serif">{{book.title}}</view>
+          <text class="meta">{{picking ? '从两个人的回忆中选入' : '共 ' + book.items.length + ' 条回忆'}}</text>
+        </view>
+        <view wx:if="{{!picking}}" class="actions reader-actions">
+          <button wx:if="{{book.items.length}}" class="btn-action" bindtap="pick" hover-class="u-press" disabled="{{busy}}">选入回忆</button>
+          <button wx:if="{{organizing}}" class="pill" bindtap="rename" hover-class="u-press" disabled="{{busy}}">重命名</button>
+          <button class="pill {{organizing ? 'pill-active' : ''}}" aria-label="{{organizing ? '完成整理' : '整理合辑'}}" bindtap="toggleOrganizing" hover-class="u-press" disabled="{{busy}}">{{organizing ? '完成' : '整理'}}</button>
+        </view>
+      </view>
+      <view wx:if="{{!picking && !organizing && selection.hasPhotos(book.items)}}" class="reader-reel-actions">
+        <button class="pill reader-reel" hover-class="u-press" disabled="{{busy || reelLoading}}" bindtap="openReel">{{reelLoading ? '正在准备照片…' : '▶ 放映这本合辑'}}</button>
+      </view>
+      <view wx:if="{{picking && (hasCandidates || query)}}" class="form candidate-search">
+        <input type="text" cursor-spacing="24" confirm-type="search" aria-label="筛选已加载的回忆" placeholder="搜正文、日期或地点" placeholder-class="u-placeholder" value="{{query}}" bindinput="inputQuery" />
+      </view>
+      <empty-state wx:if="{{!picking && !book.items.length}}" illustration="book" title="这本合辑还空着"
+        subtitle="挑几段喜欢的回忆，装订成你们的私藏画册" action-text="选入回忆" bind:action="pick" />
+      <button wx:if="{{!picking && !organizing && book.items.length && selection.firstAvailable(book.items)}}"
+        class="btn-action reader-start" hover-class="u-press" disabled="{{busy}}"
+        data-id="{{selection.firstAvailable(book.items)}}" bindtap="open"><ui-icon name="book" size="26" color="{{busy ? 'muted' : 'accent'}}" />从第 1 页翻阅</button>
+      <view class="entry card-soft" wx:for="{{picking ? visibleRows : book.items}}" wx:key="id" data-id="{{item.id}}" aria-role="{{!picking && !organizing && !item.unavailable ? 'button' : ''}}" bindtap="open" hover-class="{{!picking && !organizing && !item.unavailable && !refreshingBook ? 'u-press' : 'none'}}">
+        <collection-cover wx:if="{{item.hasPhoto && !item.unavailable}}" class="entry-photo" lead="{{true}}" source-id="{{item.id}}" photo="{{true}}" hide-excerpt="{{true}}" version="{{book.version}}" />
+        <view class="entry-copy">
+          <view class="entry-text">
+            <text wx:if="{{!picking}}" class="entry-page serif">第 {{index + 1}} 页</text>
+            <view class="excerpt {{picking ? 'excerpt--candidate' : ''}}">{{item.unavailable ? '这页回忆已被收起' : item.content || item.mediaLabel || '查看这条回忆'}}</view>
+            <view wx:if="{{!item.unavailable}}" class="meta entry-note">{{item.momentDate}}{{item.authorRole ? ' · ' + ((item.authorRole === 'A' ? nameA : nameB) || (item.authorRole === role ? '我' : 'TA')) : ''}}{{picking && (item.location.name || item.location.address) ? ' · ' + (item.location.name || item.location.address) : ''}}</view>
+          </view>
+          <button wx:if="{{picking}}" class="pill pill-active" data-id="{{item.id}}" data-op="add" catchtap="change" hover-class="u-press" disabled="{{busy || selection.contains(book.items, item.id)}}">{{selection.contains(book.items, item.id) ? '已选入' : '选入'}}</button>
+          <ui-icon wx:elif="{{!organizing && !item.unavailable}}" name="chevron-right" size="28" color="muted" />
+        </view>
+        <view class="actions entry-actions" wx:if="{{!picking && organizing}}">
+          <button class="pill" data-id="{{item.id}}" data-op="up" catchtap="change" hover-class="u-press" disabled="{{busy || index === 0}}">上移</button>
+          <button class="pill" data-id="{{item.id}}" data-op="down" catchtap="change" hover-class="u-press" disabled="{{busy || index === book.items.length - 1}}">下移</button>
+          <button class="pill pill-danger" data-id="{{item.id}}" data-op="remove" catchtap="change" hover-class="u-press" disabled="{{busy}}">移出</button>
+        </view>
+      </view>
+      <view wx:if="{{!picking && organizing}}" class="reader-delete">
+        <button class="link remove-book" bindtap="removeBook" hover-class="u-press" disabled="{{busy}}">{{book.items.length ? '删除合辑' : '删除空合辑'}}</button>
+      </view>
+      <view wx:if="{{picking && query && !visibleRows.length}}" class="meta candidate-empty" aria-role="status">已加载的回忆里没有匹配项</view>
+      <empty-state wx:elif="{{picking && !hasCandidates && !cursor}}" illustration="book" title="还没有可以选入的回忆"
+        subtitle="先去记下几段日常，再挑喜欢的装订成册" />
+      <button wx:if="{{picking && cursor}}" class="link more-memories" bindtap="more" hover-class="u-press" disabled="{{busy}}">更早的回忆</button>
+    </block>
+  </block>
+  <memory-reel wx:if="{{reelSlides.length}}" visible="{{true}}" title="{{book.title}}" slides="{{reelSlides}}"
+    bind:close="closeMedia" bind:open="openReelMoment" bind:postcard="openReelPostcard" />
+  <postcard-sheet wx:if="{{postcardFrame}}" visible="{{true}}" image-url="{{postcardFrame.src}}" caption="{{postcardFrame.excerpt}}"
+    date-label="{{postcardFrame.dateLabel}}" location="{{postcardFrame.location}}" bind:close="closeMedia" />
+</view>

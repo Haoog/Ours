@@ -51,11 +51,15 @@ try {
   let state;
   for (let attempt = 0; attempt < 200; attempt++) {
     const response = await request('Runtime.evaluate', {
-      expression: '({result: document.documentElement.dataset.result || null, text: document.querySelector("#result")?.textContent || ""})',
+      expression: '({result: document.documentElement?.dataset.result || null, text: document.querySelector("#result")?.textContent || ""})',
       returnByValue: true,
     });
-    state = response.result.value;
-    if (state.result) break;
+    if (response.exceptionDetails) {
+      const { exception, text } = response.exceptionDetails;
+      throw new Error(exception?.description || text);
+    }
+    state = response.result?.value;
+    if (state?.result) break;
     await delay(50);
   }
   if (state?.result !== 'pass') throw new Error(state?.text || '浏览器测试超时。');

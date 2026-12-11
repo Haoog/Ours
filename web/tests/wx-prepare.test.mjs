@@ -41,6 +41,7 @@ test('stable IDs use source and original ID, and survive .ours round trip', asyn
 test('imports real moment media counters and skips inconsistent counters without losing media', async () => {
   const normal = await prepareWxMemories(input([moment({
     images: [photo], videos: [video], videoCover: cover,
+    hasImage: true, hasVoice: false, hasLivePhoto: false,
     mediaItems: 3, mediaBytes: jpeg.size + mp4.size + png.size,
   })]));
   assert.equal(normal.ready.length, 1);
@@ -66,7 +67,10 @@ test('rejects ambiguous identity and does not merge independent record kinds', a
   await skip(moment({ coupleId: '' }), /来源空间/);
   await skip(moment({ _id: undefined }), /原始 _id/);
   await skip(moment({ kind: 'system' }), /系统记录/);
-  await skip(moment({ kind: undefined }), /普通回忆/);
+  await skip(moment({ kind: undefined, systemKind: 'checkin' }), /系统记录/);
+  await skip(moment({ systemKind: 'checkin' }), /系统记录/);
+  const legacy = await prepareWxMemories(input([moment({ kind: undefined })]));
+  assert.equal(legacy.ready[0].memory.text, '原文');
   const duplicate = await prepareWxMemories(input([moment(), moment({ content: 'conflict' })]));
   assert.equal(duplicate.ready.length, 0);
   assert.equal(duplicate.skipped.length, 2);
@@ -88,12 +92,38 @@ test('uses occurrence date or the same UTC+8 fallback as the mini-program', asyn
   assert.equal(noTimestamp.ready[0].memory.createdAt, Date.parse('2024-02-29T00:00:00+08:00'));
 });
 
-test('skips whole records with unsupported, missing, unrecognized, or oversized media', async () => {
-  await skip(moment({ voices: [{ fileID: 'cloud://test/voice' }] }), /语音/);
-  await skip(moment({ livePhotos: [{ cover: photo, video }] }), /实况/);
+test('keeps text, photos and playable live tracks while reporting omitted tracks and albums', async () => {
+  const voice = 'cloud://test/voice', badClip = 'cloud://test/bad-clip';
+  const voiceBlob = new Blob(['voice']), badClipBlob = new Blob(['unrecognized']);
+  const prepared = input([
+    moment({ images: [photo], livePhotos: [{ cover, video }], voices: [{ fileID: voice }],
+      hasImage: true, hasLivePhoto: true, hasVoice: true, mediaItems: 4,
+      mediaBytes: jpeg.size + png.size + mp4.size + voiceBlob.size }),
+    moment({ _id: 'cover-only', livePhotos: [{ cover }] }),
+    moment({ _id: 'bad-clip', livePhotos: [{ cover, video: badClip }] }),
+    moment({ _id: 'voice-only', content: '', voices: [{ fileID: voice }] }),
+    moment({ _id: 'full', images: Array(9).fill(photo), livePhotos: [{ cover, video }] }),
+  ], { space: { curatedBooks: [{ id: 'one' }, { id: 'two' }] } });
+  prepared.mediaByFileID = new Map([...media, [voice, voiceBlob], [badClip, badClipBlob]]);
+  const result = await prepareWxMemories(prepared);
+  assert.equal(result.ready.length, 4);
+  assert.equal(result.ready[0].memory.text, '原文');
+  assert.deepEqual(result.ready.map(item => item.memory.media.map(file => file.type)), [
+    ['image/jpeg', 'image/png', 'video/mp4'], ['image/png'], ['image/png'], Array(9).fill('image/jpeg'),
+  ]);
+  assert.equal(result.skipped.length, 1);
+  assert.match(result.skipped[0].reason, /语音/);
+  assert.equal(result.omitted.voices, 2);
+  assert.equal(result.omitted.livePhotoTracks, 3);
+  assert.equal(result.omitted.curatedBooks, 2);
+});
+
+test('skips whole records with invalid or oversized standard media', async () => {
   await skip(moment({ images: Array(10).fill(photo) }), /9 个/);
   await skip(moment({ images: [photo], videos: [video], attachments: ['elsewhere'] }), /其他媒体/);
-  await skip(moment({ images: ['cloud://test/missing'] }), /缺失/);
+  await skip(moment({ images: ['cloud://test/missing'], hasImage: true }), /缺失/);
+  await skip(moment({ hasImage: true }), /其他媒体/);
+  await skip(moment({ images: [photo], hasImage: photo }), /其他媒体/);
   await skip(moment({ images: [video] }), /格式/);
   const unknown = input([moment({ images: [photo] })]);
   unknown.mediaByFileID = new Map([[photo, new Blob(['unknown'])]]);

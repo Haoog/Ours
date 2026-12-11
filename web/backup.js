@@ -5,6 +5,12 @@ const HEADER_SIZE = 16;
 const MAX_MANIFEST = 8 * 1024 * 1024;
 const MAX_MEDIA = 100 * 1024 * 1024;
 const MAX_RECORDS = 10000;
+const SAFE_MEDIA_TYPES = new Set([
+  'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif',
+  'image/heic', 'image/heif', 'image/bmp',
+  'video/mp4', 'video/quicktime', 'video/webm', 'video/3gpp', 'video/x-m4v',
+]);
+export function isSafeMediaType(type) { return SAFE_MEDIA_TYPES.has(type); }
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
@@ -89,7 +95,7 @@ export async function readBackup(file) {
     const mediaIds = new Set();
     const media = [];
     for (const item of record.media) {
-      if (!item || !idOk(item.id) || mediaIds.has(item.id) || typeof item.name !== 'string' || item.name.length > 255 || typeof item.type !== 'string' || !/^(image|video)\/[a-zA-Z0-9.+_-]+$/.test(item.type) || !Number.isSafeInteger(item.size) || item.size < 1 || item.size > MAX_MEDIA || !Number.isInteger(item.crc32) || item.crc32 < 0 || item.crc32 > 0xffffffff || offset + item.size > file.size) fail('媒体信息无效或文件不完整。');
+      if (!item || !idOk(item.id) || mediaIds.has(item.id) || typeof item.name !== 'string' || item.name.length > 255 || !isSafeMediaType(item.type) || !Number.isSafeInteger(item.size) || item.size < 1 || item.size > MAX_MEDIA || !Number.isInteger(item.crc32) || item.crc32 < 0 || item.crc32 > 0xffffffff || offset + item.size > file.size) fail('媒体信息无效或文件不完整。');
       mediaIds.add(item.id);
       const blob = file.slice(offset, offset + item.size, item.type);
       offset += item.size;

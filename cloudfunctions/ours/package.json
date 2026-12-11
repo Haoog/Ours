@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Ours 云函数：双人空间、动态、打卡",
   "main": "index.js",
+  "engines": { "node": ">=18" },
   "dependencies": {
     "archiver": "^8.0.0",
     "wx-server-sdk": "^4.0.2"

@@ -13,7 +13,8 @@ export class ReleaseError extends Error {
 
 const STATUSES = new Set(['available', 'published', 'unpublished']);
 const ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const VERSION_PATTERN = /^(\d+\.\d+\.\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+const NUMERIC_IDENTIFIER = /^\d+$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const SAFE_FILE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -35,7 +36,7 @@ function readDate(value, field) {
   const date = readText(value, field);
   if (!DATE_PATTERN.test(date)) throw new ReleaseError(`${field} 必须是 YYYY-MM-DD：${date}`);
   const parsed = new Date(`${date}T00:00:00Z`);
-  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
+  if (date.startsWith('0000-') || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
     throw new ReleaseError(`${field} 不是有效日期：${date}`);
   }
   return date;
@@ -54,18 +55,41 @@ export function formatBytes(bytes) {
   return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`;
 }
 
-// 只比较 major.minor.patch；同号时预发布版本排在正式版前面。
+function compare(left, right) { return left < right ? -1 : left > right ? 1 : 0; }
+
 export function compareVersions(a, b) {
-  const parts = version => version.split('-')[0].split('.').map(Number);
-  const left = parts(a);
-  const right = parts(b);
+  const [, mainA, preA] = VERSION_PATTERN.exec(a);
+  const [, mainB, preB] = VERSION_PATTERN.exec(b);
+  const left = mainA.split('.').map(BigInt);
+  const right = mainB.split('.').map(BigInt);
   for (let index = 0; index < 3; index += 1) {
-    if (left[index] !== right[index]) return left[index] - right[index];
+    if (left[index] !== right[index]) return compare(left[index], right[index]);
   }
-  const preLeft = a.includes('-');
-  const preRight = b.includes('-');
-  if (preLeft !== preRight) return preLeft ? -1 : 1;
-  return a < b ? -1 : a > b ? 1 : 0;
+  if (!preA || !preB) return compare(Boolean(preB), Boolean(preA));
+  const leftPre = preA.split('.');
+  const rightPre = preB.split('.');
+  for (let index = 0; index < Math.min(leftPre.length, rightPre.length); index += 1) {
+    const leftPart = leftPre[index], rightPart = rightPre[index];
+    if (leftPart === rightPart) continue;
+    const leftNumeric = NUMERIC_IDENTIFIER.test(leftPart), rightNumeric = NUMERIC_IDENTIFIER.test(rightPart);
+    if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
+    const order = leftNumeric ? compare(BigInt(leftPart), BigInt(rightPart)) : compare(leftPart, rightPart);
+    if (order) return order;
+  }
+  return compare(leftPre.length, rightPre.length);
+}
+
+function readHref(value, field, { allowAnchor = false } = {}) {
+  const href = readText(value, field);
+  if (!SAFE_HREF_PATTERN.test(href) || (!allowAnchor && href.startsWith('#')) || /[\\\u0000-\u001f\u007f]/.test(href)) {
+    throw new ReleaseError(`${field} 只能是站内链接或 https 链接：${href}`);
+  }
+  if (/(?:\.|%2e){2}/i.test(href)) throw new ReleaseError(`${field} 不能跳出站点目录：${href}`);
+  if (href.startsWith('https://')) {
+    try { new URL(href); }
+    catch { throw new ReleaseError(`${field} 不是有效的 https 链接：${href}`); }
+  }
+  return href;
 }
 
 function readDownload(raw, platformId, index) {
@@ -74,9 +98,7 @@ function readDownload(raw, platformId, index) {
   const version = readText(raw.version, `${field}.version`);
   if (!VERSION_PATTERN.test(version)) throw new ReleaseError(`${field}.version 不合法：${version}`);
   const releasedAt = readDate(raw.releasedAt, `${field}.releasedAt`);
-  const url = readText(raw.url, `${field}.url`);
-  if (!SAFE_HREF_PATTERN.test(url)) throw new ReleaseError(`${field}.url 只能是相对路径或 https 链接：${url}`);
-  if (url.includes('..')) throw new ReleaseError(`${field}.url 不能跳出站点目录：${url}`);
+  const url = readHref(raw.url, `${field}.url`);
   const file = readText(raw.file, `${field}.file`);
   if (!SAFE_FILE_PATTERN.test(file) || file === '.' || file === '..') {
     throw new ReleaseError(`${field}.file 只能是文件名，不能带路径：${file}`);
@@ -114,8 +136,7 @@ function readPlatform(raw, index, seen) {
   if (status === 'available') {
     const value = raw.cta;
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ReleaseError(`${id} 是可直接使用的平台，必须提供 cta`);
-    const href = readText(value.href, `${id}.cta.href`);
-    if (!SAFE_HREF_PATTERN.test(href)) throw new ReleaseError(`${id}.cta.href 只能是相对路径或 https 链接：${href}`);
+    const href = readHref(value.href, `${id}.cta.href`, { allowAnchor: true });
     cta = { label: readText(value.label, `${id}.cta.label`), href };
   }
 
@@ -161,7 +182,7 @@ export function parseReleases(raw) {
   const seen = new Set();
   const changelog = Array.isArray(raw.changelog) ? raw.changelog : [];
   return {
-    updatedAt: readText(raw.updatedAt, 'updatedAt', { required: false }),
+    updatedAt: raw.updatedAt == null ? '' : readDate(raw.updatedAt, 'updatedAt'),
     platforms: platforms.map((platform, index) => readPlatform(platform, index, seen)),
     changelog: changelog
       .map((entry, index) => readChangelogEntry(entry, index))

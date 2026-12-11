@@ -1,59 +1,155 @@
 import { MapPlace } from '../../services/types'
-import { getMapTheme } from '../../services/theme'
+import { getMapTheme, ThemeId } from '../../services/theme'
 
-const markerStates = new WeakMap<object, { nextId: number; ids: Map<string, number> }>()
+type MarkerState = {
+  nextId: number
+  ids: Map<string, number>
+  indices: Map<string, number>
+  selectedIndex: number
+  colors: ReturnType<typeof getMapTheme>
+}
+
+const markerStates = new WeakMap<object, MarkerState>()
+const mapContexts = new WeakMap<object, WechatMiniprogram.MapContext>()
+const clusteredMaps = new WeakSet<object>()
+
+function calloutStyle(selected: boolean, colors: MarkerState['colors']) {
+  return {
+    color: selected ? colors.selectedText : colors.text,
+    bgColor: selected ? colors.selectedBg : colors.surface,
+    display: selected ? 'ALWAYS' : 'BYCLICK',
+  }
+}
 
 Component({
   properties: {
     places: { type: Array, value: [] },
     selectedId: { type: String, value: '' },
+    overview: { type: Boolean, value: true },
     themeId: { type: String, value: 'lavender' },
   },
   data: {
-    markers: [] as Record<string, unknown>[],
+    markers: [] as { latitude: number; longitude: number }[],
     points: [] as { latitude: number; longitude: number }[],
     latitude: 31.23,
     longitude: 121.47,
-    scale: 10,
+    overviewScale: 10,
+  },
+  lifetimes: {
+    ready() {
+      if (typeof wx === 'undefined') return
+      try {
+        const map = wx.createMapContext?.('footprint-map', this)
+        if (!map) return
+        mapContexts.set(this, map)
+        this.initCluster()
+        this.fitOverview()
+      } catch { /* Map context may be unavailable on older clients. */ }
+    },
+    detached() {
+      mapContexts.delete(this)
+      clusteredMaps.delete(this)
+    },
   },
   observers: {
-    'places, selectedId, themeId'(places: MapPlace[], selectedId: string) {
-      const selected = places.find(place => place.id === selectedId) || places[0]
-      const state = markerStates.get(this) ?? { nextId: 1, ids: new Map<string, number>() }
-      const ids = new Map<string, number>()
-      for (const place of places) ids.set(place.id, state.ids.get(place.id) ?? state.nextId++)
-      state.ids = ids
+    'places, themeId'(places: (MapPlace & { chipAddress?: string })[], themeId: ThemeId) {
+      const previous = markerStates.get(this)
+      const state: MarkerState = {
+        nextId: previous?.nextId ?? 1,
+        ids: new Map(), indices: new Map(), selectedIndex: 0, colors: getMapTheme(themeId),
+      }
+      const nameCounts = new Map<string, number>()
+      for (const [index, { id, name }] of places.entries()) {
+        state.ids.set(id, previous?.ids.get(id) ?? state.nextId++)
+        state.indices.set(id, index)
+        nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
+      }
+      state.selectedIndex = state.indices.get(this.properties.selectedId) ?? 0
       markerStates.set(this, state)
+      const selected = places[state.selectedIndex]
       if (!selected) {
         this.setData({ markers: [], points: [] })
         return
       }
-      const colors = getMapTheme()
-      this.setData({
-        latitude: selected.latitude, longitude: selected.longitude, scale: places.length === 1 ? 14 : 8,
-        points: places.map(place => ({ latitude: place.latitude, longitude: place.longitude })),
-        markers: places.map(place => ({
-          id: ids.get(place.id), latitude: place.latitude, longitude: place.longitude,
-          title: place.name, iconPath: '/assets/footprint-pin.png', width: 24, height: 32,
-          callout: {
-            content: `${place.name} · ${place.momentCount} 条回忆`,
-            color: place.id === selected.id ? '#FFFFFF' : colors.text,
-            bgColor: place.id === selected.id ? colors.accent : '#FFFFFF',
-            fontSize: 12, padding: 8, borderRadius: 8,
-            display: place.id === selected.id ? 'ALWAYS' : 'BYCLICK',
-          },
-        })),
+      const points = places.map(({ latitude, longitude }) => ({ latitude, longitude }))
+      const coordinatesChanged = points.length !== this.data.points.length || points.some(({ latitude, longitude }, index) => {
+        const previousPoint = this.data.points[index]
+        return latitude !== previousPoint.latitude || longitude !== previousPoint.longitude
       })
+      const centerChanged = selected.latitude !== this.data.latitude || selected.longitude !== this.data.longitude
+      this.setData({
+        ...(coordinatesChanged ? { overviewScale: places.length === 1 ? 14 : 8, points } : {}),
+        ...(centerChanged ? { latitude: selected.latitude, longitude: selected.longitude } : {}),
+        markers: places.map((place, index) => {
+          const address = place.chipAddress?.trim() ?? ((nameCounts.get(place.name) ?? 0) > 1 ? place.address?.trim() : '')
+          return {
+            id: state.ids.get(place.id), latitude: place.latitude, longitude: place.longitude,
+            title: place.name, iconPath: '/assets/footprint-pin.png', width: 24, height: 32,
+            joinCluster: places.length > 1,
+            callout: {
+              content: `${place.name} · ${place.momentCount} 条回忆${address ? `\n${address}` : ''}`,
+              fontSize: 12, padding: 8, borderRadius: 8,
+              ...calloutStyle(index === state.selectedIndex, state.colors),
+            },
+          }
+        }),
+      }, () => {
+        if (coordinatesChanged) this.initCluster()
+      })
+    },
+    'places, overview'() {
+      this.scheduleOverviewFit()
+    },
+    selectedId(selectedId: string) {
+      const state = markerStates.get(this)
+      if (!state) return
+      const index = state.indices.get(selectedId) ?? 0
+      const selected = this.data.markers[index]
+      if (!selected || index === state.selectedIndex) return
+      const patch: Record<string, unknown> = { latitude: selected.latitude, longitude: selected.longitude }
+      for (const position of [state.selectedIndex, index]) {
+        for (const [key, value] of Object.entries(calloutStyle(position === index, state.colors))) {
+          patch[`markers[${position}].callout.${key}`] = value
+        }
+      }
+      state.selectedIndex = index
+      this.setData(patch)
     },
   },
   methods: {
+    initCluster() {
+      const map = mapContexts.get(this)
+      if (!map || !map.initMarkerCluster || this.data.points.length < 2 || clusteredMaps.has(this)) return
+      clusteredMaps.add(this)
+      try {
+        map.initMarkerCluster({ enableDefaultStyle: true, zoomOnClick: true, fail: () => { clusteredMaps.delete(this) } })
+      } catch { clusteredMaps.delete(this) }
+    },
+    scheduleOverviewFit() {
+      if (!this.properties.overview || !mapContexts.has(this)) return
+      if (wx.nextTick) wx.nextTick(() => this.fitOverview())
+      else this.fitOverview()
+    },
+    fitOverview() {
+      const { points } = this.data
+      if (!this.properties.overview || points.length < 2) return
+      try {
+        mapContexts.get(this)?.includePoints?.({ points, padding: [48, 48, 48, 48] })
+      } catch { /* Keep the bound center and scale when positioning is unavailable. */ }
+    },
     onMarkerTap(e: WechatMiniprogram.CustomEvent<{ markerId: number }>) {
+      this.selectMarker(e)
+    },
+    onCalloutTap(e: WechatMiniprogram.CustomEvent<{ markerId: number }>) {
+      this.selectMarker(e, true)
+    },
+    selectMarker(e: WechatMiniprogram.CustomEvent<{ markerId: number }>, fromCallout = false) {
       const markerId = Number(e.detail?.markerId)
       const ids = markerStates.get(this)?.ids
       if (!ids) return
       for (const [id, currentMarkerId] of ids) {
         if (currentMarkerId !== markerId) continue
-        this.triggerEvent('select', { id })
+        this.triggerEvent('select', fromCallout ? { id, fromCallout } : { id })
         return
       }
     },

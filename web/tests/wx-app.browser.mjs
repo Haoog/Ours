@@ -2,7 +2,7 @@
 // an isolated Chrome profile and mocked cloud downloads. No online service is used.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,7 +50,7 @@ async function makeVolumes(records, manifest, groups, contents, prefix) {
     const parsed = new URL(url);
     assert.equal(parsed.hostname, 'mock.invalid');
     const data = contents.get(decodeURIComponent(parsed.pathname.slice(1)));
-    assert.ok(data);
+    if (!data) return new Response(null, { status: 404 });
     return options.method === 'HEAD' ? new Response(null, { headers: { 'content-length': String(data.length) } }) : new Response(data);
   };
   try {
@@ -170,20 +170,23 @@ try {
   const lists = ['moments', 'anniversaries', 'moment_comments', 'moment_likes', 'checkins', 'notes', 'rants'];
   const record = (id, extra = {}) => {
     const value = { _id: id, coupleId: 'space-synthetic', kind: 'post', createdAt: 1700000000000, momentDate: '2024-01-01', content: `合成 ${id}`, images: [], videos: [], ...extra };
-    const ids = [...value.images, ...value.videos, ...(value.videoCover ? [value.videoCover] : []), ...(value.voices || []).map(item => item.fileID)];
+    const ids = [...value.images, ...value.videos, ...(value.videoCover ? [value.videoCover] : []), ...(value.voices || []).map(item => item.fileID), ...(value.livePhotos || []).flatMap(item => [item.cover, item.video])];
     // Match addMoment's persisted counters, including its per-file-ID byte deduplication.
     value.mediaItems ??= ids.length;
     value.mediaBytes ??= [...new Set(ids)].reduce((total, fileID) => total + contents.get(fileID).length, 0);
     return value;
   };
   const records = {
-    exportedAt: 1700000000000, space: { memberA: null, memberB: null, startDate: '2020-01-01' },
+    exportedAt: 1700000000000, space: { memberA: null, memberB: null, startDate: '2020-01-01', curatedBooks: [{ id: 'book', title: '合辑', ids: ['m1'] }] },
     ...Object.fromEntries(lists.map(key => [key, []])),
-    moments: [record('m1', { images: [photo] }), record('m2', { momentDate: '2024-01-02', videos: [movie], videoCover: cover }), record('voice', { voices: [{ fileID: voice, duration: 2 }] }), record('many', { images: Array(10).fill(photo) }), record('unknown-source', { coupleId: '' }), record('bad-count', { images: [photo], mediaItems: 2 }), record('bad-bytes', { images: [photo], mediaBytes: imageBytes.length + 1 })],
+    moments: [record('m1', { kind: undefined, images: [photo], voices: [{ fileID: voice, duration: 2 }] }), record('m2', { momentDate: '2024-01-02', livePhotos: [{ cover, video: movie }] }), record('voice', { content: '', voices: [{ fileID: voice, duration: 2 }] }), record('many', { images: Array(10).fill(photo) }), record('unknown-source', { coupleId: '' }), record('bad-count', { images: [photo], mediaItems: 2 }), record('bad-bytes', { images: [photo], mediaBytes: imageBytes.length + 1 })],
     moment_comments: [{ _id: 'comment', coupleId: 'space-synthetic', content: '不会导入的评论' }],
   };
   const files = await makeVolumes(records, manifest, [[manifest[0], manifest[3]], [manifest[1], manifest[2]]], contents, 'complete');
   const originalVolumes = await Promise.all(files.map(file => readFile(file)));
+  const missingMedia = new Map(contents);
+  missingMedia.delete(movie);
+  const incompleteFiles = await makeVolumes(records, manifest, [[manifest[0], manifest[3]], [manifest[1], manifest[2]]], missingMedia, 'missing-media');
   await click('[data-open-backup]');
   await evaluate(`document.querySelector('#wx-import-input').focus()`);
   assert.equal(await evaluate(`document.activeElement.id`), 'wx-import-input', 'file picker must remain keyboard-focusable');
@@ -192,11 +195,20 @@ try {
   await waitFor(`document.querySelector('#backup-status').textContent.includes('分卷不完整') && !document.querySelector('#wx-import-input').disabled`, 'missing volume rejection');
   assert.equal((await database()).length, 0);
 
+  await selectFiles('#wx-import-input', incompleteFiles);
+  await waitFor(`document.querySelector('#backup-status').textContent.includes('第 2 卷有 1 个媒体缺失') && !document.querySelector('#wx-import-input').disabled`, 'missing media rejection');
+  assert.match(await text('#backup-status'), /backup-status\.json/);
+  assert.equal(await evaluate(`document.querySelector('#wx-preview').hidden`), true);
+  assert.equal((await database()).length, 0);
+  console.log('Browser: both ZIP volumes selected, volume 2 reported one missing media file, and IndexedDB still held zero records.');
+
   await selectFiles('#wx-import-input', [files[1], files[0]]);
   await waitFor(`!document.querySelector('#wx-preview').hidden && !document.querySelector('#wx-confirm').disabled`, 'read-only preview');
   assert.match(await text('#wx-preview-summary'), /拟新增 2 条，跳过 5 条/);
   assert.match(await text('#wx-preview-warnings'), /无法保证分卷来自同一次备份/);
   assert.match(await text('#wx-preview-warnings'), /不能证明媒体内容真实或未被篡改/);
+  assert.match(await text('#wx-preview-warnings'), /跳过 2 条语音轨/);
+  assert.match(await text('#wx-preview-warnings'), /共编合辑 1 个/);
   assert.match(await text('#wx-skipped-list'), /语音/);
   assert.match(await text('#wx-skipped-list'), /9 个/);
   assert.match(await text('#wx-skipped-list'), /来源空间/);
@@ -218,11 +230,14 @@ try {
   let stored = await database();
   assert.equal(stored.length, 2);
   assert.deepEqual(stored.find(item => item.text === '合成 m1').media.map(item => item.type), ['image/png']);
-  assert.deepEqual(stored.find(item => item.text === '合成 m2').media.map(item => item.type), ['video/webm', 'image/png']);
+  assert.deepEqual(stored.find(item => item.text === '合成 m2').media.map(item => item.type), ['image/png', 'video/webm']);
   for (let i = 0; i < files.length; i++) assert.deepEqual(await readFile(files[i]), originalVolumes[i], 'source ZIP must remain unchanged');
   await click('[data-close-backup]');
   await waitFor(`document.querySelector('.memory-card img')?.naturalWidth > 0`, 'rendered synthetic image');
-  await waitFor(`document.querySelector('.memory-card video')?.videoWidth > 0`, 'playable synthetic video');
+  await click('button[aria-label="播放回忆视频 2"]');
+  await waitFor(`document.querySelector('#media-stage video')?.videoWidth > 0`, 'playable synthetic video');
+  await click('#media-close');
+  await waitFor(`!document.querySelector('#media-dialog').open`, 'closed imported video');
 
   // Edit through the real UI, then verify repeat import cannot overwrite the edit.
   await click('button[aria-label="编辑 2024-01-01 的回忆"]');
@@ -364,6 +379,92 @@ try {
   assert.equal(stored.length, 4);
   assert.equal(stored.find(item => item.id === concurrentId).text, '并发网页修改');
   assert.ok(stored.some(item => item.text === '合成 q2'));
+  // Feed the real web ZIP import input with files from the production backup actions.
+  execFileSync(process.execPath, [fileURLToPath(new URL('../../scripts/verify-backup-server.cjs', import.meta.url))], {
+    env: { ...process.env, OURS_WX_DATE_BATCH_DIR: scratch }, stdio: 'pipe',
+  });
+  const dateBatches = [[1, '2024-01-31', '日期批次一'], [2, '2024-02-01', '日期批次二']];
+  for (const [batch, date, content] of dateBatches) {
+    const before = await database();
+    await selectFiles('#wx-import-input', [path.join(scratch, `date-batch-${batch}.zip`)]);
+    await waitFor(`!document.querySelector('#wx-preview').hidden && !document.querySelector('#wx-confirm').disabled`, `date batch ${batch} preview`);
+    assert.match(await text('#wx-preview-summary'), /拟新增 1 条/);
+    assert.deepEqual(await database(), before, 'date batch preview must not write');
+    await click('#wx-confirm');
+    await waitFor(`document.querySelector('#backup-status').textContent.includes('小程序导入完成') && !document.querySelector('#wx-import-input').disabled`, `date batch ${batch} confirmation`);
+    const after = await database();
+    assert.equal(after.length, before.length + 1);
+    assert.ok(after.some(item => item.date === date && item.text === content));
+    console.log(`Browser: date batch ${batch} (${date}) previewed and imported independently into IndexedDB.`);
+  }
+  const largeDateBatches = [['2024-01-31', 64], ['2024-02-01', 65]];
+  const largeRecordsFor = (records, date) => records.filter(item => item.date === date && item.text === '合成大批次');
+  for (const [date, count] of largeDateBatches) {
+    const before = await database();
+    const zipPaths = Array.from({ length: count }, (_, part) => path.join(scratch, `large-date-${date}-${part + 1}.zip`));
+    await selectFiles('#wx-import-input', zipPaths);
+    await waitFor(`!document.querySelector('#wx-preview').hidden && !document.querySelector('#wx-confirm').disabled`, `large date batch ${date} preview`);
+    assert.match(await text('#wx-preview-summary'), /拟新增 8 条，跳过 0 条/);
+    assert.deepEqual(await database(), before);
+    await click('#wx-confirm');
+    await waitFor(`document.querySelector('#backup-status').textContent.includes('小程序导入完成') && !document.querySelector('#wx-import-input').disabled`, `large date batch ${date} confirmation`);
+    const after = await database();
+    assert.equal(after.length, before.length + 8);
+    assert.equal(largeRecordsFor(after, date).reduce((total, item) => total + item.media.length, 0), count);
+    console.log(`Browser: ${date} imported 8 records and ${count} media files from ${zipPaths.length} ZIPs.`);
+  }
+  const sameDay = JSON.parse(await readFile(path.join(scratch, 'same-day-fixture.json'), 'utf8'));
+  const sameDayFiles = batch => batch.archives.map(name => path.join(scratch, name));
+  const startSameDayCount = (await database()).length;
+  for (const [index, batch] of sameDay.batches.entries()) {
+    const before = await database();
+    await selectFiles('#wx-import-input', sameDayFiles(batch).reverse());
+    await waitFor(`!document.querySelector('#wx-preview').hidden && !document.querySelector('#wx-confirm').disabled`, `same-day batch ${index + 1} preview`);
+    const summary = await text('#wx-preview-summary');
+    assert.ok(summary.includes(`第 ${index + 1} / ${sameDay.batches.length} 批`));
+    assert.ok(summary.includes(`拟新增 ${batch.count} 条，跳过 0 条`));
+    assert.deepEqual(await database(), before);
+    await click('#wx-confirm');
+    await waitFor(`document.querySelector('#backup-status').textContent.includes('小程序导入完成') && !document.querySelector('#wx-import-input').disabled`, `same-day batch ${index + 1} confirmation`);
+    assert.equal((await database()).length, before.length + batch.count);
+  }
+  assert.equal((await database()).length, startSameDayCount + sameDay.memories.length);
+  await selectFiles('#wx-import-input', sameDayFiles(sameDay.batches[0]));
+  await waitFor(`!document.querySelector('#wx-preview').hidden && document.querySelector('#wx-preview-summary').textContent.includes('拟新增 0 条')`, 'same-day batch reimport');
+  assert.equal(await evaluate(`document.querySelector('#wx-confirm').disabled`), true);
+  await click('#wx-cancel');
+
+  await send('Page.reload', {}, sessionId);
+  await waitFor(`performance.getEntriesByType('navigation')[0]?.type === 'reload' && document.querySelector('#journal-content')?.textContent.includes('同日拆分')`, 'reloaded journal renders the same-day memories');
+  const recovered = await evaluate(`new Promise((resolve, reject) => {
+    const open = indexedDB.open('ours-web'); open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result; const q = db.transaction('memories').objectStore('memories').getAll();
+      q.onerror = () => { db.close(); reject(q.error); };
+      q.onsuccess = async () => {
+        db.close();
+        try {
+          const rows = q.result.filter(row => row.date === ${JSON.stringify(sameDay.date)});
+          resolve(await Promise.all(rows.map(async ({ id, text, media }) => ({ id, text, hashes: await Promise.all(media.map(async item => {
+            const bytes = await crypto.subtle.digest('SHA-256', await item.blob.arrayBuffer());
+            return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+          })) }))));
+        } catch (error) { reject(error); }
+      };
+    };
+  })`);
+  const byId = (left, right) => left.id.localeCompare(right.id);
+  assert.deepEqual(recovered.sort(byId), sameDay.memories.sort(byId));
+  assert.equal(new Set(recovered.flatMap(row => row.hashes)).size, 129);
+  console.log(`Browser: restored all ${recovered.length} memories and 129 unique PNGs from one date in ${sameDay.batches.length} batches. Blob SHA-256s still match after reload, and reimport adds no duplicates.`);
+  for (const [date, count] of largeDateBatches) {
+    const persisted = largeRecordsFor(await database(), date);
+    assert.equal(persisted.length, 8);
+    assert.equal(persisted.reduce((total, item) => total + item.media.length, 0), count);
+  }
+  for (const [, date, content] of dateBatches) {
+    await until(async () => (await database()).some(item => item.date === date && item.text === content), `persisted date batch ${date}`);
+  }
   assert.deepEqual(exceptions, []);
   console.log('Browser: synthetic ZIP64 volumes, preview/cancel, missing volume, media playback, repeat and concurrent edits, quota/count/manifest rollback, manifest preview and .ours restore passed.');
 } finally {

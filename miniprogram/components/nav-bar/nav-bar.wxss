@@ -1,0 +1,43 @@
+.nav-bar {
+  position: relative;
+  color: var(--c-text);
+  border-bottom: 1rpx solid var(--c-sheet-edge);
+}
+
+.nav-bar--fixed {
+  position: fixed;
+  z-index: 20;
+  top: 0;
+  right: 0;
+  left: 0;
+}
+
+.nav-bar__paper {
+  position: absolute;
+  inset: 0;
+  background: var(--c-bg);
+  pointer-events: none;
+}
+
+.nav-bar--translucent {
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+}
+
+.nav-bar--translucent .nav-bar__paper {
+  opacity: 0.90;
+}
+
+.nav-bar__content {
+  position: relative;
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  padding-left: var(--space-edge, 36rpx);
+}
+
+.nav-bar__slot {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}

@@ -1,0 +1,73 @@
+<view wx:if="{{visible && active}}" class="reel" catchtouchmove="onTouchMove">
+  <view class="reel__header" style="{{headerStyle}}">
+    <view class="reel__heading">
+      <button class="reel__button reel__close" aria-label="关闭放映" bindtap="onClose">
+        <ui-icon name="close" size="38" color="#FFFFFF" />
+      </button>
+      <view class="reel__titles">
+        <view class="reel__title">{{title || '回忆放映厅'}}</view>
+        <view wx:if="{{subtitle}}" class="reel__subtitle">{{subtitle}}</view>
+      </view>
+    </view>
+    <view wx:if="{{total}}" class="reel__progress" aria-label="当前第 {{index + 1}} / {{total}} 帧">
+      <view wx:if="{{total > 24}}" class="reel__counter">当前第 {{index + 1}} / {{total}} 帧</view>
+      <view class="reel__tracks">
+        <block wx:if="{{total > 24}}">
+          <view class="reel__track">
+            <view wx:for="{{progressKeys}}" wx:key="*this" class="reel__fill" style="{{progressStyle}}" />
+          </view>
+        </block>
+        <block wx:else>
+          <view wx:for="{{segments}}" wx:for-item="segment" wx:for-index="segmentIndex" wx:key="*this"
+            class="reel__track {{segment < index ? 'reel__track--seen' : ''}}">
+            <block wx:if="{{segment === index}}">
+              <view wx:for="{{progressKeys}}" wx:key="*this" class="reel__fill" style="{{progressStyle}}" />
+            </block>
+          </view>
+        </block>
+      </view>
+    </view>
+  </view>
+
+  <view wx:if="{{current}}" class="reel__screen" bindtouchstart="onTouchStart"
+    bindtouchend="onTouchEnd" bindtouchcancel="onTouchCancel">
+    <block wx:for="{{frames}}" wx:key="index" wx:for-item="frame" wx:for-index="framePosition">
+      <image wx:if="{{frame.src}}" src="{{frame.src}}" mode="aspectFill" aria-hidden="true"
+        class="reel__frame {{index === frame.index ? 'reel__frame--current reel__frame--' + motion : ''}}"
+        style="animation-duration:{{duration}}ms;animation-play-state:{{playing ? 'running' : 'paused'}}" />
+    </block>
+    <view class="reel__shade" />
+    <view wx:if="{{current.dateLabel || metadata || current.excerpt}}" class="reel__caption">
+      <view wx:if="{{current.dateLabel}}" class="reel__date">{{current.dateLabel}}</view>
+      <view wx:if="{{metadata}}" class="reel__metadata">{{metadata}}</view>
+      <view wx:if="{{current.excerpt}}" class="reel__excerpt">{{current.excerpt}}</view>
+    </view>
+    <view class="reel__zones">
+      <button class="reel__zone reel__zone--edge" aria-label="上一张" data-direction="-1" bindtap="onFrameTap" disabled="{{index === 0}}" />
+      <button class="reel__zone reel__zone--center" aria-label="{{ended ? '重新放映' : playing ? '暂停' : '继续放映'}}"
+        data-direction="0" bindtap="onFrameTap" />
+      <button class="reel__zone reel__zone--edge" aria-label="下一张" data-direction="1" bindtap="onFrameTap" disabled="{{index + 1 === total}}" />
+    </view>
+  </view>
+  <view wx:else class="reel__empty">还没有影像可以放映</view>
+
+  <view wx:if="{{current}}" class="reel__footer">
+    <view class="reel__controls">
+      <button class="reel__button reel__play" aria-label="{{ended ? '重新放映' : playing ? '暂停' : '继续放映'}}" bindtap="onPlayback">
+        <ui-icon name="{{playing ? 'pause' : 'play'}}" size="34" color="#FFFFFF" />
+      </button>
+      <button class="reel__button reel__tempo" aria-label="{{duration === 5500 ? '当前慢板，切换到轻快' : '当前轻快，切换到慢板'}}" bindtap="onTempo">
+        {{duration === 5500 ? '慢板' : '轻快'}}
+      </button>
+      <button wx:if="{{current.voiceUrl}}" class="reel__button reel__voice {{voiceOn ? 'reel__voice--on' : ''}}"
+        aria-role="switch" aria-checked="{{voiceOn}}" bindtap="onVoice">
+        <ui-icon name="mic" size="26" color="{{voiceOn ? '#FFD6B8' : '#F3E6DC'}}" />
+        <text>现场声</text>
+      </button>
+    </view>
+    <view class="reel__actions">
+      <button class="reel__button reel__action" data-action="postcard" bindtap="onAction">存明信片</button>
+      <button class="reel__button reel__action" data-action="open" bindtap="onAction">看原文</button>
+    </view>
+  </view>
+</view>

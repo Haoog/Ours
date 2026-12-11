@@ -19,7 +19,9 @@ function post(id, lat, lon, fields = {}) {
 }
 
 const command = test => ({ test, and: other => command(value => test(value) && other.test(value)) })
-const numberOrString = (bound, compare) => command(value => typeof value === typeof bound && compare(value, bound))
+const isDate = value => Object.prototype.toString.call(value) === '[object Date]'
+const comparable = (bound, compare) => command(value =>
+  typeof value === typeof bound && isDate(value) === isDate(bound) && compare(value, bound))
 
 function matches(row, where) {
   if (where.and) return where.and.every(part => matches(row, part))
@@ -30,9 +32,28 @@ function matches(row, where) {
   })
 }
 
-function loadCloud(moments, comments = [], { likes = [], failRead, sign } = {}) {
+function project(row, fields) {
+  if (!fields || row == null) return row
+  if (Array.isArray(row)) return row.map(item => project(item, fields))
+  const selected = {}
+  for (const [key, value] of Object.entries(row)) {
+    if (fields[key]) selected[key] = value
+    else {
+      const nested = Object.fromEntries(Object.entries(fields).filter(([path]) => path.startsWith(`${key}.`))
+        .map(([path, enabled]) => [path.slice(key.length + 1), enabled]))
+      if (Object.keys(nested).length) selected[key] = project(value, nested)
+    }
+  }
+  return selected
+}
+
+function loadCloud(moments, comments = [], {
+  likes = [], failRead, sign, aggregate, sourceText = source, memberB, momentOrderVersion = 3, momentTimeVersion = 1,
+  onMomentDocRead, momentQueryVersion, measureFile,
+} = {}) {
   const records = {
-    couples: [{ _id: coupleId, memberA: { openid: owner }, momentOrderVersion: 2 }],
+    couples: [{ _id: coupleId, memberA: { openid: owner }, memberB, momentOrderVersion, momentTimeVersion, momentQueryVersion,
+      startDate: '2020-01-01', usageVersion: 2, usage: { momentCount: moments.length, mediaItems: 0, storageBytes: 0 } }],
     moments,
     moment_comments: comments,
     moment_likes: likes,
@@ -43,12 +64,13 @@ function loadCloud(moments, comments = [], { likes = [], failRead, sign } = {}) 
       and: parts => ({ and: parts }),
       or: parts => ({ or: parts }),
       exists: expected => command(value => (value !== undefined) === expected),
-      gt: bound => numberOrString(bound, (a, b) => a > b),
-      gte: bound => numberOrString(bound, (a, b) => a >= b),
-      lt: bound => numberOrString(bound, (a, b) => a < b),
-      lte: bound => numberOrString(bound, (a, b) => a <= b),
+      gt: bound => comparable(bound, (a, b) => a > b),
+      gte: bound => comparable(bound, (a, b) => a >= b),
+      lt: bound => comparable(bound, (a, b) => a < b),
+      lte: bound => comparable(bound, (a, b) => a <= b),
       in: values => command(value => values.includes(value)),
       set: value => value,
+      aggregate: aggregate?.operators,
     },
     RegExp: ({ regexp, options }) => command(value => new RegExp(regexp, options).test(value)),
     collection(name) {
@@ -70,13 +92,16 @@ function loadCloud(moments, comments = [], { likes = [], failRead, sign } = {}) 
             assert.ok(limit > 0 && limit <= 100)
             const data = filtered().sort((left, right) => {
               for (const [field, direction] of order) {
-                if (left[field] === right[field]) continue
-                return (left[field] < right[field] ? -1 : 1) * (direction === 'asc' ? 1 : -1)
+                const a = isDate(left[field]) ? left[field].getTime() : left[field] ?? null
+                const b = isDate(right[field]) ? right[field].getTime() : right[field] ?? null
+                if (a === b) continue
+                const comparison = a === null || (b !== null && a < b) ? -1 : 1
+                return comparison * (direction === 'asc' ? 1 : -1)
               }
               return 0
             }).slice(skip, skip + limit)
-            const projected = fields ? data.map(row => Object.fromEntries(Object.keys(fields).map(key => [key, row[key]]))) : data
-            queries.push({ name, type: 'get', skip, limit, ids: data.map(row => row._id), bytes: Buffer.byteLength(JSON.stringify(projected)) })
+            const projected = data.map(row => project(row, fields))
+            queries.push({ name, type: 'get', skip, limit, fields, ids: data.map(row => row._id), bytes: Buffer.byteLength(JSON.stringify(projected)) })
             await failRead?.(name, data)
             return { data: structuredClone(projected) }
           },
@@ -84,24 +109,54 @@ function loadCloud(moments, comments = [], { likes = [], failRead, sign } = {}) 
       }
       return {
         where: query,
+        aggregate: aggregate && (() => aggregate.create(name, records[name], queries, matches)),
         doc(id) {
           const row = records[name].find(doc => doc._id === id)
           return {
-            async get() { return { data: structuredClone(row) } },
-            async update({ data }) { Object.assign(row, structuredClone(data)) },
+            async get() {
+              if (name === 'moments') onMomentDocRead?.(id)
+              return { data: structuredClone(row) }
+            },
+            async set({ data }) {
+              assert.equal(row, undefined)
+              records[name].push({ ...structuredClone(data), _id: id })
+            },
+            async update({ data }) {
+              for (const [key, value] of Object.entries(structuredClone(data))) {
+                const parts = key.split('.')
+                const field = parts.pop()
+                const target = parts.reduce((doc, part) => doc[part] ??= {}, row)
+                target[field] = value
+              }
+            },
           }
         },
       }
     },
     runTransaction: run => run(db),
   }
-  const cloud = { init() {}, database: () => db, getWXContext: () => ({ OPENID: owner }), getTempFileURL: sign }
-  const context = { exports: {}, console, require: id => id === 'wx-server-sdk' ? cloud : require(id) }
-  vm.runInNewContext(source, context, { filename: 'cloudfunctions/ours/index.js' })
+  let activeOpenid = owner
+  const cloud = {
+    init() {}, database: () => db, getWXContext: () => ({ OPENID: activeOpenid }), getTempFileURL: sign,
+    openapi: { security: { msgSecCheck: async () => ({ result: { suggest: 'pass' } }) } },
+  }
+  const httpsStub = measureFile && { request(url, _options, callback) {
+    return { once() {}, end() {
+      callback({ statusCode: 200, headers: { 'content-length': String(measureFile(url)) }, destroy() {} })
+    } }
+  } }
+  const context = { exports: {}, console, setTimeout, clearTimeout, require: id => id === 'wx-server-sdk' ? cloud
+    : id === 'https' && httpsStub ? httpsStub : id === './curated' ? require('../cloudfunctions/ours/curated') : require(id) }
+  vm.runInNewContext(sourceText, context, { filename: 'cloudfunctions/ours/index.js' })
   const invoke = (action, options) => context.exports.main({ action, payload: { coupleId, ...options } })
   return {
     queries,
+    setTimelineVersion(version) { records.couples[0].timelineVersion = version },
     invoke,
+    invokeAs(openid, action, options) {
+      activeOpenid = openid
+      try { return invoke(action, options) } finally { activeOpenid = owner }
+    },
     async call(action, options) {
       const result = await invoke(action, options)
       assert.equal(result.ok, true, result.error)
@@ -167,7 +222,7 @@ async function verifyAdjacentBuckets() {
   }
   const { places, cities } = await call('listMapPlaces')
   assert.equal(places.length, expected.size)
-  assert.deepEqual(cities, [{ name: '上海市', count: rows.length }])
+  assert.deepEqual(cities, [{ name: '上海市', count: rows.length, firstDate: '2024-10-12' }])
   assert.ok(places.some(place => place.id === '-0.0000,0.0000'))
   assert.ok(places.some(place => place.id === '0.0000,-0.0000'))
   for (const place of places) {
@@ -212,7 +267,8 @@ async function verifyPagination() {
   const firstPage = await call('listMoments', { locationKey, limit: 50 })
   verifyPage(firstPage, ids, 0, 50)
   assert.deepEqual(queries.filter(query => query.name === 'moments').map(({ type, skip, limit }) => [type, skip, limit]), [
-    ['get', 0, 100], ['get', 100, 100], ['get', 200, 100],
+    ['get', 0, 100], ['get', 0, 100], ['get', 0, 100],
+    ['count', undefined, undefined], ['get', 0, 50],
   ])
   assert.equal(firstPage.items[0].commentCount, 1)
   assert.deepEqual(queries.filter(query => query.name === 'moment_comments').flatMap(query => query.ids), ['visible-comment'])
@@ -228,11 +284,13 @@ async function verifyPagination() {
   verifyPage(await call('searchMoments', { ...combined, limit: 1 }), filtered, 0, 1)
   const cursorRequested = await call('searchMoments', { ...combined, limit: 1, cursor: null })
   verifyPage(cursorRequested, filtered, 0, 1)
-  assert.equal(Object.hasOwn(cursorRequested, 'nextCursor'), false)
+  assert.equal(cursorRequested.nextCursor.id, filtered[0])
+  const continued = await call('searchMoments', { ...combined, cursor: cursorRequested.nextCursor, limit: 1 })
+  verifyPage(continued, filtered, 1, 1)
   verifyPage(await call('searchMoments', { ...combined, skip: 1, limit: 1 }), filtered, 1, 1)
   verifyPage(await call('searchMoments', { ...combined, skip: filtered.length, limit: 1 }), filtered, filtered.length, 1)
   verifyPage(await call('listMoments', { limit: 3 }), sortedIds([...rows, post('no-coordinates', undefined, longitude)]), 0, 3)
-  console.log('PASS: 113 posts over three database batches, post-filter totals and offsets, tied order and combined filters')
+  console.log('PASS: historical coordinate backfill across batches, precise totals, legacy offsets, and combined cursors')
 }
 
 async function verifyListEnrichment() {
@@ -274,14 +332,35 @@ async function verifyListEnrichment() {
   console.log(`PASS: cover signing overlaps reads, independent counts, comment rows ${fullBytes} -> ${projectedBytes} bytes`)
 }
 
+async function verifyCursorVersionDuringSigning() {
+  const rows = [post('removed-during-signing', latitude, longitude, { images: ['cloud://fixture/removed.jpg'] })]
+  let signingCalls = 0
+  const cloud = loadCloud(rows, [], { sign: async ({ fileList }) => {
+    signingCalls++
+    rows.length = 0
+    cloud.setTimelineVersion(8)
+    return { fileList: fileList.map(file => ({ fileID: file.fileID, status: 0, tempFileURL: 'https://example.test/removed' })) }
+  } })
+  cloud.setTimelineVersion(7)
+  const page = await cloud.call('listMoments', { cursor: null })
+  assert.equal(signingCalls, 1)
+  assert.deepEqual(page, { items: [], hasMore: false, timelineVersion: 7, timelineChanged: true })
+  const retry = await cloud.call('listMoments', { cursor: null })
+  assert.equal(retry.timelineVersion, 8)
+  assert.deepEqual(retry.items, [])
+  assert.equal(signingCalls, 1)
+  console.log('PASS: deleted during cursor signing, stale cards 0, timelineChanged true, retry version 8')
+}
+
 async function main() {
   await verifyReportedCase()
   await verifyAdjacentBuckets()
   await verifyPagination()
   await verifyListEnrichment()
+  await verifyCursorVersionDuringSigning()
 }
 
-module.exports = { loadCloud, post }
+module.exports = { loadCloud, post, matches, project }
 
 if (require.main === module) {
   main().catch(error => {

@@ -1,0 +1,4 @@
+{
+  "component": true,
+  "usingComponents": { "thumbnail-image": "/components/thumbnail-image/thumbnail-image" }
+}

@@ -1,3 +1,6 @@
 {
-  "component": true
+  "component": true,
+  "usingComponents": {
+    "ui-icon": "../ui-icon/ui-icon"
+  }
 }

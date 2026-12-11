@@ -1,102 +1,370 @@
+<template name="recent-card-skeleton">
+  <view class="recent__skeleton" aria-hidden="{{true}}">
+    <view class="rsk-card" wx:for="{{[0, 1]}}" wx:key="*this">
+      <view class="rsk-photo skeleton-shimmer"></view>
+      <view class="rsk-lines">
+        <view class="rsk-line skeleton-shimmer"></view>
+        <view class="rsk-meta">
+          <view class="rsk-line rsk-line--sm skeleton-shimmer"></view>
+          <view class="rsk-avatar skeleton-shimmer"></view>
+          <view class="rsk-line rsk-line--author skeleton-shimmer"></view>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
 <view class="page grain" style="{{themeStyle}}" wx:if="{{ready}}">
-  <view class="hero fade-in">
-    <view class="hero__brand tag tag--accent">我们的空间</view>
-    <view class="hero__day">
-      <text class="hero__day-label">在一起第</text>
-      <text class="hero__day-num serif">{{days}}</text>
-      <text class="hero__day-unit">天</text>
+  <nav-bar><text class="home-wordmark serif">OURS</text></nav-bar>
+  <view class="home-masthead">
+    <view class="hero hero__row">
+      <view class="hero__copy">
+        <text class="hero__day-label">在一起</text>
+        <view class="hero__day">
+          <text class="hero__day-num serif">{{days}}</text>
+          <text class="hero__day-unit">天</text>
+        </view>
+      </view>
+      <view class="hero__avatars" aria-hidden="{{true}}">
+        <view class="hero__avatar hero__avatar--you">
+          <text>{{youInitial}}</text>
+          <image wx:if="{{youAvatar}}" src="{{youAvatar}}" mode="aspectFill" webp="{{true}}" data-src="{{youAvatar}}" binderror="onYouAvatarError" />
+        </view>
+        <view wx:if="{{bound}}" class="hero__avatar hero__avatar--them">
+          <text>{{themInitial}}</text>
+          <image wx:if="{{themAvatar}}" src="{{themAvatar}}" mode="aspectFill" webp="{{true}}" data-src="{{themAvatar}}" binderror="onThemAvatarError" />
+        </view>
+      </view>
     </view>
-    <view class="hero__sub">把一起的日子慢慢记下来</view>
-    <text class="hero__since" wx:if="{{startDate}}">从 {{startDate}} 开始</text>
-  </view>
-
-  <view class="memory-prompt card-soft" hover-class="u-press" bindtap="onTapCompose">
-    <view class="memory-prompt__icon">✦</view>
-    <view class="memory-prompt__copy">
-      <text class="memory-prompt__title">今天，也可以留下一点什么</text>
-      <text class="memory-prompt__sub">一句话、一张照片，或者一段视频</text>
+    <view wx:if="{{startDate || sessionError || nextAnn.isToday}}" class="home-relationship">
+      <text class="hero__since" wx:if="{{startDate}}">始于 {{mastheadDate}}</text>
+      <button wx:if="{{nextAnn.isToday}}" class="home-greeting home-greeting--anniversary serif" data-token="{{annEntryToken}}" data-id="{{nextAnn.id}}" disabled="{{navigating}}"
+        hover-class="u-press" bindtap="onTapAnniversary">
+        <text class="home-greeting__pill">✦ 今天是「{{nextAnn.title}}」</text>
+      </button>
+      <button wx:elif="{{relationshipMilestone}}" class="home-greeting home-greeting--milestone serif" disabled="{{navigating}}"
+        hover-class="u-press" bindtap="onTapRelationshipMilestone">{{relationshipMilestone}}</button>
+      <text wx:elif="{{startDate && greeting}}" class="home-greeting serif">{{greeting}}</text>
     </view>
-    <text class="memory-prompt__action">记录 →</text>
+    <button wx:if="{{sessionError}}" class="home-status" aria-label="重试更新关系状态" disabled="{{sessionLoading}}" hover-class="u-press" bindtap="onRetrySession">
+      {{sessionLoading ? '正在重新连线…' : '轻触重新连线'}}
+    </button>
   </view>
-
-  <view class="ann card-soft" wx:if="{{nextAnn || annError}}" bindtap="onTapAnniversary">
-    <text class="ann__label">下个纪念日</text>
-    <text wx:if="{{nextAnn}}" class="ann__title">{{nextAnn.title}}</text>
-    <text wx:if="{{annError}}" class="ann__sub">{{nextAnn ? '更新失败，显示上次结果' : '加载失败'}} · 点击重试</text>
-    <text wx:else class="ann__sub">{{nextAnn.label}} · 查看全部 →</text>
+  <view wx:if="{{bound && !sessionError}}" class="desk-note">
+    <view wx:if="{{deskUnread}}" class="desk-note__paper">
+      <view class="desk-note__label"><ui-icon name="note" color="accent" size="26" aria-hidden="{{true}}" />桌边小纸条</view>
+      <view class="desk-note__body">
+        <view class="desk-note__letter">
+          <text class="desk-note__message serif">{{deskUnread.content}}</text>
+          <text class="desk-note__signature">{{deskUnread.author}} · {{deskUnread.time}}</text>
+          <text wx:if="{{unreadCount > 1 && !deskStamped}}" class="desk-note__signature">还有 {{unreadCount - 1}} 张未读</text>
+        </view>
+        <view class="desk-note__actions">
+          <text wx:if="{{deskStamped}}" class="desk-note__receipt" aria-role="status">已阅 ✓</text>
+          <button wx:else class="home-ritual-button desk-note__action" disabled="{{deskBusy}}" hover-class="u-press" bindtap="onAcceptDeskNote">收下 ✓</button>
+          <button class="home-ritual-button desk-note__action" hover-class="u-press" bindtap="onOpenDesk">回一张</button>
+        </view>
+      </view>
+    </view>
+    <button wx:else class="home-ritual-button desk-note__pill" aria-label="桌边小纸条" hover-class="u-press" bindtap="onOpenDesk">
+      <ui-icon name="note" color="accent" size="26" aria-hidden="{{true}}" />
+      <text class="desk-note__preview">桌边小纸条 · {{deskLatest.content || '给 TA 留句话'}}</text>
+    </button>
+  </view>
+  <view wx:if="{{partnerNote && !sessionError}}" class="partner-note">
+    <button class="partner-note__open" disabled="{{navigating}}" hover-class="u-press" data-id="{{partnerNote.id}}" bindtap="onTapPartnerNote">
+      <text aria-hidden="{{true}}" class="partner-note__star">✦</text>
+      <text class="partner-note__copy">{{themName}}{{partnerNote.count === 1 ? ' 刚刚记下新的一页 ·「' + partnerNote.snippet + '」' : ' 留下了 ' + partnerNote.count + ' 段新回忆 · 点击翻看'}}</text>
+      <ui-icon name="chevron-right" color="accent" size="20" aria-hidden="{{true}}" />
+    </button>
+    <button class="partner-note__dismiss" aria-label="将当前所有伴侣新回忆标为已读" hover-class="u-press" data-id="{{partnerNote.id}}" bindtap="onDismissPartnerNote">×</button>
   </view>
 
   <view class="recent">
-    <view class="recent__heading">
-      <view class="recent__heading-copy">
-        <text class="recent__title">最近记录</text>
-        <text wx:if="{{recent.length > 1}}" class="recent__hint">左右滑动查看更多</text>
+    <view class="recent__heading recent__heading-top">
+      <text class="recent__title serif">{{recentOrder === 'published' ? '最近发布' : '最近回忆'}}</text>
+      <view class="recent__links">
+        <button wx:if="{{recent.length > 1 && recentScroll !== 'start'}}" class="recent__return" aria-label="回到最新记录" disabled="{{navigating || recentScroll === 'returning'}}" hover-class="u-press" bindtap="onReturnToNewestRecent">回到最新</button>
+        <button class="recent__more" aria-label="全部回忆" disabled="{{navigating}}" hover-class="u-press" bindtap="onTapMoments">全部回忆<ui-icon name="chevron-right" color="accent" size="24" /></button>
       </view>
-      <view class="recent__more" bindtap="onTapMoments">全部回忆 →</view>
     </view>
 
-    <view wx:if="{{recentError}}" class="recent__error" bindtap="onRetryRecent">{{recentLoaded ? '更新失败，显示上次记录' : '加载失败'}}：{{recentError}} · 点击重试</view>
-    <scroll-view wx:if="{{hasRecent}}" class="recent__scroller" scroll-x enhanced show-scrollbar="{{false}}">
-      <view class="recent__track">
-        <view class="recent-card" wx:for="{{recent}}" wx:key="id" data-id="{{item.id}}" hover-class="u-press" bindtap="onTapMoment">
-          <view class="recent-card__media">
-            <image wx:if="{{item.cover}}" class="recent-card__image" src="{{item.cover}}" mode="aspectFill" lazy-load="true"></image>
+    <scroll-view wx:if="{{hasRecent}}" class="recent__scroller {{recent.length === 1 ? 'recent__scroller--single' : ''}}" scroll-x="{{recent.length > 1}}" enhanced show-scrollbar="{{false}}"
+      scroll-into-view="{{recentScroll === 'returning' ? 'home-recent-start' : recentScrollTarget}}" scroll-with-animation="{{recentScroll === 'returning'}}" bindscroll="onRecentScroll" bindtouchmove="onRecentTouchMove">
+      <view id="home-recent-start" class="recent__track">
+        <view class="recent-card anim-card-rise {{item.capsuleLocked ? 'recent-card--sealed' : item.cover || item.coverState || item.hasVideo ? 'recent-card--has-media' : 'recent-card--text-only'}} {{!item.cover && !item.coverState && !item.hasVideo && item.hasVoice && !item.caption ? 'recent-card--voice-only' : ''}}" wx:for="{{recent}}" wx:key="id" id="{{index === 0 ? 'home-recent-first' : 'home-recent-card-' + index}}" data-id="{{item.id}}" data-token="{{item.entryToken}}" hover-class="u-press" bindtap="onTapMoment"
+          aria-label="{{item.capsuleLocked ? '寄给未来的时光胶囊，还有 ' + item.capsuleDaysLeft + ' 天拆封' : '查看回忆，' + item.dateLabel + (item.isBackfill ? '，补记，所示为发生日期' : '') + '，' + item.authorLabel + '，第 ' + (index + 1) + ' 条'}}">
+          <view wx:if="{{item.capsuleLocked}}" class="recent-capsule">
+            <view class="capsule-seal__wax recent-capsule__wax" aria-hidden="{{true}}"><ui-icon name="envelope" color="white" size="29" /></view>
+            <text class="recent-capsule__title serif">寄给未来的时光胶囊</text>
+            <text class="recent-capsule__days">还有 {{item.capsuleDaysLeft}} 天拆封</text>
+          </view>
+          <block wx:else>
+          <view wx:if="{{item.cover || item.coverState || item.hasVideo}}" class="recent-card__media {{item.aspectClass && !item.coverState ? 'recent-card__media--' + item.aspectClass : ''}}" data-id="{{item.id}}" data-token="{{item.coverToken}}" catchtap="onTapRecentMedia" aria-label="{{item.hasVideo ? '打开视频回忆' : '查看回忆媒体'}}">
+            <block wx:if="{{item.cover}}">
+              <image wx:for="{{[item.coverToken]}}" wx:for-item="coverToken" wx:key="*this" class="recent-card__image" src="{{item.cover}}" mode="{{recent.length === 1 && !item.coverState && item.aspectClass === 'portrait' ? 'aspectFit' : 'aspectFill'}}" webp="{{true}}" lazy-load="{{true}}" aria-hidden="{{true}}" data-token="{{coverToken}}" bindload="onRecentCoverLoad" binderror="onRecentCoverError"></image>
+            </block>
             <view wx:else class="recent-card__placeholder {{item.hasVideo ? 'recent-card__placeholder--video' : ''}}">
-              <text wx:if="{{item.hasVideo}}" class="recent-card__placeholder-icon">▶</text>
-              <text>{{item.hasVideo ? '视频记录' : item.mediaTag || item.caption || '…'}}</text>
+              <button wx:if="{{item.coverState === 'error'}}" class="recent-card__cover-retry" aria-label="{{item.dateLabel ? '重试加载回忆封面，' + item.dateLabel + '，' + item.authorLabel : '重试加载回忆封面'}}" disabled="{{navigating}}" hover-class="none" data-token="{{item.coverToken}}" data-revision="{{coverRetryRevision}}" catchtap="onRetryRecentCover">封面加载失败 · 点击重试</button>
+              <text wx:elif="{{item.coverState === 'loading'}}" aria-role="status">正在加载封面…</text>
             </view>
-            <view wx:if="{{item.mediaTag && (item.cover || item.hasVideo)}}" class="recent-card__media-badge">{{item.mediaTag}}</view>
-            <view wx:if="{{item.cover && item.hasVideo}}" class="recent-card__play">▶</view>
+            <view wx:if="{{item.cover && item.coverState === 'loading'}}" class="recent-card__placeholder recent-card__placeholder--loading {{item.hasVideo ? 'recent-card__placeholder--video' : ''}}" aria-role="status">正在加载封面…</view>
+            <view wx:if="{{item.hasVideo && !item.coverState}}" class="recent-card__play" aria-hidden="{{true}}"><ui-icon name="play" size="34" color="text" /></view>
+            <text wx:if="{{item.photoBadge && !item.photoAlbum && !item.coverState}}" class="recent-card__media-badge recent-card__media-badge--passive">{{item.photoBadge}}</text>
+            <button wx:if="{{item.photoAlbum && item.cover && !item.coverState}}" class="{{item.hasVideo ? 'recent-card__mixed-photo' : 'recent-card__photo'}}"
+              aria-label="{{(recentPhoto.id === item.id && recentPhoto.coverToken === item.coverToken && recentPhoto.phase === 'opening' ? '正在打开照片' : recentPhoto.id === item.id && recentPhoto.coverToken === item.coverToken ? '重试看照片' : '打开照片') + '，' + item.dateLabel + '，' + item.authorLabel + '，第 ' + (index + 1) + ' 条'}}"
+              disabled="{{navigating || recentPhoto.phase === 'opening'}}" hover-class="none"
+              data-id="{{item.id}}" data-token="{{item.coverToken}}" data-revision="{{recentPhotoRevision}}" catchtap="onTapRecentPhoto">
+              <view wx:if="{{item.photoBadge || item.hasVideo}}" class="recent-card__media-badge" aria-hidden="{{true}}"><ui-icon wx:if="{{item.hasVideo}}" name="photo" size="24" color="text" /><text wx:if="{{item.photoBadge}}">{{item.photoBadge}}</text></view>
+            </button>
           </view>
-          <view class="recent-card__body">
-            <text class="recent-card__date">{{item.md}} · {{item.dow}}</text>
-            <text class="recent-card__caption">{{item.caption || '（无文字）'}}</text>
-            <view class="recent-card__foot">
-              <text class="recent-card__who role-{{item.role === 'A' ? 'you' : 'them'}}">{{item.authorLabel}}</text>
-              <text class="recent-card__open">查看回忆 →</text>
+          <view class="recent-card__body recent-card__open" data-id="{{item.id}}" data-token="{{item.entryToken}}" catchtap="onTapMoment"
+            aria-label="{{'查看回忆，' + item.dateLabel + (item.isBackfill ? '，补记，所示为发生日期' : '') + '，' + item.authorLabel + '，第 ' + (index + 1) + ' 条'}}">
+            <view wx:if="{{!item.cover && !item.coverState && !item.hasVideo && item.hasVoice}}" class="recent-card__voice-stage">
+              <view class="recent-card__voice-stamp" aria-hidden="{{true}}"><ui-icon name="mic" color="accent" size="36" /></view>
+              <view class="recent-card__voice-copy">
+                <view class="recent-card__voice-wave" aria-hidden="{{true}}">
+                  <view wx:for="{{[12, 24, 17, 33, 45, 26, 38, 52, 34, 20, 30, 16, 10]}}" wx:for-item="bar" wx:key="*this" style="height: {{bar}}rpx" />
+                </view>
+                <text wx:if="{{!item.caption}}" class="recent-card__voice-title serif">一段留下的声音</text>
+              </view>
+            </view>
+            <text wx:if="{{item.caption}}" class="recent-card__caption">{{item.caption}}</text>
+            <text wx:if="{{recentPhoto.id === item.id && recentPhoto.coverToken === item.coverToken && item.cover && !item.coverState}}"
+              class="recent-card__photo-status" aria-role="status">{{recentPhoto.phase === 'opening' ? '正在打开照片…' : recentPhoto.phase === 'missing' ? '这张照片可能已变更，可查看回忆' : recentPhoto.phase === 'partial' ? '上次有 ' + recentPhoto.missingCount + ' 张照片未加载，可重试' : '照片打开失败，可重试'}}</text>
+            <view class="recent-card__meta">
+              <button wx:if="{{item.canOpenDay}}" class="recent-card__date recent-card__date-link"
+                aria-label="{{'查看同日回忆，' + item.dateLabel + '，第 ' + (index + 1) + ' 条'}}"
+                data-id="{{item.id}}" data-token="{{item.entryToken}}" data-date="{{item.date}}"
+                disabled="{{navigating}}" hover-class="u-press" catchtap="onTapRecentDay">{{item.dateLabel}}</button>
+              <text wx:else class="recent-card__date">{{item.dateLabel}}</text>
+              <view wx:if="{{item.authorLabel}}" class="recent-card__who">
+                <image wx:if="{{item.isMe ? youAvatar : themAvatar}}" class="author-mini-avatar" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" aria-hidden="{{true}}"
+                  src="{{item.isMe ? youAvatar : themAvatar}}" data-src="{{item.isMe ? youAvatar : themAvatar}}"
+                  binderror="{{item.isMe ? 'onYouAvatarError' : 'onThemAvatarError'}}" />
+                <view wx:else class="recent-card__author-dot {{item.isMe ? 'recent-card__author-dot--you' : ''}}" aria-hidden="{{true}}" />
+                <text class="recent-card__author">{{item.authorLabel}}</text>
+              </view>
+              <text wx:if="{{item.isBackfill}}" class="recent-card__backfill" aria-hidden="{{true}}">补记</text>
+              <button wx:if="{{item.locationName && item.locationKey}}" class="recent-card__location recent-card__location-link"
+                aria-label="{{'查看同地点回忆，' + item.locationName + '，' + item.dateLabel + '，第 ' + (index + 1) + ' 条'}}"
+                data-id="{{item.id}}" data-token="{{item.entryToken}}" data-location-key="{{item.locationKey}}"
+                disabled="{{navigating}}" hover-class="u-press" catchtap="onTapRecentPlace">{{item.locationName}}</button>
+              <text wx:elif="{{item.locationName}}" class="recent-card__location">{{item.locationName}}</text>
+              <button wx:if="{{item.tagLabel}}" class="recent-card__topic-link"
+                aria-label="{{'查看同主题回忆，' + item.tagLabel + '，第 ' + (index + 1) + ' 条'}}"
+                data-id="{{item.id}}" data-token="{{item.entryToken}}" data-tag="{{item.tag}}"
+                disabled="{{navigating}}" hover-class="u-press" catchtap="onTapRecentTopic">{{item.tagLabel}}</button>
+              <button wx:if="{{item.hasVoice}}" class="recent-card__voice" aria-label="{{'听语音，' + item.dateLabel + '，' + item.authorLabel + '，第 ' + (index + 1) + ' 条'}}"
+                disabled="{{navigating}}" hover-class="u-press" data-id="{{item.id}}" data-token="{{item.entryToken}}" catchtap="onTapRecentVoice"><view class="recent-card__voice-pill"><ui-icon name="mic" color="accent" size="26" /></view></button>
             </view>
           </view>
+          </block>
         </view>
       </view>
     </scroll-view>
 
-    <view wx:elif="{{!recentLoaded && !recentError}}" class="recent__skeleton">
-      <view class="rsk-row" wx:for="{{[1,2,3]}}" wx:key="*this">
-        <view class="rsk-thumb"></view>
-        <view class="rsk-meta">
-          <view class="rsk-line rsk-line--sm"></view>
-          <view class="rsk-line"></view>
+    <template wx:elif="{{(recentLoading || sessionLoading) && !recentLoaded && !recentError}}" is="recent-card-skeleton" />
+
+    <view wx:if="{{recentLoading && (recentLoaded || recentError)}}" class="recent__status" aria-role="status">{{recentLoaded ? '正在翻新记忆…' : '正在加载最近记录…'}}</view>
+    <view wx:elif="{{recentError}}" class="recent__error">
+      <text aria-role="status">{{!recentLoaded ? '加载失败' : hasRecent ? '暂时没刷新成功，轻触重试' : '更新失败，重试查看新记录'}}：{{recentError}}</text>
+      <button class="recent__retry btn-action btn-action--ghost" hover-class="u-press" aria-label="重试加载最近记录" disabled="{{navigating}}"
+        data-token="{{recentRetryToken}}" bindtap="onRetryRecent">重试</button>
+    </view>
+
+    <view wx:if="{{recentLoaded && !hasRecent}}" class="empty-stage recent__empty">
+      <text wx:if="{{recentLoading || recentError}}" class="key">上次还没有记录</text>
+      <empty-state illustration="polaroid" title="第一页还空着" subtitle="拍一张此刻的画面，开始你们的私藏影集"
+        action-text="记第一条回忆" aria-label="记录一条回忆" data-draft-entry-token="{{draftEntryToken || 0}}"
+        data-new-draft="{{true}}" bind:action="onTapCompose" />
+    </view>
+  </view>
+
+  <view wx:if="{{canContinueDraft || additionalDrafts.length}}" class="home-drafts">
+    <view class="home-drafts__row">
+      <button wx:if="{{canContinueDraft}}" class="memory-prompt home-drafts__entry" aria-label="{{(draftConfirmRequest ? '确认发布结果' : '继续草稿') + (draftMomentDate ? '，回忆日期 ' + draftMomentDate : '') + (draftAttachment ? '，' + draftAttachment : '') + (draftLocation ? '，地点 ' + draftLocation : '') + (draftPreview ? '，' + draftPreview : '')}}" disabled="{{navigating}}" data-draft-entry-token="{{draftEntryToken || 0}}" hover-class="u-press" bindtap="onTapCompose">
+        <view class="memory-prompt__copy">
+          <text class="memory-prompt__title">{{draftConfirmRequest ? '有一页回忆正在路上' : '继续未发布的草稿'}}</text>
+          <view class="memory-prompt__summary"><text wx:if="{{draftAttachment}}" class="memory-prompt__attachment">{{draftAttachment}}</text><text wx:if="{{draftPreview}}" class="memory-prompt__preview">{{draftPreview}}</text><text wx:if="{{draftLocation}}" class="memory-prompt__location">地点 {{draftLocation}}</text><text class="memory-prompt__sub">{{draftMomentDate ? '回忆日期 ' + draftMomentDate : '未写完的一页'}}</text></view>
+        </view>
+        <ui-icon name="chevron-right" color="accent" size="24" />
+      </button>
+      <button wx:else class="memory-prompt home-drafts__entry" disabled="{{navigating}}"
+        data-draft-id="{{additionalDrafts[0].draftId}}" data-request-id="{{additionalDrafts[0].requestId}}" data-confirm-request="{{additionalDrafts[0].confirmRequest}}"
+        aria-label="{{(additionalDrafts[0].confirmRequest ? '确认发布结果' : '继续草稿') + '，回忆日期 ' + additionalDrafts[0].date + (additionalDrafts[0].attachment ? '，' + additionalDrafts[0].attachment : '') + (additionalDrafts[0].location ? '，地点 ' + additionalDrafts[0].location : '') + (additionalDrafts[0].preview ? '，' + additionalDrafts[0].preview : '')}}"
+        bindtap="onTapAdditionalDraft" hover-class="u-press">
+        <view class="memory-prompt__copy">
+          <text class="memory-prompt__title">{{additionalDrafts[0].confirmRequest ? '有一页回忆正在路上' : '继续未发布的草稿'}}</text>
+          <view class="memory-prompt__summary"><text wx:if="{{additionalDrafts[0].attachment}}" class="memory-prompt__attachment">{{additionalDrafts[0].attachment}}</text><text wx:if="{{additionalDrafts[0].preview}}" class="memory-prompt__preview">{{additionalDrafts[0].preview}}</text><text wx:if="{{additionalDrafts[0].location}}" class="memory-prompt__location">地点 {{additionalDrafts[0].location}}</text><text wx:if="{{additionalDrafts[0].date}}" class="memory-prompt__sub">回忆日期 {{additionalDrafts[0].date}}</text></view>
+        </view>
+        <ui-icon name="chevron-right" color="accent" size="24" />
+      </button>
+      <button wx:if="{{additionalDrafts.length > (canContinueDraft ? 0 : 1)}}" class="home-drafts__toggle" disabled="{{navigating}}"
+        aria-label="{{draftsExpanded ? '收起草稿' : '展开其余 ' + (additionalDrafts.length - (canContinueDraft ? 0 : 1)) + ' 份草稿'}}"
+        bindtap="onToggleDrafts" hover-class="u-press"><ui-icon name="{{draftsExpanded ? 'chevron-up' : 'chevron-down'}}" color="accent" size="26" /></button>
+    </view>
+    <block wx:if="{{draftsExpanded}}">
+      <block wx:for="{{additionalDrafts}}" wx:key="draftId">
+        <button wx:if="{{canContinueDraft || index > 0}}" class="memory-prompt home-drafts__entry home-drafts__entry--additional" disabled="{{navigating}}"
+          data-draft-id="{{item.draftId}}" data-request-id="{{item.requestId}}" data-confirm-request="{{item.confirmRequest}}"
+          aria-label="{{(item.confirmRequest ? '确认发布结果' : '继续草稿') + (item.date ? '，回忆日期 ' + item.date : '') + (item.attachment ? '，' + item.attachment : '') + (item.location ? '，地点 ' + item.location : '') + (item.preview ? '，' + item.preview : '')}}"
+          bindtap="onTapAdditionalDraft" hover-class="u-press">
+          <view class="memory-prompt__copy">
+            <text class="memory-prompt__title">{{item.confirmRequest ? '有一页回忆正在路上' : '继续草稿'}}</text>
+            <view class="memory-prompt__summary"><text wx:if="{{item.attachment}}" class="memory-prompt__attachment">{{item.attachment}}</text><text wx:if="{{item.preview}}" class="memory-prompt__preview">{{item.preview}}</text><text wx:if="{{item.location}}" class="memory-prompt__location">地点 {{item.location}}</text><text wx:if="{{item.date}}" class="memory-prompt__sub">回忆日期 {{item.date}}</text></view>
+          </view>
+          <ui-icon name="chevron-right" color="accent" size="24" />
+        </button>
+      </block>
+    </block>
+  </view>
+  <view wx:if="{{!recentLoaded || (hasRecent && (canContinueDraft || additionalDrafts.length))}}" class="home-compose">
+    <button class="memory-prompt memory-prompt--new" aria-label="记录一条回忆" disabled="{{navigating}}" data-draft-entry-token="{{draftEntryToken || 0}}" data-new-draft="{{true}}" hover-class="u-press" bindtap="onTapCompose">
+      <ui-icon name="plus" color="accent" size="32" /><text class="memory-prompt__title">记一条回忆</text>
+    </button>
+  </view>
+
+  <button wx:if="{{bound && capsuleToday && !sessionError}}" class="home-ritual-button capsule-seal" bindtap="onOpenCapsule" disabled="{{navigating}}" hover-class="u-press">
+    <view class="capsule-seal__wax" aria-hidden="{{true}}"><ui-icon name="envelope" color="white" size="28" /></view>
+    <view class="home-ritual-copy"><text>{{capsuleTodayCount > 1 ? '有 ' + capsuleTodayCount + ' 封寄给今天的时光胶囊已到拆封日' : '有一封寄给今天的时光胶囊已到拆封日'}}</text><text class="home-ritual-sub">点击拆封 ›</text></view>
+  </button>
+  <view wx:elif="{{bound && nextLockedCapsule && !sessionError}}" class="capsule-next">封存中 · 最近一封 {{nextLockedCapsule.daysLeft}} 天后拆封</view>
+  <view wx:if="{{nextAnn || annError || annLoading || hasRecent}}"
+    class="home-bento {{nextAnn && hasRecent && !postcard && !annError ? 'home-bento--split' : ''}}">
+    <view class="ann" wx:if="{{nextAnn || annError || annLoading}}">
+      <button wx:if="{{nextAnn}}" class="ann__open" data-token="{{annEntryToken}}" data-id="{{nextAnn.id}}" disabled="{{navigating}}" hover-class="u-press"
+        aria-label="{{nextAnn.title + '，' + (openingAnniversary ? '正在打开纪念日…' : (annLoading || annError ? '' : (nextAnn.occurrenceDate ? nextAnn.occurrenceDate + '，' : '') + nextAnn.label + '，') + (nextAnn.id && nextAnn.occurrenceDate && !annLoading && !annError && !sessionLoading && !sessionError ? '查看这条纪念日' : '查看全部纪念日'))}}" bindtap="onTapAnniversary">
+        <view class="ann__top">
+          <text class="ann__label">下个纪念日</text>
+          <ui-icon name="sparkles" color="accent" size="26" aria-hidden="{{true}}" />
+        </view>
+        <view class="ann__main">
+          <text class="ann__title serif">{{nextAnn.title}}</text>
+          <text wx:if="{{nextAnn.occurrenceDate && !annLoading && !annError}}" class="ann__date">{{nextAnn.occurrenceDate}}</text>
+          <text wx:if="{{!annLoading && !annError && !nextAnn.isToday && nextAnn.anniversaryYear}}" class="ann__date ann__year">即将第 {{nextAnn.anniversaryYear}} 周年</text>
+        </view>
+        <view class="ann__footer">
+          <text wx:if="{{openingAnniversary}}" class="ann__sub" aria-role="status">正在打开纪念日…</text>
+          <text wx:elif="{{!annLoading && !annError && nextAnn.label}}" class="ann__count serif">{{nextAnn.label}}{{nextAnn.label === '就是今天' ? ' ✦' : ''}}</text>
+          <ui-icon name="chevron-right" color="muted" size="20" aria-hidden="{{true}}" />
+        </view>
+      </button>
+      <text wx:else class="ann__label">下个纪念日</text>
+      <text wx:if="{{annLoading}}" class="ann__sub">{{nextAnn ? '正在更新纪念日…' : '正在加载纪念日…'}}</text>
+      <text wx:elif="{{annError}}" class="ann__sub">{{nextAnn ? '更新失败，显示上次结果' : '加载失败'}}</text>
+      <button wx:if="{{annError && (!annLoading || sessionLoading)}}" class="ann__retry btn-action btn-action--ghost" hover-class="u-press" data-token="{{annRetryToken}}" bindtap="onRetryAnniversary">重试</button>
+    </view>
+    <view wx:if="{{hasRecent}}" class="home-postcard {{postcard ? 'home-postcard--expanded' : ''}}">
+      <button wx:if="{{!postcard}}" class="home-postcard__draw" aria-label="拾一张旧时光，随机翻一页旧记忆"
+        disabled="{{postcardLoading || navigating}}" hover-class="u-press" bindtap="onDrawPostcard">
+        <view class="home-postcard__stamp" aria-hidden="{{true}}"><ui-icon name="sparkles" color="accent" size="30" /></view>
+        <text class="home-postcard__title serif">拾一张旧时光</text>
+        <view class="home-postcard__intro">
+          <text class="home-postcard__sub">{{postcardLoading ? '正在翻找旧时光…' : '随机翻一页旧记忆'}}</text>
+          <ui-icon name="chevron-right" color="muted" size="20" aria-hidden="{{true}}" />
+        </view>
+      </button>
+      <view wx:else class="home-postcard__paper">
+        <view class="home-postcard__heading">
+          <view class="home-postcard__meta">
+            <text class="home-postcard__date">{{postcard.date}}</text>
+            <text wx:if="{{postcard.ageLabel}}" class="home-postcard__age">· {{postcard.ageLabel}}</text>
+            <image wx:if="{{postcard.mine ? youAvatar : themAvatar}}" class="author-mini-avatar" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" aria-hidden="{{true}}"
+              src="{{postcard.mine ? youAvatar : themAvatar}}" data-src="{{postcard.mine ? youAvatar : themAvatar}}"
+              binderror="{{postcard.mine ? 'onYouAvatarError' : 'onThemAvatarError'}}" />
+            <view wx:else class="recent-card__author-dot {{postcard.mine ? 'recent-card__author-dot--you' : ''}}" aria-hidden="{{true}}" />
+            <text class="home-postcard__author">{{postcard.authorLabel || (postcard.mine ? youName : themName) || (postcard.mine ? '我' : 'TA')}}</text>
+          </view>
+          <button class="home-postcard__close" aria-label="收起旧时光明信片" disabled="{{postcardLoading || navigating}}"
+            hover-class="u-press" bindtap="onClosePostcard"><text aria-hidden="true">×</text></button>
+        </view>
+        <view class="home-postcard__story home-postcard__fade-{{postcardFade}}" aria-live="polite" aria-role="button" data-id="{{postcard.id}}"
+          bindtouchstart="onPostcardTouchStart" bindtouchend="onPostcardTouchEnd" bindtouchcancel="onPostcardTouchCancel"
+          bindlongpress="onSavePostcard" hover-class="u-press" bindtap="onOpenPostcard">
+          <view wx:if="{{postcard.cover}}" class="home-postcard__frame">
+            <image class="home-postcard__cover" src="{{postcard.cover}}" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" aria-hidden="{{true}}"
+              data-id="{{postcard.id}}" data-src="{{postcard.cover}}" binderror="onPostcardCoverError" />
+          </view>
+          <view class="home-postcard__copy">
+            <text class="home-postcard__excerpt serif">{{postcard.caption || '那天留下的回忆'}}</text>
+          </view>
+        </view>
+        <view class="home-postcard__actions">
+          <button class="home-postcard__again" aria-label="再拾一张旧时光" disabled="{{postcardLoading || navigating}}"
+            hover-class="u-press" bindtap="onDrawPostcard"><ui-icon name="refresh" color="muted" size="24" /><text>{{postcardLoading ? '翻找中…' : '再拾一张'}}</text></button>
+          <button class="home-postcard__open" aria-label="翻开这一页，查看回忆详情" disabled="{{navigating}}"
+            data-id="{{postcard.id}}" hover-class="u-press" bindtap="onOpenPostcard">翻开这一页 ›</button>
         </view>
       </view>
     </view>
-
-    <view wx:elif="{{recentLoaded}}" class="empty-stage">
-      <text class="key">还没有记录</text>
-      <text>写下属于你们的第一段日常</text>
+  </view>
+  <button wx:if="{{bound && !sessionError}}" class="home-ritual-button home-wishes" bindtap="onOpenWishes" disabled="{{navigating}}" hover-class="u-press">
+    <ui-icon name="checklist" color="accent" size="30" aria-hidden="{{true}}" />
+    <view class="home-ritual-copy"><text>未赴之约</text><text class="home-ritual-sub">{{wishProgress || '下次想一起做的小事'}}</text></view>
+    <ui-icon name="chevron-right" color="accent" size="24" aria-hidden="{{true}}" />
+  </button>
+  <postcard-sheet wx:if="{{postcardExport}}" visible="{{true}}" image-url="{{postcardExport.cover || postcardExport.coverSource}}"
+    caption="{{postcardExport.caption}}" date-label="{{postcardExport.date}}" author="{{postcardExport.authorLabel}}" mood-label="{{postcardExport.moodLabel}}" location="{{postcardExport.location}}" bindclose="onClosePostcardExport" />
+  <bottom-sheet wx:if="{{bound && !sessionError}}" visible="{{deskOpen}}" title="桌边小纸条" bindclose="onCloseDesk">
+    <view wx:if="{{deskOpen}}" class="desk-sheet" style="{{themeStyle}}">
+      <text wx:if="{{deskLoading}}" aria-role="status">正在翻找往来的纸条…</text>
+      <text wx:elif="{{!deskRows.length && !deskError}}">给 TA 留第一句话吧。</text>
+      <view wx:for="{{deskRows}}" wx:key="id" class="desk-sheet__row">
+        <text class="desk-note__signature">{{item.author}} · {{item.time}}</text>
+        <text class="desk-note__message serif">{{item.content}}</text>
+      </view>
+      <textarea class="desk-sheet__input" aria-label="写一张纸条" placeholder="想对 TA 说什么？" placeholder-class="desk-sheet__placeholder"
+        value="{{deskInput}}" maxlength="120" disabled="{{deskBusy}}" bindinput="onDeskInput" />
+      <text wx:if="{{deskError}}" aria-role="status">{{deskError}}</text>
+      <button class="home-ritual-button desk-sheet__send" disabled="{{deskBusy || !deskInput}}" hover-class="u-press" bindtap="onSendDeskNote">{{deskBusy ? '正在送纸条…' : '送给 TA'}}</button>
     </view>
+  </bottom-sheet>
+  <view wx:if="{{!nextAnn && !annLoading && !annError}}" class="ann-entry-wrap">
+    <button class="ann-entry btn-action btn-action--ghost" data-token="{{annEntryToken}}" disabled="{{navigating}}" hover-class="u-press"
+      aria-label="{{openingAnniversary ? '正在打开纪念日…' : '查看或添加纪念日'}}" bindtap="onTapAnniversary">{{openingAnniversary ? '正在打开纪念日…' : '查看或添加纪念日'}}<ui-icon name="chevron-right" color="muted" size="24" /></button>
   </view>
 
   <view class="hero__bind" wx:if="{{!bound}}">
-    <view class="bind-card" bindtap="onTapBind">
-      <text class="bind-card__title">邀请她加入</text>
-      <text class="bind-card__sub">生成专属邀请链接，分享给她即可加入</text>
+    <button class="bind-card" aria-label="邀请 TA 加入" disabled="{{navigating}}" hover-class="u-press" bindtap="onTapBind">
+      <view class="bookmark-icon"><ui-icon name="heart" color="accent" size="34" /></view>
+      <view class="bind-card__copy">
+        <text class="bind-card__title">邀请 TA 加入</text>
+        <text class="bind-card__sub">生成专属邀请链接，分享给 TA 即可加入</text>
+      </view>
+      <ui-icon name="chevron-right" color="muted" size="24" />
+    </button>
+  </view>
+</view>
+<view wx:elif="{{sessionLoading || sessionError}}" class="page grain" style="{{themeStyle}}">
+  <nav-bar><text class="home-wordmark serif">OURS</text></nav-bar>
+  <text wx:if="{{sessionLoading}}" class="home-entry__loading" aria-role="status">正在加载我们的空间…</text>
+  <view wx:if="{{sessionLoading}}" aria-hidden="{{true}}">
+    <view class="home-masthead home-masthead--loading">
+      <view class="hero__row">
+        <view class="hero__copy">
+          <view class="hsk-label skeleton-shimmer"></view>
+          <view class="hsk-days skeleton-shimmer"></view>
+        </view>
+        <view class="hero__avatars">
+          <view class="hero__avatar skeleton-shimmer"></view>
+          <view class="hero__avatar hero__avatar--them skeleton-shimmer"></view>
+        </view>
+      </view>
+      <view class="home-relationship">
+        <view class="hsk-since skeleton-shimmer"></view>
+      </view>
+    </view>
+    <view class="recent">
+      <view class="recent__heading hsk-recent-heading">
+        <view class="hsk-recent-title skeleton-shimmer"></view>
+        <view class="hsk-label skeleton-shimmer"></view>
+      </view>
+      <template is="recent-card-skeleton" />
     </view>
   </view>
-
-  <view
-    class="fab {{fabDragging ? 'fab--dragging' : ''}}"
-    style="left: {{fabLeft}}px; top: {{fabTop}}px;"
-    catchtouchstart="onFabTouchStart"
-    catchtouchmove="onFabTouchMove"
-    catchtouchend="onFabTouchEnd"
-    catchtouchcancel="onFabTouchCancel"
-  >
-    <view class="fab-sticker">+</view>
-  </view>
-
-</view>
-<view wx:elif="{{recentError}}" class="page grain" style="{{themeStyle}}">
-  <view class="recent">
-    <view class="recent__error" bindtap="onRetryRecent">{{recentError}} · 点击重试</view>
+  <view wx:else class="home-entry">
+    <empty-state illustration="polaroid" title="暂时没连上我们的空间" subtitle="检查一下网络，再轻触试试" />
+    <button class="home-status" hover-class="u-press" bindtap="onRetrySession">连接失败 · 点击重试</button>
   </view>
 </view>

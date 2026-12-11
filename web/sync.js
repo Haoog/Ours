@@ -85,26 +85,40 @@ export function createSyncController({ onStatus, onDataChanged, canAutoSync }) {
   let conflict = false;
   let enabled = null;
   let timer;
+  let pollTimer;
+  let recheckSettings = false;
   let lastMessage = '';
+  let lastReportedConflict = false;
   function report(message, isConflict = false) {
     lastMessage = message;
+    lastReportedConflict = isConflict;
     onStatus({ message, conflict: isConflict });
   }
+  function updateEnabled(value) {
+    if (enabled === value) return;
+    enabled = value;
+    clearInterval(pollTimer);
+    if (enabled) pollTimer = setInterval(() => schedule(0), REFRESH_MS);
+    else clearTimeout(timer);
+  }
   function schedule(delay = 1200) {
-    if (conflict) return;
+    if (conflict || enabled === false) return;
     clearTimeout(timer);
     timer = setTimeout(() => { run(false); }, delay);
   }
   async function run(manual = false) {
     if (running) { if (!conflict) rerun = true; return; }
-    if (conflict && !manual) return;
-    if (!manual && !canAutoSync()) return;
+    if (!manual && (conflict || enabled === false || !canAutoSync())) return;
     running = true;
+    const previousEnabled = enabled;
+    const previousMessage = lastMessage;
+    const previousConflict = lastReportedConflict;
+    let ranEngine = false;
     let backupLimitFailure = false;
     try {
       const stored = await readSyncSettings();
       const { deviceId } = stored;
-      enabled = stored.settings.enabled;
+      updateEnabled(Boolean(stored.settings.enabled));
       if (!enabled) {
         conflict = false;
         report(supportsLock() ? (stored.settings.baseUrl ? '同步未启用或已暂停；本机记录和已有的同步历史、待处理日志均会保留。' : '尚未启用同步，回忆保存在当前浏览器。') : '同步已暂停；此浏览器缺少安全跨标签锁，本地记录仍可使用。');
@@ -154,6 +168,7 @@ export function createSyncController({ onStatus, onDataChanged, canAutoSync }) {
           finally { clearTimeout(timeout); }
         }
       });
+      ranEngine = true;
       const result = await engine.sync();
       const status = describeResult(result);
       conflict = status.conflict;
@@ -171,10 +186,20 @@ export function createSyncController({ onStatus, onDataChanged, canAutoSync }) {
     } finally {
       running = false;
       // A journal or baseline can have changed even on failure.
-      onDataChanged();
-      if (rerun && !conflict) { rerun = false; schedule(1500); }
-      else rerun = false;
+      if (ranEngine || enabled !== previousEnabled || lastMessage !== previousMessage ||
+          lastReportedConflict !== previousConflict) onDataChanged();
+      if (recheckSettings) {
+        recheckSettings = false;
+        checkSettings();
+      } else if (rerun) schedule(1500);
+      rerun = false;
     }
+  }
+  function checkSettings() {
+    conflict = false;
+    updateEnabled(null);
+    if (running) recheckSettings = true;
+    else schedule(0);
   }
   async function saveSettings(input) {
     if (!supportsLock()) throw new Error('此浏览器没有可用的安全跨标签锁，同步已暂停；本地记录仍可使用。');
@@ -192,9 +217,7 @@ export function createSyncController({ onStatus, onDataChanged, canAutoSync }) {
       }
       await writeSyncSettings(next);
     });
-    conflict = false;
-    enabled = Boolean(input.enabled);
-    schedule(0);
+    checkSettings();
   }
   function localChanged() {
     if (!conflict) {
@@ -203,17 +226,13 @@ export function createSyncController({ onStatus, onDataChanged, canAutoSync }) {
     }
   }
   function externalSettingsChanged() {
-    conflict = false;
     report('同步设置已在其他页面更新，正在检查。');
-    schedule(0);
+    checkSettings();
   }
-  window.addEventListener('online', () => schedule(0));
+  window.addEventListener('online', () => { if (enabled) schedule(0); });
   window.addEventListener('offline', () => { if (!conflict && enabled) report('当前离线，本机记录已保留；联网后会重试同步。'); });
-  window.addEventListener('focus', () => schedule());
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) schedule(); });
-  // Browsers can throttle or suspend background tabs; visibility/online events
-  // also trigger a fresh check when execution resumes.
-  setInterval(() => schedule(0), REFRESH_MS);
-  return { run: () => run(true), start: () => schedule(0), localChanged, externalSettingsChanged,
+  window.addEventListener('focus', () => { if (enabled) schedule(); });
+  document.addEventListener('visibilitychange', () => { if (enabled && !document.hidden) schedule(); });
+  return { run: () => run(true), start: checkSettings, localChanged, externalSettingsChanged,
     resume: () => schedule(), saveSettings, get message() { return lastMessage; } };
 }

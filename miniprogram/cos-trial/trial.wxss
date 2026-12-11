@@ -1,0 +1,12 @@
+page { background: #faf9f7; color: #282343; }
+.trial { padding: 32rpx; font-size: 28rpx; }
+.status { padding: 20rpx; background: #ebe8f4; border-radius: 12rpx; line-height: 1.5; }
+progress { margin-top: 20rpx; }
+.section { padding: 32rpx 0; border-bottom: 1px solid #ded9e7; }
+.heading { font-size: 32rpx; font-weight: 600; margin-bottom: 16rpx; }
+.heading text { font-weight: 400; }
+.heading text, .detail { color: #57516a; font-size: 26rpx; }
+button { color: #fff; background: #3e3461; font-size: 28rpx; }
+button.secondary { margin-top: 12rpx; color: #3e3461; background: #ebe8f4; }
+image, video { width: 100%; height: 360rpx; margin-top: 16rpx; display: block; background: #282343; }
+.detail { margin-top: 12rpx; line-height: 1.5; }

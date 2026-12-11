@@ -1,29 +1,137 @@
-<view class="page" style="{{themeStyle}}">
-  <text class="title">备份回忆</text>
-  <text class="intro">备份文字、日期、地点、互动记录和已上传到云端的媒体文件。普通照片和视频可能在上传前经过压缩，不一定是手机相册原件。</text>
-  <view wx:if="{{!info && !progressIssue}}" class="btn-action {{working ? 'is-disabled' : ''}}" bindtap="onStart">生成备份</view>
-  <view wx:if="{{progressIssue === 'invalid' || (info && !progressIssue)}}" class="btn-action btn-action--ghost {{working ? 'is-disabled' : ''}}" bindtap="onAbandon">{{progressIssue === 'invalid' ? '清除损坏的进度' : '放弃进度并重新开始'}}</view>
-  <view wx:if="{{progressIssue === 'read'}}" class="btn-action btn-action--ghost" bindtap="reloadProgress">重读备份进度</view>
-  <text wx:if="{{hint}}" class="hint">{{hint}}</text>
-  <text wx:if="{{error}}" class="error">{{error}}</text>
-  <text wx:if="{{info}}" class="hint">已下载 {{nextPart}} / {{info.parts}} 卷；快照自创建起 24 小时有效。分享成功不代表已保存，请确认妥善保存后再删除本地包。</text>
-  <view wx:if="{{info}}" class="summary">{{info.moments}} 条回忆 · {{info.files}} 个媒体文件 · {{info.parts}} 个备份包</view>
-  <view class="package" wx:for="{{packages}}" wx:key="part">
-    <view class="package-copy">
-      <text>{{item.name}}</text>
-      <text wx:if="{{item.missing > 0}}" class="error">{{item.missing}} 个文件未能导出，详情见包内清单</text>
+<view class="page grain" style="{{themeStyle}}">
+  <view class="page-heading">
+    <text class="title serif">备份回忆</text>
+    <button class="help-button" bindtap="onOpenHelp"><ui-icon name="book" size="26" color="accent" />备份说明</button>
+  </view>
+  <text class="intro">把你们的回忆下载为 ZIP，在本机留存或在网页回看。</text>
+  <view wx:if="{{(!info || (batchComplete && !(info.batch < info.batches))) && !progressIssue}}" class="step card-soft">
+    <text class="step-title serif">生成备份</text>
+    <text class="hint">{{startPending ? '待确认范围' : info ? '下次备份范围' : '备份范围'}}：{{dateMode ? (dateFrom || '未选择') + ' 至 ' + (dateTo || '未选择') + '（含首尾两天）' : '全部日期'}}</text>
+    <view class="date-mode">
+      <button class="date-mode__option {{!dateMode ? 'is-current' : ''}}" disabled="{{!dateMode || working || exporting || startPending}}" bindtap="onToggleDateMode">全部日期</button>
+      <button class="date-mode__option {{dateMode ? 'is-current' : ''}}" disabled="{{dateMode || working || exporting || startPending}}" bindtap="onToggleDateMode">按日期范围</button>
     </view>
-    <view class="save" data-path="{{item.path}}" bindtap="onSave">导出</view>
+    <block wx:if="{{dateMode}}">
+      <button class="btn-action btn-action--ghost" disabled="{{working || exporting || startPending}}" bindtap="onSelectThisMonth">设为本月（月初至今天）</button>
+      <block wx:for="{{[dateRevision]}}" wx:for-item="revision" wx:key="*this">
+        <picker mode="date" value="{{dateFrom || today}}" end="{{dateTo || today}}" disabled="{{working || exporting || startPending}}" data-revision="{{revision}}" bindchange="onDateFrom"><view class="date-choice"><ui-icon name="calendar" size="30" color="accent" /><text class="date-choice__label">开始日期</text><text>{{dateFrom || '请选择'}}</text><ui-icon name="chevron-right" size="24" color="muted" /></view></picker>
+        <picker mode="date" value="{{dateTo || today}}" start="{{dateFrom}}" end="{{today}}" disabled="{{working || exporting || startPending}}" data-revision="{{revision}}" bindchange="onDateTo"><view class="date-choice"><ui-icon name="calendar" size="30" color="accent" /><text class="date-choice__label">结束日期</text><text>{{dateTo || '请选择'}}</text><ui-icon name="chevron-right" size="24" color="muted" /></view></picker>
+      </block>
+      <text class="hint">日期按北京时间计算，包含开始和结束当天。回忆按发生日期筛选，评论和点赞随所属回忆备份。</text>
+    </block>
+    <button wx:if="{{!info && !progressIssue}}" class="btn-action {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" bindtap="onStart">{{startPending ? '继续生成备份' : '生成备份'}}</button>
+    <button wx:if="{{batchComplete && !progressIssue && !(info.batch < info.batches)}}" class="btn-action {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" bindtap="onStartNewBatch">生成新批次</button>
+    <button class="btn-action btn-action--ghost find-local" bindtap="onFindLocal">查看本机备份</button>
   </view>
-  <view wx:if="{{info && !progressIssue && !progressBlocked && nextPart < info.parts}}" class="btn-action btn-action--ghost {{working ? 'is-disabled' : ''}}" bindtap="onContinue">{{working ? '生成中…' : '下载下一包'}}</view>
-  <text wx:if="{{info && !progressIssue && !progressBlocked && nextPart === info.parts}}" class="hint">所有卷已处理；请确认各卷已导出并妥善保存。</text>
-  <view class="summary">管理小程序内的备份包</view>
-  <text class="hint">这里包括以前下载的备份。导出并确认保存，或确定不再需要后，可逐个删除以释放空间；不会删除已导出的文件。</text>
-  <text wx:if="{{cleanupError}}" class="error" bindtap="refreshLocalPackages">{{cleanupError}}，点击重试</text>
-  <text wx:if="{{!localPackages.length && !cleanupError}}" class="hint">暂无本地备份包</text>
-  <view class="package" wx:for="{{localPackages}}" wx:key="path">
-    <text class="package-copy">{{item.name}}</text>
-    <view class="save" data-path="{{item.path}}" bindtap="onSaveLocal">导出</view>
-    <view class="save" data-path="{{item.path}}" bindtap="onDeleteLocal">删除</view>
+  <button wx:else class="btn-action btn-action--ghost find-local find-local--standalone" bindtap="onFindLocal">查看本机备份</button>
+  <button wx:if="{{progressIssue === 'invalid' || (!info && startPending && !progressIssue)}}" class="btn-action btn-action--ghost {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" bindtap="onAbandon">{{progressIssue === 'invalid' ? '清除损坏的进度' : startPending ? '放弃待确认的备份' : '放弃进度并重新开始'}}</button>
+  <text wx:if="{{checkingLocalInventory || localInventoryUnavailable}}" class="error">{{checkingLocalInventory ? '正在重读本机备份…' : '暂时无法确认本机备份，请重读后再下载、补领或导出。'}}</text>
+  <button wx:if="{{localInventoryUnavailable || (!checkingLocalInventory && (progressIssue === 'read' || progressIssue === 'write'))}}" class="btn-action btn-action--ghost {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" bindtap="onRetryProgress">{{localInventoryUnavailable ? '重读本机备份' : progressIssue === 'write' ? '重试补写进度' : '重读备份进度'}}</button>
+  <text wx:if="{{hint}}" class="hint">{{hint}}</text>
+  <button wx:if="{{canRecoverCloudDownload}}" class="btn-action btn-action--ghost" bindtap="onRecoverCloudDownload">停止等待此卷</button>
+  <text wx:if="{{error}}" class="error">{{error}}</text>
+  <text wx:if="{{archiveFallback && startPending && !progressIssue && error !== archiveFallback}}" class="error">{{archiveFallback}}</text>
+  <button wx:if="{{archiveFallback && startPending && !progressIssue}}" class="btn-action btn-action--ghost" disabled="{{working || exporting}}" bindtap="onStartArchiveOnly">仅生成留存用 ZIP</button>
+  <view wx:if="{{info}}" class="step card-soft">
+    <view class="step-heading">
+      <text class="step-title serif">当前批次进度</text>
+      <text wx:if="{{info.batch}}" class="count-chip">第 {{info.batch}} / {{info.batches}} 批</text>
+    </view>
+    <view class="progress-track" aria-hidden="true"><view class="progress-fill" style="width: {{info.parts > 0 ? (nextPart >= info.parts ? 100 : nextPart * 100 / info.parts) : 0}}%" /></view>
+    <text wx:if="{{info.archiveOnly}}" class="hint">这份 ZIP 用于留存，网页版可能无法导入。</text>
+    <text wx:if="{{info.batch < info.batches}}" class="hint">还有 {{info.batches - info.batch}} 批待领取。处理完本批后，可从同一快照领取下一批。</text>
+    <text wx:if="{{info}}" class="hint">已处理 {{nextPart}} / {{info.parts}} 卷{{localInventoryUnavailable || checkingLocalInventory ? '，暂未确认本机保留的卷数' : '，本机保留 ' + packages.length + ' 个已确认卷'}}。快照生成窗口为 24 小时，各卷生成后可领取 24 小时。请确认妥善保存后再删除本地包。</text>
+    <text wx:if="{{info.dateRange}}" class="hint">本批日期：{{info.dateRange.from}} 至 {{info.dateRange.to}}（含首尾两天）</text>
+    <text wx:if="{{info.parts > 128}}" class="error">这份旧快照超过网页版的 128 卷上限。需要导入时，请重新生成可拆分的备份。</text>
+    <text wx:if="{{generationStatus}}" class="hint">{{generationStatus}}</text>
+    <view class="count-row">
+      <text class="count-chip">{{info.moments}} 条回忆</text>
+      <text class="count-chip">{{info.files}} 个媒体文件</text>
+      <text class="count-chip">{{info.parts}} 卷</text>
+    </view>
+    <block wx:if="{{info.migration}}">
+      <text class="hint">网页迁移预估：{{info.migration.textOnly}} 条纯文字预计可迁移，{{info.migration.preview}} 条需在网页预览确认媒体或记录格式。ZIP 保留原始记录和可读媒体。</text>
+      <text wx:for="{{info.migration.excluded}}" wx:key="key" class="hint">预计跳过 {{item.count}} 条 · {{item.label}}</text>
+    </block>
+    <text wx:elif="{{info}}" class="hint">此备份的可迁移数量待网页预览确认。</text>
+    <text wx:if="{{info.deliveryPlan.oversizedParts}}" class="hint">预计 {{info.deliveryPlan.oversizedParts}} 卷超过 64 MiB 的规划目标。大文件会完整保留。下载、分享和云端生成受各自的大小及空间限制，下载回退可能占用额外空间。</text>
+    <text wx:if="{{info.deliveryPlan.unknownSizeFiles}}" class="hint">{{info.deliveryPlan.unknownSizeFiles}} 个文件暂未测得大小，已各自预留一卷，生成时会再次检查。</text>
+    <view wx:if="{{info && !progressIssue && missingParts.length}}" class="error">缺少 {{missingParts.length}} 卷：<block wx:for="{{missingParts}}" wx:key="*this">{{index ? '、' : ''}}第 {{item + 1}} 卷</block>。</view>
+    <button wx:if="{{waitingForVerification && !progressIssue}}" class="btn-action btn-action--ghost" disabled="{{working || exporting}}" bindtap="onRetryProgress">重试校验此卷</button>
+    <button wx:if="{{info && !progressIssue && missingParts.length && !waitingForVerification}}" class="btn-action {{progressBlocked ? '' : 'btn-action--ghost'}} {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" data-part="{{missingParts[0]}}" data-snapshot="{{info.snapshotFileID}}" data-created-at="{{info.createdAt}}" data-batch-id="{{info.batchId || ''}}" bindtap="onRepair">补领第 {{missingParts[0] + 1}} 卷</button>
+    <button wx:if="{{info && !progressIssue && !progressBlocked && !waitingForVerification && nextPart < info.parts}}" class="btn-action {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" data-part="{{nextPart}}" data-snapshot="{{info.snapshotFileID}}" data-created-at="{{info.createdAt}}" data-batch-id="{{info.batchId || ''}}" bindtap="onContinue">{{working ? '处理中…' : '下载第 ' + (nextPart + 1) + ' 卷'}}</button>
+    <text wx:if="{{batchComplete && !progressIssue}}" class="hint">本批次已处理完。请确认留在本机的各卷已导出并妥善保存。</text>
+    <button wx:if="{{batchComplete && !progressIssue && info.batch < info.batches}}" class="btn-action {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" bindtap="onClaimNextBatch">领取第 {{info.batch + 1}} 批</button>
+    <button wx:if="{{!progressIssue && (!batchComplete || info.batch < info.batches)}}" class="btn-action btn-action--ghost {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" bindtap="onAbandon">放弃进度并重新开始</button>
+    <view class="package" wx:for="{{packages}}" wx:key="part">
+      <view class="package-copy">
+        <text class="volume-label">第 {{item.part + 1}} 卷</text>
+        <text class="package-filename">{{item.name}}</text>
+        <text wx:if="{{blockedPackageExports[item.path] === 'unreadable'}}" class="hint">校验状态未知，暂无法导出</text>
+        <text wx:if="{{item.missing > 0}}" class="error">{{item.missing}} 个媒体未能导出，文件和原因见包内 backup-status.json。</text>
+        <button wx:if="{{item.missing > 0 && (canFillMedia || mediaRetryPart === item.part) && !progressIssue && !waitingForVerification}}" class="save" disabled="{{working || exporting}}" data-part="{{item.part}}" bindtap="onFillMedia">{{mediaRetryPart === item.part ? '重下此卷补齐媒体' : '补齐此卷媒体'}}</button>
+        <text wx:if="{{exportPath === item.path && exportError}}" class="error">{{exportError}}</text>
+        <text wx:elif="{{exportPath === item.path && exportStatus && (exporting || (!localInventoryUnavailable && !checkingLocalInventory))}}" class="package-filename">{{exportStatus}}</text>
+        <text wx:elif="{{!localInventoryUnavailable && !checkingLocalInventory && !blockedPackageExports[item.path] && exportReceipts[item.path]}}" class="package-filename">{{exportReceipts[item.path]}}</text>
+      </view>
+      <view wx:if="{{!localInventoryUnavailable && !checkingLocalInventory && (chatExportAvailable || desktopExportAvailable) && !blockedPackageExports[item.path]}}" class="package-actions">
+        <button wx:if="{{chatExportAvailable}}" class="save {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" aria-label="发到聊天：{{item.name}}" data-path="{{item.path}}" bindtap="onSave">发到聊天</button>
+        <button wx:if="{{desktopExportAvailable}}" class="save {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" aria-label="保存到电脑：{{item.name}}" data-path="{{item.path}}" bindtap="onSaveToDisk">保存到电脑</button>
+      </view>
+    </view>
   </view>
+  <view id="local-backups" class="step card-soft">
+    <text class="step-title serif">本机备份卷宗</text>
+    <text wx:if="{{exportChecked && !chatExportAvailable && !desktopExportAvailable}}" class="hint">当前微信无法导出文件，ZIP 只能留存在本机小程序内。可更新微信后重试，或在电脑微信重新生成备份并保存。</text>
+    <block wx:if="{{canRecoverExportWait}}">
+      <text class="hint">若一直等不到微信结果，请先关闭微信发送或保存窗口，并核对聊天或保存位置。</text>
+      <button class="btn-action btn-action--ghost" bindtap="onRecoverExportWait">解除导出等待</button>
+    </block>
+    <text class="hint">这里包括以前下载的备份。导出并确认保存，或确定不再需要后，可逐个删除以释放空间；不会删除已导出的文件。</text>
+    <text wx:if="{{checkingLocalInventory || localInventoryUnavailable}}" class="hint">{{checkingLocalInventory ? '正在重读本机备份…' : localPackages.length ? '以下是上次读到的文件，暂未确认是否可用。' : '暂时无法确认本机备份，不代表没有 ZIP。'}}</text>
+    <button wx:if="{{localInventoryUnavailable || (!checkingLocalInventory && cleanupError)}}" class="btn-action btn-action--ghost local-retry {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" bindtap="onRetryProgress">{{localInventoryUnavailable ? '重读本机备份' : cleanupError + '，点击重试'}}</button>
+    <text wx:if="{{localInventoryUnavailable && cleanupError}}" class="error">{{cleanupError}}</text>
+    <block wx:if="{{localRejectionsReadFailed}}">
+      <text class="error">无法读取本机校验状态，状态未知的备份卷暂无法导出。</text>
+      <button class="btn-action btn-action--ghost" disabled="{{working || exporting}}" bindtap="retryLocalVerificationStatus">重读本机校验状态</button>
+    </block>
+    <text wx:if="{{!localInventoryUnavailable && !checkingLocalInventory && localPackages.length}}" class="hint">本机共有 {{localPackages.length}} 个 ZIP 文件</text>
+    <empty-state wx:if="{{!localInventoryUnavailable && !checkingLocalInventory && !localPackages.length && !cleanupError}}" illustration="book" title="暂无本机备份包" />
+    <view class="package" wx:for="{{localPackages}}" wx:key="path">
+      <view class="package-copy">
+        <view class="volume-header">
+          <text class="volume-label">第 {{item.volume}} 卷</text>
+          <text wx:if="{{!localInventoryUnavailable && !checkingLocalInventory && !item.exportBlock && (chatExportAvailable || desktopExportAvailable)}}" class="count-chip">可导出</text>
+        </view>
+        <text class="volume-date">{{item.batch}}（北京时间）</text>
+        <text class="package-filename">{{item.name}}</text>
+        <text wx:if="{{item.exportBlock === 'mismatch'}}" class="error">校验失败，无法导出</text>
+        <text wx:elif="{{item.exportBlock === 'replaced'}}" class="hint">此批次已有确认卷，请导出确认卷</text>
+        <text wx:elif="{{item.exportBlock === 'unavailable'}}" class="hint">暂时无法校验，ZIP 留在本机，暂无法导出</text>
+        <text wx:elif="{{item.exportBlock === 'unreadable'}}" class="hint">校验状态未知，暂无法导出</text>
+        <text wx:elif="{{item.exportBlock === 'file-unreadable'}}" class="hint">暂时无法读取文件属性，请重试</text>
+        <text wx:if="{{exportPath === item.path && exportError}}" class="error">{{exportError}}</text>
+        <text wx:elif="{{exportPath === item.path && exportStatus && (exporting || (!localInventoryUnavailable && !checkingLocalInventory))}}" class="package-filename">{{exportStatus}}</text>
+        <text wx:elif="{{!localInventoryUnavailable && !checkingLocalInventory && !item.exportBlock && exportReceipts[item.path]}}" class="package-filename">{{exportReceipts[item.path]}}</text>
+      </view>
+      <view wx:if="{{!localInventoryUnavailable && !checkingLocalInventory}}" class="package-actions">
+        <button wx:if="{{chatExportAvailable && !item.exportBlock}}" class="save {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" aria-label="发到聊天：{{item.name}}" data-path="{{item.path}}" bindtap="onSaveLocal">发到聊天</button>
+        <button wx:if="{{desktopExportAvailable && !item.exportBlock}}" class="save {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" aria-label="保存到电脑：{{item.name}}" data-path="{{item.path}}" bindtap="onSaveToDisk">保存到电脑</button>
+        <button wx:if="{{item.canRecheck && item.path !== waitingPath}}" class="save" disabled="{{working || exporting}}" data-path="{{item.path}}" bindtap="onRecheckLocal">重试校验此卷</button>
+        <button wx:if="{{item.fileUnreadable}}" class="save" disabled="{{working || exporting}}" bindtap="onRetryProgress">重读文件属性</button>
+        <button wx:elif="{{item.path === waitingPath && !progressIssue}}" class="save" disabled="{{working || exporting}}" data-path="{{item.path}}" bindtap="onRedownloadLocal">删除本机文件并重下此卷</button>
+        <button wx:else class="save {{working || exporting ? 'is-disabled' : ''}}" disabled="{{working || exporting}}" aria-label="删除：{{item.name}}" data-path="{{item.path}}" bindtap="onDeleteLocal">删除</button>
+      </view>
+    </view>
+  </view>
+  <bottom-sheet wx:if="{{helpVisible}}" visible="{{helpVisible}}" title="备份与导入说明" bind:close="onCloseHelp">
+    <view class="help-copy">
+      <text class="help-title serif">ZIP 里有什么</text>
+      <text class="help-paragraph">备份文字、日期、地点、互动记录和已上传到云端的媒体文件。普通照片和视频可能在上传前经过压缩，不一定是手机相册原件。</text>
+      <text class="help-title serif">如何导入网页版</text>
+      <text class="help-paragraph">ZIP 用于留存回忆和媒体。导入 Ours 网页版时，在「导入小程序备份」一次选择同一批的全部 ZIP，预览后保存到浏览器本机。网页最多接收每批 128 卷，只导入支持的回忆文字、日期、图片和视频。有卷记录媒体缺失时，网页会拒绝导入该批次。可按日期筛选。超过网页导入上限时会按回忆拆成多个独立批次，同一天的回忆也可拆分。请逐批导入。</text>
+      <text class="help-title serif">领取后检查</text>
+      <text class="help-paragraph">领取后请检查每卷的媒体缺失情况，并保留全套 ZIP。网页版每批最多导入 128 卷；缺失媒体见卷内 backup-status.json，源文件恢复后可重新生成。</text>
+    </view>
+  </bottom-sheet>
 </view>

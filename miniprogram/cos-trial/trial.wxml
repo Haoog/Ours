@@ -1,0 +1,21 @@
+<view class="trial">
+  <view class="status">{{status}}</view>
+  <progress wx:if="{{progress >= 0}}" percent="{{progress}}" show-info activeColor="#3E3461" />
+  <view wx:if="{{ready}}">
+    <view class="section">
+      <view class="heading">图片 <text>JPG / PNG，10 MiB 内</text></view>
+      <button data-kind="image" bindtap="choose" disabled="{{busy}}">选择并上传图片</button>
+      <image wx:if="{{imageUrl}}" src="{{imageUrl}}" mode="aspectFit" bindload="imageLoaded" binderror="imageFailed" bindtap="previewImage" />
+      <view wx:if="{{imageStatus}}" class="detail">{{imageStatus}}</view>
+      <button wx:if="{{imageUploaded}}" data-kind="image" bindtap="refresh" disabled="{{busy}}" class="secondary">刷新图片读取签名</button>
+    </view>
+    <view class="section">
+      <view class="heading">视频 <text>MP4，40 MiB 内</text></view>
+      <button data-kind="video" bindtap="choose" disabled="{{busy}}">选择并上传视频</button>
+      <video wx:if="{{videoUrl}}" src="{{videoUrl}}" controls enable-progress-gesture show-progress bindloadedmetadata="videoLoaded" bindplay="videoPlayed" bindwaiting="videoWaiting" bindtimeupdate="videoTime" binderror="videoFailed" />
+      <view wx:if="{{videoStatus}}" class="detail">{{videoStatus}}</view>
+      <view wx:if="{{videoUrl && playbackTime}}" class="detail">{{playbackTime}}</view>
+      <button wx:if="{{videoUploaded}}" data-kind="video" bindtap="refresh" disabled="{{busy}}" class="secondary">刷新视频读取签名</button>
+    </view>
+  </view>
+</view>

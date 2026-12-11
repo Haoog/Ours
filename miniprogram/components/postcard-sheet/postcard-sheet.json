@@ -1,0 +1,7 @@
+{
+  "component": true,
+  "usingComponents": {
+    "bottom-sheet": "../bottom-sheet/bottom-sheet",
+    "ui-icon": "../ui-icon/ui-icon"
+  }
+}

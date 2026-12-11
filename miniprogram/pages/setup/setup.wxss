@@ -1,113 +1,91 @@
-.hero {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 48rpx 32rpx 32rpx;
-  gap: 16rpx;
-}
-
-.hero__title {
-  font-size: 40rpx;
+.page {
+  box-sizing: border-box;
+  min-height: 100vh;
+  padding: 40rpx var(--space-edge) calc(64rpx + env(safe-area-inset-bottom));
+  background: var(--c-bg);
   color: var(--c-text);
 }
-
-.hero__sub {
-  font-size: 24rpx;
-  color: var(--c-muted);
-  text-align: center;
-  line-height: 1.5;
-  padding: 0 24rpx;
-}
-
-.setup-tip {
-  margin: 0 32rpx 20rpx;
-  padding: 22rpx 24rpx;
-  font-size: 24rpx;
-  color: var(--c-muted, rgba(var(--c-text-rgb), 0.65));
-  line-height: 1.65;
-}
-
+.hero { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 22rpx 0 30rpx; gap: 12rpx; }
+.hero__tag { color: var(--c-accent-deep); font-size: 22rpx; letter-spacing: .28em; }
+.hero__title { font-size: 53rpx; font-weight: 600; line-height: 1.2; }
+.hero__sub { color: var(--c-muted); font-size: 26rpx; line-height: 1.55; }
 .form {
-  margin: 24rpx 32rpx;
-  padding: 24rpx;
+  padding: 18rpx 32rpx;
+  border-radius: 32rpx;
+  background: var(--c-surface);
+  border: 1rpx solid var(--c-sheet-edge);
 }
-
-.field {
-  padding: 20rpx 0;
-  border-bottom: 1rpx solid rgba(var(--c-accent-rgb), 0.12);
-}
-
-.field:last-child {
-  border-bottom: none;
-}
-
-.field__label {
-  display: block;
-  font-size: 24rpx;
-  color: var(--c-muted);
-  margin-bottom: 12rpx;
-}
-
+.field { padding: 18rpx 0; }
+.field__label { display: block; margin-bottom: 10rpx; color: var(--c-muted); font-size: 25rpx; }
 .field__input {
-  font-size: 30rpx;
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  height: 44px;
+  padding: 0 18rpx;
+  border-radius: 16rpx;
+  background: var(--c-surface-soft);
   color: var(--c-text);
+  font-size: 29rpx;
 }
-
-.field__input--code {
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+.field__input--code { letter-spacing: .045em; text-transform: uppercase; }
+.field__error {
+  display: block;
+  margin: 8rpx 0;
+  padding: 10rpx 14rpx;
+  border-radius: 14rpx;
+  background: var(--c-accent-soft);
+  color: var(--c-accent-deep);
+  font-size: 25rpx;
+  line-height: 1.5;
 }
-
-.field--picker {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.field--avatar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.field--avatar .field__label {
-  margin-bottom: 0;
-}
-
-.avatar-pick {
-  width: 96rpx;
-  height: 96rpx;
+.field--picker, .field--avatar { display: flex; align-items: center; gap: 12rpx; }
+.field--picker { min-height: 44px; padding: 16rpx 0; border-top: 1rpx solid var(--c-divider); }
+.field--avatar { padding: 14rpx 0; border-block: 1rpx solid var(--c-divider); }
+.field--picker .field__label, .field--avatar .field__label { flex: 1; margin-bottom: 0; }
+.page .avatar-pick {
+  width: 88rpx;
+  height: 88rpx;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
   margin: 0;
   border-radius: 50%;
-  background: rgba(var(--c-accent-rgb), 0.1);
+  background: var(--c-accent-soft);
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
 }
-
-.avatar-pick::after {
-  border: none;
+.avatar-pick::after, .page .btn-action::after { border: 0; }
+.avatar-pick__img { width: 100%; height: 100%; border-radius: 50%; }
+.field__val { font-size: 27rpx; font-variant-numeric: tabular-nums; color: var(--c-text); }
+.setup-tip {
+  margin: 22rpx 8rpx 26rpx;
+  padding: 0;
+  text-align: center;
+  background: transparent;
+  box-shadow: none;
+  border: 0;
+  color: var(--c-muted);
+  font-size: 25rpx;
+  line-height: 1.55;
 }
-
-.avatar-pick__img {
-  width: 96rpx;
-  height: 96rpx;
-  border-radius: 50%;
-}
-
-.avatar-pick__ph {
-  font-size: 44rpx;
+.setup-tip--alert {
+  padding: 16rpx 22rpx;
+  border-radius: 18rpx;
+  background: var(--c-accent-soft);
   color: var(--c-accent-deep);
-  line-height: 1;
+  text-align: left;
 }
-
-.field__val {
-  font-size: 30rpx;
-  color: var(--c-accent-deep);
+.page .btn-action {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  height: auto;
+  margin: 16rpx 0 0;
+  padding: 18rpx 24rpx;
+  line-height: 1.35;
+  text-align: center;
 }
-
-.btn-action {
-  margin: 48rpx 32rpx;
-}
+.page .btn-action--ghost { border: 0; background: var(--c-surface-soft); color: var(--c-accent-deep); }

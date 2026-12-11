@@ -1,91 +1,477 @@
-<view class="page grain reel-page" style="{{themeStyle}}">
-  <view class="reel-hero fade-in">
-    <view class="reel-hero__top">
-      <text class="reel-hero__tag tag tag--accent">我们的回忆</text>
+<template name="scene-search-match">{{before}}<text class="scene__search-keyword">{{match}}</text>{{after}}</template>
+<template name="scene-text-actions">
+  <view class="scene__text-actions">
+    <button class="text-expand" hover-class="u-press" data-id="{{sceneId}}" catchtap="onExpandText"
+      aria-expanded="{{!!expanded}}" aria-label="{{expanded ? '收起全文' : '展开全文'}}">{{expanded ? '收起' : '展开'}}</button>
+    <button wx:if="{{expanded}}" class="text-expand" hover-class="u-press" data-id="{{sceneId}}" data-action-revision="{{revision}}"
+      catchtap="onReturnToSceneText">回正文开头</button>
+  </view>
+</template>
+<template name="album-photo-tile">
+  <button class="photo-album__tile" disabled="{{disabled}}"
+    data-id="{{photo.id}}" data-photo-key="{{photo.key}}" data-month-key="{{monthKey}}"
+    data-revision="{{revision}}" data-action-revision="{{revision}}"
+    aria-label="{{photo.date + '，' + photo.label}}" bindtap="onTapAlbumPhoto" hover-class="u-press">
+    <thumbnail-image class="photo-album__thumbnail" src="{{photo.thumbnail}}" original="{{photo.original}}" stored="{{photo.stored}}" max-edge="{{320}}" />
+    <text wx:if="{{photo.live}}" class="photo-album__live">实况</text>
+  </button>
+</template>
+
+<template name="recap-day-list">
+  <button id="recap-day-{{date}}" class="recap-day-toggle {{count ? 'recap-recorded-day' : ''}}" data-date="{{date}}" data-month-key="{{monthKey}}"
+    data-recap-revision="{{revision}}" data-toggle-revision="{{toggleRevision}}" aria-expanded="{{panel.date === date}}"
+    bindtap="onToggleRecapDay" hover-class="u-press">
+    <block wx:if="{{count}}">{{date}} · {{count}} 条</block>
+    <block wx:else>{{panel.date === date ? '收起当天原文' : '展开当天原文'}}</block>
+  </button>
+  <view class="recap-day-entries" wx:if="{{panel.date === date}}">
+    <button wx:if="{{panel.entries.length && (panel.state === 'ready' || panel.continuation)}}" class="recap-day-toggle" hover-class="u-press"
+      data-date="{{date}}" data-month-key="{{monthKey}}" data-recap-revision="{{revision}}"
+      data-attempt="{{panel.attempt}}" bindtap="onOpenRecapDayTimeline">查看当天时间线</button>
+    <button wx:if="{{canCompose && date <= today && panel.state === 'ready'}}" class="recap-day-toggle" hover-class="u-press"
+      data-date="{{date}}" data-month-key="{{monthKey}}" data-recap-revision="{{revision}}"
+      data-attempt="{{panel.attempt}}" bindtap="onComposeRecapDay">补记这一天</button>
+    <text wx:if="{{panel.state !== 'failed' || panel.continuation}}" class="recap-same-day__status recap-day-status" aria-role="status">
+      <block wx:if="{{panel.state === 'ready'}}">{{panel.entries.length ? '共 ' + panel.entries.length + ' 条，已全部加载' : '当天没有可查看的原文'}}</block>
+      <block wx:elif="{{panel.continuation}}">已加载 {{panel.entries.length}} 条{{panel.state === 'loading' ? '，正在加载更多…' : ''}}</block>
+      <block wx:else>正在加载当天原文…</block>
+    </text>
+    <button wx:if="{{panel.state === 'failed' || panel.state === 'paused'}}" class="recap-day-toggle" hover-class="u-press"
+      data-date="{{date}}" data-month-key="{{monthKey}}" data-recap-revision="{{revision}}"
+      data-attempt="{{panel.attempt}}" bindtap="onRetryRecapDay">{{panel.state === 'paused' ? '继续加载更多原文' : panel.continuation ? '更多原文加载失败 · 重试' : '当天原文加载失败 · 重试'}}</button>
+    <button wx:for="{{panel.entries}}" wx:for-item="original" wx:key="id"
+      class="recap-day-entry card-soft" hover-class="u-press" disabled="{{panel.state !== 'ready' && !panel.continuation}}"
+      data-id="{{original.id}}" data-date="{{date}}" data-month-key="{{monthKey}}"
+      data-recap-revision="{{revision}}" data-attempt="{{panel.attempt}}" bindtap="onOpenRecapDayEntry">
+      <text class="recap-same-day__role">{{original.authorRole ? authorNames[original.authorRole] : original.author}}{{original.author && original.media ? ' · ' : ''}}{{original.media}}</text>
+      <text class="recap-photo-placeholder">{{original.content || '查看原文'}}</text>
+    </button>
+    <view wx:if="{{(olderDate || newerDate) && (panel.state === 'ready' || panel.continuation)}}"
+      class="recap-day-nav" aria-role="group" aria-label="切换有回忆的日期">
+      <button wx:if="{{olderDate}}" class="recap-day-toggle" hover-class="u-press"
+        data-date="{{olderDate}}" data-from-date="{{date}}" data-month-key="{{monthKey}}" data-recap-revision="{{revision}}"
+        data-attempt="{{panel.attempt}}" data-toggle-revision="{{toggleRevision}}" bindtap="onStepRecapDay"
+        aria-label="{{'往前看有回忆的日期，' + olderDate}}">‹ {{olderDate}}</button>
+      <button wx:if="{{newerDate}}" class="recap-day-toggle" hover-class="u-press"
+        data-date="{{newerDate}}" data-from-date="{{date}}" data-month-key="{{monthKey}}" data-recap-revision="{{revision}}"
+        data-attempt="{{panel.attempt}}" data-toggle-revision="{{toggleRevision}}" bindtap="onStepRecapDay"
+        aria-label="{{'往后看有回忆的日期，' + newerDate}}">{{newerDate}} ›</button>
     </view>
-    <text class="reel-hero__title serif">回忆</text>
-    <text class="reel-hero__sub" wx:if="{{briefStats.total > 0}}">{{briefStats.total}} 条回忆 · 慢慢翻看你们走过的日子</text>
-    <text class="reel-hero__sub" wx:else>把日子留成片段，慢慢翻看</text>
+  </view>
+</template>
+
+<view id="moments-top" class="page reel-page grain{{themeId === 'darkroom' ? ' reel-page--darkroom' : ''}}" style="{{themeStyle}}">
+  <nav-bar>
+    <view wx:if="{{bootState === 'ready'}}" class="view-tabs view-tabs--{{viewMode}} seg-strip" style="height: {{viewTabsHeight}}px;" aria-role="tablist" aria-label="回忆视图">
+      <view class="seg-sticker {{viewMode === 'timeline' ? 'is-on' : ''}}" data-mode="timeline" bindtap="onSwitchView"
+        aria-role="tab" aria-selected="{{viewMode === 'timeline'}}" aria-label="回忆">回忆</view>
+      <view class="seg-sticker {{viewMode === 'map' ? 'is-on' : ''}}" data-mode="map" bindtap="onSwitchView"
+        aria-role="tab" aria-selected="{{viewMode === 'map'}}" aria-label="足迹">足迹</view>
+      <view class="seg-sticker {{viewMode === 'collections' ? 'is-on' : ''}}" data-mode="collections" bindtap="onSwitchView"
+        aria-role="tab" aria-selected="{{viewMode === 'collections'}}" aria-label="合辑">合辑</view>
+      <view class="seg-sticker {{viewMode === 'recap' ? 'is-on' : ''}}" data-mode="recap" bindtap="onSwitchView"
+        aria-role="tab" aria-selected="{{viewMode === 'recap'}}" aria-label="回顾">回顾</view>
+      <view class="view-tabs__indicator" aria-hidden="{{true}}"></view>
+    </view>
+  </nav-bar>
+
+  <view wx:if="{{bootState === 'ready' && viewMode === 'timeline'}}" class="moments-tools">
+    <text class="moments-tools__edition" wx:if="{{hasActiveFilters || searchActive || submittedKeyword || resultSearchKeyword}}">筛选中的回忆</text>
+    <text class="moments-tools__edition" wx:elif="{{briefStats.total >= 0 && briefStats.total !== null}}">共 {{briefStats.total}} 篇{{startDate ? ' · 始于 ' + startDate : '回忆'}}</text>
+    <text class="moments-tools__edition" wx:else>回忆目录</text>
+    <button class="moments-tool" aria-label="搜索回忆" aria-expanded="{{!!(searchBarOpen === true || searchInputFocused || awaitingSearch || (searchBarOpen !== false && (searchActive || draftKeyword)))}}"
+      hover-class="u-press" bindtap="onToggleSearchBar"><ui-icon name="search" size="36" color="text" /></button>
+    <button class="moments-tool" aria-label="筛选回忆" aria-expanded="{{timelineFiltersOpen}}"
+      hover-class="u-press" data-action-revision="{{feedActionRevision}}" bindtap="onToggleTimelineFilters">
+      <ui-icon name="sliders" size="35" color="text" />
+      <view wx:if="{{dateDay || dateYear || filterTag || authorFilter || mediaFilter || locationKey || locationName}}" class="moments-tool__dot"></view>
+    </button>
   </view>
 
-  <view class="view-tabs card-soft seg-strip" wx:if="{{bootState === 'ready'}}">
-    <view class="seg-sticker {{viewMode === 'timeline' ? 'is-on' : ''}}" data-mode="timeline" bindtap="onSwitchView">回忆</view>
-    <view class="seg-sticker {{viewMode === 'map' ? 'is-on' : ''}}" data-mode="map" bindtap="onSwitchView">足迹</view>
-    <view class="seg-sticker {{viewMode === 'collections' ? 'is-on' : ''}}" data-mode="collections" bindtap="onSwitchView">合辑</view>
-    <view class="seg-sticker {{viewMode === 'recap' ? 'is-on' : ''}}" data-mode="recap" bindtap="onSwitchView">回顾</view>
-  </view>
-
-  <view class="search-bar" wx:if="{{bootState === 'ready' && viewMode === 'timeline'}}">
-    <input
-      class="search-bar__input"
-      placeholder="搜索回忆文字…"
-      value="{{searchKeyword}}"
-      confirm-type="search"
-      bindinput="onSearchInput"
-      bindconfirm="onSearchConfirm" />
-    <text wx:if="{{searchActive}}" class="search-bar__clear" bindtap="onClearSearch">清除</text>
-  </view>
-
-  <view class="context-filter" wx:if="{{bootState === 'ready' && viewMode === 'timeline' && contextLabel}}">
-    <text>{{contextLabel}}</text>
-    <view bindtap="onClearContext">清除 ×</view>
-  </view>
-  <view wx:if="{{viewMode !== 'timeline' && (bootState === 'offline' || (bootState === 'ready' && secondaryError))}}" class="err-banner" bindtap="onRetrySecondary">
-    <text>{{bootState === 'offline' ? loadError : secondaryError}}</text>
-    <text class="err-banner__retry">重试</text>
-  </view>
-  <view wx:if="{{viewMode === 'timeline' && loadError && rows.length && bootState !== 'redirecting'}}" class="err-banner card-soft" bindtap="onRetry">
-    <text>刷新失败：{{loadError}}，当前显示上次加载的内容</text>
-    <text class="err-banner__retry">点此重试</text>
-  </view>
-  <scroll-view class="filters" scroll-x enhanced show-scrollbar="{{false}}" wx:if="{{bootState === 'ready' && viewMode === 'timeline'}}">
-    <view
-      class="seg-sticker seg-sticker--chip {{filterTag === item.key ? 'is-on' : ''}}"
-      wx:for="{{tagFilters}}"
-      wx:key="key"
-      data-key="{{item.key}}"
-      bindtap="onPickFilter">{{item.label}}</view>
-  </scroll-view>
-
-  <scroll-view
-    class="otd-strip"
-    scroll-x
-    enhanced
-    show-scrollbar="{{false}}"
-    wx:if="{{bootState !== 'redirecting' && viewMode === 'timeline' && onThisDay.length && !searchActive}}">
-    <text class="otd-strip__label">那年今日</text>
-    <view
-      class="otd-ticket"
-      wx:for="{{onThisDay}}"
-      wx:key="id"
-      data-id="{{item.id}}"
-      bindtap="onTapScene">
-      <text class="otd-ticket__no">#{{item.sceneNo}}</text>
-      <view class="otd-ticket__media" wx:if="{{item.coverUrl || item.hasVideo || item.hasLive || item.showPhotoPlaceholder}}">
-        <image wx:if="{{item.coverUrl}}" class="otd-ticket__img" src="{{item.coverUrl}}" data-id="{{item.id}}" data-src="{{item.coverUrl}}" data-surface="onThisDay" binderror="onPreviewError" mode="aspectFill" lazy-load />
-        <view wx:else class="otd-ticket__placeholder">
-          <text class="otd-ticket__placeholder-icon">{{item.hasVideo ? '▶' : '•••'}}</text>
-          <text>{{item.hasVideo ? '视频记录' : item.hasLive ? '实况照片' : '照片预览暂不可用'}}</text>
+  <block wx:if="{{bootState === 'ready' && viewMode === 'timeline'}}">
+    <view wx:if="{{mediaFilter === 'image' && !photoAlbumMode}}" class="moments-photo-wall">
+      <button class="moments-photo-wall__switch" hover-class="u-press" aria-label="切换照片墙"
+        data-action-revision="{{feedActionRevision}}" bindtap="onSwitchToPhotoWall">切换照片墙 ›</button>
+    </view>
+    <scroll-view class="moments-context" scroll-x enhanced show-scrollbar="{{false}}"
+      wx:if="{{canReturnToCollections || canReturnToRecapAlbum || collectionSearchReturnRevision || (tagBrowseSource && filterTag === tagBrowseSource.tag && !deletedMoments[tagBrowseSource.id]) || footprintReturn || dateDay || dateYear || filterTag || authorFilter || mediaFilter || locationKey || locationName || filterUndoSummary || hasActiveFilters}}">
+      <view class="moments-context__row">
+        <view wx:if="{{bootState === 'ready' && viewMode === 'timeline' && canReturnToCollections}}" class="search-return collection-timeline-actions">
+          <button class="search-bar__submit" hover-class="u-press" data-action-revision="{{feedActionRevision}}"
+            bindtap="onReturnToCollections">返回合辑</button>
+          <button class="seg-sticker seg-sticker--chip photo-filter {{mediaFilter === 'image' ? 'is-on' : ''}}"
+            hover-class="u-press" aria-pressed="{{mediaFilter === 'image'}}" data-media-revision="{{placeMonthPickerRevision}}"
+            bindtap="onTogglePhotos">只看照片</button>
+          <block wx:if="{{collectionComposeTag && filterTag === collectionComposeTag && (!mediaFilter || mediaFilter === 'image')}}">
+            <button class="search-bar__submit" hover-class="u-press" data-tag="{{collectionComposeTag}}"
+              data-action-revision="{{feedActionRevision}}" bindtap="onComposeCollectionTag">写一条同主题回忆</button>
+            <text wx:if="{{mediaFilter === 'image'}}" class="collection-compose-hint">取消「只看照片」后可查看纯文字回忆</text>
+          </block>
         </view>
-        <view wx:if="{{item.hasVideo && item.coverUrl}}" class="otd-ticket__play">▶</view>
-        <view wx:if="{{item.hasVideo}}" class="otd-ticket__badge">视频</view>
+        <view wx:if="{{bootState === 'ready' && viewMode === 'timeline' && canReturnToCollections && collectionPlaceBrowse && collectionPlaceBrowse.key === (locationKey || locationName)}}"
+          class="search-return collection-timeline-actions" aria-role="group" aria-label="切换合辑地点，保留其他筛选">
+          <button wx:if="{{collectionPlaceBrowse.previous}}" class="search-bar__submit collection-place-step" hover-class="u-press"
+            disabled="{{loading}}" data-place-offset="{{-1}}" data-action-revision="{{feedActionRevision}}"
+            bindtap="onStepCollectionPlace">上一处 · {{collectionPlaceBrowse.previous}}</button>
+          <button wx:if="{{collectionPlaceBrowse.next}}" class="search-bar__submit collection-place-step" hover-class="u-press"
+            disabled="{{loading}}" data-place-offset="{{1}}" data-action-revision="{{feedActionRevision}}"
+            bindtap="onStepCollectionPlace">下一处 · {{collectionPlaceBrowse.next}}</button>
+        </view>
+        <view wx:if="{{bootState === 'ready' && viewMode === 'timeline' && collectionSearchReturnRevision}}" class="search-return">
+          <button class="search-bar__submit" hover-class="u-press" data-search-return-revision="{{collectionSearchReturnRevision}}"
+            bindtap="onReturnToCollectionSearch">返回上次查找</button>
+        </view>
+        <view wx:if="{{bootState === 'ready' && viewMode === 'timeline' && tagBrowseSource && filterTag === tagBrowseSource.tag && !deletedMoments[tagBrowseSource.id]}}" class="search-return">
+          <button class="search-bar__submit" hover-class="u-press" data-action-revision="{{feedActionRevision}}"
+            data-source-id="{{tagBrowseSource.id}}" bindtap="onReopenTagSource">重看原回忆</button>
+        </view>
+        <view wx:if="{{bootState === 'ready' && viewMode === 'timeline' && footprintReturn}}" class="search-return">
+          <button class="search-bar__submit" hover-class="u-press" data-action-revision="{{feedActionRevision}}"
+            bindtap="onReturnToFullFootprint">返回足迹中的这一站</button>
+        </view>
+        <view wx:if="{{(authorFilter || mediaFilter || filterTagLabel)}}" class="timeline-current-conditions" aria-role="status">
+          <view wx:if="{{authorFilter}}" class="condition-pill"><text class="condition-pill__author">{{authorFilter === 'me' ? authorNames[myRole] : authorNames[partnerRole]}}</text></view>
+          <text wx:if="{{mediaFilter && (!canReturnToCollections || mediaFilter !== 'image')}}" class="condition-pill">{{mediaFilterLabels[mediaFilter]}}</text>
+          <text wx:if="{{filterTagLabel}}" class="condition-pill">{{filterTagLabel}}</text>
+        </view>
+        <view class="timeline-context-filters" wx:if="{{dateDay || dateYear || locationKey || locationName}}">
+          <view class="context-filter timeline-location-filter {{canReturnToCollections ? 'timeline-location-filter--collection' : ''}}" wx:if="{{locationKey || locationName}}">
+            <text>{{contextLabel || locationName || '当前地点'}}</text>
+            <view wx:if="{{!(empty && feedLoaded && !loading && !loadError)}}" aria-role="button" aria-label="清除地点"
+              data-action-revision="{{feedActionRevision}}" bindtap="onClearContext">清除地点 ×</view>
+          </view>
+          <view class="context-filter month-filter" wx:if="{{dateDay || dateYear}}">
+            <text>{{dateDay || (dateYear + ' 年' + (dateMonth ? ' ' + dateMonth + ' 月' : ''))}}</text>
+            <button wx:if="{{canReturnToRecapAlbum && dateYear && dateMonth}}" class="recap-return" hover-class="u-press"
+              data-month-key="{{dateYear + '-' + (dateMonth < 10 ? '0' : '') + dateMonth}}"
+              data-action-revision="{{feedActionRevision}}" bindtap="onReturnToRecapAlbum">返回相册</button>
+            <block wx:if="{{(dateDay || dateYear) && !(empty && feedLoaded && !loading && !loadError && hasActiveFilters)}}">
+              <button wx:if="{{!canReturnToRecapAlbum || submittedKeyword || locationKey || locationName || mediaFilter || authorFilter || (canReturnToCollections && filterTag)}}" class="month-filter__clear" hover-class="u-press" aria-label="{{dateDay ? '清除日期' : (dateMonth ? '清除月份' : '清除年份')}}"
+                data-picker-revision="{{placeMonthPickerRevision}}" bindtap="onClearPlaceMonth">{{dateDay ? '清除日期 ×' : (dateMonth ? '清除月份 ×' : '清除年份 ×')}}</button>
+              <button wx:else class="month-filter__clear" hover-class="u-press" aria-label="清除月份"
+                data-action-revision="{{feedActionRevision}}" bindtap="onClearContext">清除月份 ×</button>
+            </block>
+          </view>
+        </view>
+        <view wx:if="{{dateDay}}" class="timeline-month-nav">
+          <button wx:if="{{dateDay > '1970-01-01'}}" class="search-bar__submit" hover-class="u-press"
+            aria-label="查看前一天的回忆" data-action-revision="{{feedActionRevision}}"
+            data-day-offset="{{-1}}" bindtap="onStepTimelineDay">前一天</button>
+          <button wx:if="{{dateDay < timelineDayEnd}}" class="search-bar__submit" hover-class="u-press"
+            aria-label="查看后一天的回忆" data-action-revision="{{feedActionRevision}}"
+            data-day-offset="{{1}}" bindtap="onStepTimelineDay">后一天</button>
+          <button class="search-bar__submit" hover-class="u-press"
+            data-action-revision="{{feedActionRevision}}" bindtap="onShowTimelineDayMonth">查看本月</button>
+          <button wx:if="{{authorFilter && submittedKeyword}}" class="search-bar__submit" hover-class="u-press"
+            aria-label="扩大到当年，保留作者和关键词" data-action-revision="{{feedActionRevision}}"
+            bindtap="onShowTimelineMonthYear">查看本年</button>
+        </view>
+        <view wx:if="{{dateYear && dateMonth && (!canReturnToRecapAlbum || submittedKeyword || locationKey || locationName || mediaFilter || authorFilter || (filterTag && (!dateDay || canReturnToCollections)))}}" class="timeline-month-nav">
+          <button wx:if="{{dateYear > 1970 || dateMonth > 1}}" class="search-bar__submit" hover-class="u-press"
+            aria-label="{{mediaFilter === 'image' ? '查看上个月的照片' : '查看上个月的回忆'}}"
+            data-action-revision="{{feedActionRevision}}" data-month-offset="{{-1}}" bindtap="onStepTimelineMonth">上个月</button>
+          <button wx:if="{{dateYear < 9999 || dateMonth < 12}}" class="search-bar__submit" hover-class="u-press"
+            aria-label="{{mediaFilter === 'image' ? '查看下个月的照片' : '查看下个月的回忆'}}"
+            data-action-revision="{{feedActionRevision}}" data-month-offset="{{1}}" bindtap="onStepTimelineMonth">下个月</button>
+          <button wx:if="{{!dateDay && authorFilter && submittedKeyword}}" class="search-bar__submit" hover-class="u-press"
+            aria-label="扩大到当年，保留作者和关键词" data-action-revision="{{feedActionRevision}}"
+            bindtap="onShowTimelineMonthYear">查看本年</button>
+        </view>
+        <view wx:if="{{dateYear && !dateMonth && !dateDay}}" class="timeline-month-nav">
+          <button wx:if="{{dateYear > 1970}}" class="search-bar__submit" hover-class="u-press"
+            aria-label="{{'查看 ' + (dateYear - 1) + ' 年的回忆'}}" data-action-revision="{{feedActionRevision}}"
+            data-year-offset="{{-1}}" bindtap="onStepTimelineYear">上一年</button>
+          <button wx:if="{{dateYear < 9999}}" class="search-bar__submit" hover-class="u-press"
+            aria-label="{{'查看 ' + (dateYear + 1) + ' 年的回忆'}}" data-action-revision="{{feedActionRevision}}"
+            data-year-offset="{{1}}" bindtap="onStepTimelineYear">下一年</button>
+        </view>
+        <view wx:if="{{bootState === 'ready' && viewMode === 'timeline' && filterUndoSummary}}" class="filter-reset-actions">
+          <button class="search-bar__submit" hover-class="u-press" aria-label="{{placeSearchOriginal ? '返回正文搜索' + placeSearchOriginal : '撤销筛选，恢复' + filterUndoSummary}}"
+            data-action-revision="{{feedActionRevision}}" bindtap="onUndoTimelineFilters">{{placeSearchOriginal ? '返回搜索「' + placeSearchOriginal + '」' : '撤销筛选'}}</button>
+          <text wx:if="{{!placeSearchOriginal}}" class="filter-undo__summary">{{filterUndoSummary}}</text>
+        </view>
+
+        <view wx:if="{{bootState === 'ready' && viewMode === 'timeline' && hasActiveFilters && (loadError || (feedLoaded && !empty))}}" class="filter-reset-actions">
+          <view wx:if="{{loadError && !loading && (filterTagLabel || authorFilter || mediaFilter)}}" class="failed-filter-scope" aria-role="status">
+            <text wx:if="{{filterTagLabel}}">标签 · {{filterTagLabel}}</text>
+            <text wx:if="{{authorFilter}}">作者 · {{authorFilterLabels[authorFilter]}}</text>
+            <text wx:if="{{mediaFilter}}">{{mediaFilter === 'image' ? mediaFilterLabels[mediaFilter] : '媒体 · ' + mediaFilterLabels[mediaFilter]}}</text>
+          </view>
+          <button class="search-bar__submit" hover-class="u-press" data-action-revision="{{feedActionRevision}}"
+            bindtap="onClearAllFilters">清除筛选并查看全部</button>
+        </view>
+
       </view>
-      <text class="otd-ticket__date">{{item.md}}</text>
-      <text class="otd-ticket__cap">{{item.content || '…'}}</text>
+    </scroll-view>
+  </block>
+  <view id="timeline-filter-start" class="search-bar {{searchBarOpen === true || searchInputFocused || awaitingSearch || (searchBarOpen !== false && (searchActive || draftKeyword)) ? '' : 'search-bar--closed'}}"
+    wx:if="{{bootState === 'ready' && viewMode === 'timeline'}}">
+    <view class="search-bar__field" hidden="{{!(searchBarOpen === true || searchInputFocused || awaitingSearch || (searchBarOpen !== false && (searchActive || draftKeyword)))}}">
+      <ui-icon name="search" size="31" color="muted" />
+      <input
+        class="search-bar__input"
+        placeholder="搜索回忆正文或地点…"
+        cursor-spacing="24"
+        aria-label="搜索回忆正文或地点"
+        placeholder-class="u-placeholder"
+        value="{{searchKeyword}}"
+        focus="{{searchInputFocused}}"
+        confirm-type="search"
+        data-search-control-revision="{{searchControlRevision}}"
+        bindfocus="onSearchInputFocus"
+        bindblur="onSearchInputBlur"
+        bindinput="onSearchInput"
+        bindconfirm="onSearchConfirm" />
+      <button wx:if="{{draftKeyword !== submittedKeyword}}" class="search-bar__clear search-bar__clear--inline" hover-class="u-press"
+        aria-label="{{submittedKeyword ? '恢复已提交的关键词' : '清空未提交的搜索输入'}}"
+        data-action-revision="{{feedActionRevision}}" data-input-revision="{{searchInputRevision || 0}}"
+        bindtap="onRestoreSearchInput">{{submittedKeyword ? '恢复原词' : '清空'}}</button>
+      <button wx:if="{{searchActive && !(empty && feedLoaded && !loading && !loadError)}}" class="search-bar__clear search-bar__clear--inline" hover-class="u-press"
+        aria-label="清除搜索关键词" data-action-revision="{{feedActionRevision}}" data-preserve-draft="{{true}}" bindtap="onClearSearch">清除</button>
     </view>
-  </scroll-view>
+  </view>
+
+  <block wx:if="{{bootState === 'ready' && viewMode === 'timeline'}}">
+    <view wx:if="{{hasRecentSearches && searchInputFocused && draftKeyword === submittedKeyword}}" class="recent-searches" aria-role="group" aria-label="最近查找">
+      <button wx:for="{{recentSearchChoices}}" wx:key="key" class="search-bar__submit recent-searches__choice" hover-class="u-press"
+        aria-label="{{'切回「' + item.keyword + '」 · ' + item.filters}}" data-search-key="{{item.key}}"
+        data-action-revision="{{feedActionRevision}}" data-input-revision="{{searchInputRevision || 0}}"
+        data-search-revision="{{recentSearchRevision}}" bindtap="onChooseRecentTimelineSearch">
+        <text class="recent-searches__keyword">切回「{{item.keyword}}」</text>
+        <text class="recent-searches__filters">{{item.filters}}</text>
+      </button>
+      <button class="search-bar__clear" hover-class="u-press" aria-label="清除最近查找"
+        data-action-revision="{{feedActionRevision}}" data-input-revision="{{searchInputRevision || 0}}"
+        data-search-revision="{{recentSearchRevision}}" bindtap="onClearRecentTimelineSearches">清除最近查找</button>
+    </view>
+    <view wx:if="{{(loading && pendingSearchKeyword && !loadError) || (resultSearchKeyword && feedLoaded && !empty && (rows.length || (mediaFilter === 'image' && photoAlbumMode && feedAlbumPhotos.length)) && (resultSearchKeyword !== draftKeyword || resultSearchKeyword !== submittedKeyword))}}" class="search-status" aria-role="status">
+      <text wx:if="{{loading && pendingSearchKeyword && !loadError}}">正在搜索「{{pendingSearchKeyword}}」</text>
+      <text wx:if="{{resultSearchKeyword && feedLoaded && !empty && (rows.length || (mediaFilter === 'image' && photoAlbumMode && feedAlbumPhotos.length)) && (resultSearchKeyword !== draftKeyword || resultSearchKeyword !== submittedKeyword)}}" class="search-status__previous">当前显示「{{resultSearchKeyword}}」的结果</text>
+    </view>
+    <bottom-sheet class="timeline-more-filters" wx:if="{{timelineFiltersOpen}}" visible="{{timelineFiltersOpen}}" title="筛选回忆"
+      max-height="86vh" data-action-revision="{{feedActionRevision}}" bind:close="onToggleTimelineFilters">
+      <scroll-view class="moments-filter-scroll" scroll-y enhanced show-scrollbar="{{false}}">
+        <view class="moments-filter-content">
+          <view class="filter-section">
+            <text class="filter-section__label">主题</text>
+            <view class="filters" aria-role="radiogroup" aria-label="按标签筛选回忆">
+              <view class="filter-chips">
+                <button
+                  class="filter-chip {{filterTag === item.key ? 'is-on' : ''}}"
+                  wx:for="{{tagFilters}}"
+                  wx:key="key"
+                  hover-class="u-press"
+                  data-key="{{item.key}}"
+                  data-tag-revision="{{tagFilterRevision || 0}}"
+                  aria-role="radio"
+                  aria-checked="{{filterTag === item.key}}"
+                  aria-label="{{item.label}}"
+                  bindtap="onPickFilter">{{item.label}}</button>
+              </view>
+            </view>
+          </view>
+
+          <view class="filter-section">
+            <text class="filter-section__label">记录者</text>
+            <view class="filter-chips" aria-role="group" aria-label="按作者筛选回忆">
+              <button class="filter-chip {{authorFilter === 'me' ? 'is-on' : ''}}" hover-class="u-press"
+                aria-pressed="{{authorFilter === 'me'}}" data-author="me" data-action-revision="{{feedActionRevision}}" bindtap="onPickTimelineAuthor"><text class="filter-chip__author">{{authorNames[myRole]}}</text></button>
+              <button class="filter-chip {{authorFilter === 'partner' ? 'is-on' : ''}}" hover-class="u-press"
+                aria-pressed="{{authorFilter === 'partner'}}" data-author="partner" data-action-revision="{{feedActionRevision}}" bindtap="onPickTimelineAuthor"><text class="filter-chip__author">{{authorNames[partnerRole]}}</text></button>
+            </view>
+          </view>
+
+          <view class="filter-section">
+            <text class="filter-section__label">内容</text>
+            <view class="filter-chips" aria-role="group" aria-label="按媒体筛选回忆">
+              <button wx:if="{{!canReturnToCollections}}" class="filter-chip photo-filter {{mediaFilter === 'image' ? 'is-on' : ''}}"
+                hover-class="u-press" aria-pressed="{{mediaFilter === 'image'}}" data-media-revision="{{placeMonthPickerRevision}}"
+                bindtap="onTogglePhotos">只看照片</button>
+              <button wx:if="{{canReturnToRecapAlbum}}" class="filter-chip {{!mediaFilter ? 'is-on' : ''}}" hover-class="u-press"
+                aria-label="全部媒体" aria-pressed="{{!mediaFilter}}" data-media="all" data-action-revision="{{feedActionRevision}}" bindtap="onPickTimelineMedia">全部</button>
+              <button class="filter-chip {{mediaFilter === 'voice' ? 'is-on' : ''}}" hover-class="u-press"
+                aria-pressed="{{mediaFilter === 'voice'}}" data-media="voice" data-action-revision="{{feedActionRevision}}" bindtap="onPickTimelineMedia">语音</button>
+              <button class="filter-chip {{mediaFilter === 'video' ? 'is-on' : ''}}" hover-class="u-press"
+                aria-pressed="{{mediaFilter === 'video'}}" data-media="video" data-action-revision="{{feedActionRevision}}" bindtap="onPickTimelineMedia">视频</button>
+              <button class="filter-chip {{mediaFilter === 'live' ? 'is-on' : ''}}" hover-class="u-press"
+                aria-pressed="{{mediaFilter === 'live'}}" data-media="live" data-action-revision="{{feedActionRevision}}" bindtap="onPickTimelineMedia">实况</button>
+            </view>
+          </view>
+
+          <view class="filter-section">
+            <text class="filter-section__label">时光胶囊</text>
+            <view class="filter-chips">
+              <button class="filter-chip filter-chip--icon {{capsuleOnly ? 'is-on' : ''}}" hover-class="u-press"
+                aria-pressed="{{capsuleOnly}}" data-ritual="capsule" data-action-revision="{{feedActionRevision}}" bindtap="onPickTimelineRitual">
+                <ui-icon name="envelope" size="23" color="accent" /><text>只看时光胶囊</text>
+              </button>
+            </view>
+          </view>
+
+          <view class="filter-section">
+            <text class="filter-section__label">此刻氛围</text>
+            <view class="filter-chips" aria-role="group" aria-label="按氛围筛选回忆">
+              <button wx:for="{{timelineMoodOptions}}" wx:key="key" class="filter-chip filter-chip--icon {{mood === item.key ? 'is-on' : ''}}"
+                hover-class="u-press" aria-pressed="{{mood === item.key}}" data-ritual="{{item.key}}"
+                data-action-revision="{{feedActionRevision}}" bindtap="onPickTimelineRitual">
+                <ui-icon name="{{item.icon}}" size="23" color="accent" /><text>{{item.label}}</text>
+              </button>
+            </view>
+          </view>
+
+          <view class="filter-section filter-section--place">
+            <text class="filter-section__label">地点</text>
+            <view class="filter-chips">
+              <button class="filter-chip {{timelinePlacesOpen ? 'is-on' : ''}}" hover-class="u-press"
+                aria-expanded="{{timelinePlacesOpen}}" data-action-revision="{{feedActionRevision}}"
+                bindtap="onToggleTimelinePlaces">地点 <ui-icon name="{{timelinePlacesOpen ? 'chevron-up' : 'chevron-down'}}" size="24" color="muted" /></button>
+            </view>
+            <block wx:if="{{timelinePlacesOpen}}">
+            <input class="filter-place-input" placeholder="输入地点或地址筛选…" placeholder-class="u-placeholder" aria-label="查找地点"
+              cursor-spacing="36" confirm-type="search" value="{{timelinePlaceQuery}}" data-action-revision="{{feedActionRevision}}" bindinput="onTimelinePlaceInput" />
+            <text wx:if="{{timelinePlaceState === 'loading'}}" class="filter-place-state" aria-role="status">正在加载地点…</text>
+            <button wx:elif="{{timelinePlaceState === 'failed'}}" class="filter-place-retry" hover-class="u-press"
+              data-action-revision="{{feedActionRevision}}" bindtap="onRetryTimelinePlaces">地点加载失败 · 重试</button>
+            <text wx:elif="{{timelinePlaceState === 'ready' && !timelinePlaceChoices.length}}" class="filter-place-state" aria-role="status">没有匹配的地点</text>
+            <view wx:elif="{{timelinePlaceChoices.length}}" class="filter-place-list">
+              <button wx:for="{{timelinePlaceChoices}}" wx:key="rowKey" class="filter-chip timeline-place-choice" hover-class="u-press"
+                data-row-key="{{item.rowKey}}" data-place-revision="{{timelinePlaceRevision}}" data-action-revision="{{feedActionRevision}}"
+                bindtap="onPickTimelinePlace">{{item.name}}{{item.chipAddress || item.address ? ' · ' + (item.chipAddress || item.address) : ''}}</button>
+            </view>
+            <button wx:if="{{timelinePlaceState === 'ready' && timelinePlaceHasMore}}" class="filter-place-more" hover-class="u-press"
+              data-place-revision="{{timelinePlaceRevision}}" data-action-revision="{{feedActionRevision}}"
+              bindtap="onShowMoreTimelinePlaces">显示更多地点</button>
+            </block>
+          </view>
+          <view class="filter-section" wx:if="{{!canReturnToRecapAlbum || submittedKeyword || authorFilter || mediaFilter || (filterTag && !dateDay) || locationKey || locationName || (canReturnToCollections && filterTag)}}">
+            <text class="filter-section__label">日期</text>
+              <view class="timeline-date-options">
+                <picker wx:if="{{submittedKeyword || locationKey || locationName || (dateYear && !dateMonth)}}"
+                  wx:for="{{[placeMonthPickerRevision]}}" wx:for-item="pickerRevision" wx:key="*this"
+                  data-picker-revision="{{pickerRevision}}" mode="date" fields="year" start="1970-01-01"
+                  value="{{dateDay || (dateYear ? dateYear + '-01-01' : '')}}"
+                  aria-label="{{dateYear && !dateMonth ? '更改年份' : '按年筛选回忆'}}" bindchange="onPickPlaceYear">
+                  <view class="month-filter__action"><text>{{dateYear && !dateMonth ? dateYear + ' 年全年' : '按年筛选'}}</text><ui-icon name="chevron-down" size="22" color="muted" aria-hidden="{{true}}" /></view>
+                </picker>
+              <picker wx:for="{{[placeMonthPickerRevision]}}" wx:for-item="pickerRevision" wx:key="*this"
+                data-picker-revision="{{pickerRevision}}" mode="date" fields="day" start="1970-01-01" end="{{timelineDayEnd}}"
+                value="{{dateDay || (dateYear ? dateYear + '-' + (dateMonth ? (dateMonth < 10 ? '0' : '') + dateMonth : '01') + '-01' : '')}}"
+                aria-label="{{dateDay ? '更改日期' : '按日筛选回忆'}}" bindchange="onPickTimelineDay">
+                <view class="month-filter__action"><text>{{dateDay || '按日筛选'}}</text><ui-icon name="chevron-down" size="22" color="muted" aria-hidden="{{true}}" /></view>
+              </picker>
+              <picker wx:for="{{[placeMonthPickerRevision]}}" wx:for-item="pickerRevision" wx:key="*this"
+                data-picker-revision="{{pickerRevision}}" mode="date" fields="month" start="1970-01-01"
+                value="{{dateYear ? dateYear + '-' + (dateMonth ? (dateMonth < 10 ? '0' : '') + dateMonth : '01') : ''}}"
+                aria-label="{{dateYear && dateMonth ? '更改月份' : '按月筛选回忆'}}" bindchange="onPickPlaceMonth">
+                <view class="month-filter__action"><text>{{dateYear && dateMonth ? dateYear + ' 年 ' + dateMonth + ' 月' : '按月筛选'}}</text><ui-icon name="chevron-down" size="22" color="muted" aria-hidden="{{true}}" /></view>
+              </picker>
+              </view>
+          </view>
+          <button class="filter-sheet-clear" hover-class="u-press" wx:if="{{hasActiveFilters}}"
+            data-action-revision="{{feedActionRevision}}" bindtap="onClearAllFilters">清除全部筛选</button>
+        </view>
+      </scroll-view>
+      <view class="moments-filter-footer">
+        <button class="moments-filter-footer__apply" hover-class="u-press"
+          data-action-revision="{{feedActionRevision}}" bindtap="onApplyTimelineFilters">查看回忆</button>
+      </view>
+    </bottom-sheet>
+  </block>
+  <button wx:if="{{viewMode !== 'timeline' && (bootState === 'offline' || (bootState === 'ready' && viewMode !== 'recap' && secondaryError))}}" class="err-banner secondary-retry" hover-class="u-press"
+    data-retry-mode="{{viewMode}}" data-retry-boot-state="{{bootState}}" data-retry-revision="{{secondaryRetryRevision}}" bindtap="onRetrySecondary">
+    <text>{{bootState === 'offline' ? loadError : secondaryError}}</text>
+    <text wx:if="{{bootState === 'ready' && viewMode === 'collections' && (collections.tags.length || collections.places.length)}}">当前显示上次加载的合辑</text>
+    <text class="err-banner__retry">重试</text>
+  </button>
+  <view wx:if="{{viewMode === 'timeline' && loadError && (rows.length || (mediaFilter === 'image' && photoAlbumMode && feedAlbumPhotos.length)) && bootState !== 'redirecting'}}" class="err-banner card-soft" aria-role="button" data-retry-revision="{{feedRetryRevision}}" bindtap="onRetry">
+    <text>刷新失败：{{loadError}}，当前显示上次加载的内容</text>
+    <text class="err-banner__retry">{{bootState === 'ready' && submittedKeyword ? '重试「' + submittedKeyword + '」' : (bootState === 'ready' && draftKeyword ? '重试' : '点此重试')}}</text>
+  </view>
+  <view class="otd-section" wx:if="{{bootState !== 'redirecting' && viewMode === 'timeline' && (onThisDay.length || onThisDayHasMore) && !hasActiveFilters && !filterTag && !searchActive}}">
+    <view class="otd-strip__label"><ui-icon name="sparkles" size="26" color="accent" /><text>那年今日</text></view>
+    <scroll-view
+      class="otd-strip"
+      scroll-x
+      enhanced
+      show-scrollbar="{{false}}"
+      wx:if="{{bootState !== 'redirecting' && viewMode === 'timeline' && (onThisDay.length || onThisDayHasMore) && !hasActiveFilters && !filterTag && !searchActive}}">
+      <view
+        class="otd-ticket" hover-class="u-press"
+        wx:for="{{onThisDay}}"
+        wx:key="id"
+        data-id="{{item.id}}"
+        data-detail-scope="onThisDay"
+        bindtap="onTapScene">
+        <view class="otd-ticket__header">
+          <text class="otd-ticket__no">{{item.year}} 年</text>
+          <text wx:if="{{item.author}}" class="otd-ticket__author">{{item.author}}</text>
+        </view>
+        <view class="otd-ticket__media">
+          <thumbnail-image wx:if="{{item.coverUrl}}" class="otd-ticket__img" src="{{item.coverUrl}}" stored="{{item.storedPreviews[item.coverUrl]}}" original="{{item.previewOriginals[item.coverUrl]}}" data-id="{{item.id}}" data-src="{{item.coverUrl}}" data-surface="onThisDay" binderror="onPreviewError" max-edge="{{320}}" />
+          <view wx:else class="otd-ticket__placeholder">
+            <ui-icon name="{{item.hasVideo ? 'play' : item.hasLive ? 'sparkles' : item.showPhotoPlaceholder ? 'photo' : item.hasVoice ? 'mic' : 'edit'}}" size="30" color="accent" aria-hidden="{{true}}" />
+            <text>{{item.hasVideo ? '视频记录' : item.hasLive ? '实况照片' : item.showPhotoPlaceholder ? '照片预览暂不可用' : item.hasVoice ? '语音记录' : '文字记录'}}</text>
+          </view>
+          <view wx:if="{{item.hasVideoCover}}" class="otd-ticket__play media-play-badge"><ui-icon name="play" size="24" color="text" aria-hidden="{{true}}" /></view>
+          <view wx:if="{{item.hasVideoCover}}" class="otd-ticket__badge">视频</view>
+        </view>
+        <text class="otd-ticket__date">{{item.md}}<text wx:if="{{item.hasVideo && !item.hasVideoCover && item.coverUrl}}"> · 含视频</text><text wx:if="{{item.hasVoice && (item.coverUrl || item.hasVideo || item.hasLive || item.hasPhotos)}}"> · 含语音</text></text>
+        <text class="otd-ticket__cap">{{item.content || '…'}}</text>
+      </view>
+      <view class="otd-ticket otd-ticket--more" wx:if="{{onThisDayHasMore && !onThisDayError}}" aria-role="button"
+        aria-disabled="{{onThisDayLoadingMore}}" bindtap="onMoreOnThisDay" hover-class="u-press">
+        {{onThisDayLoadingMore ? '加载中…' : '查看更多历史回忆 →'}}
+      </view>
+    </scroll-view>
+  </view>
+
+  <view class="otd-retry" wx:if="{{bootState === 'ready' && viewMode === 'timeline' && onThisDayError && (feedLoaded || !loading) && !loadError && !hasActiveFilters && !filterTag && !searchActive}}"
+    aria-role="button" aria-disabled="{{onThisDayRetrying}}" hover-class="{{onThisDayRetrying ? 'none' : 'u-press'}}"
+    data-retry-revision="{{onThisDayRetrying ? 0 : onThisDayRetryRevision}}" bindtap="onRetryOnThisDay">
+    <text>{{onThisDayRetrying ? '正在重试那年今日…' : '那年今日暂时无法加载'}}</text>
+    <text wx:if="{{!onThisDayRetrying}}" class="otd-retry__action">重试</text>
+  </view>
 
   <block wx:if="{{viewMode === 'timeline'}}">
-    <view class="reel-stream" wx:if="{{!empty && bootState !== 'redirecting'}}">
+    <view wx:if="{{bootState === 'ready' && awaitingSearch}}" class="search-return">
+      <button class="search-bar__submit" hover-class="u-press" data-action-revision="{{feedActionRevision}}"
+        bindtap="onBrowseFromSearch">查看全部回忆</button>
+    </view>
+    <view id="feed-photo-album" class="photo-album" wx:elif="{{bootState === 'ready' && mediaFilter === 'image' && photoAlbumMode && feedAlbumPhotos.length}}">
+      <view wx:if="{{albumWindow.top}}" style="height: {{albumWindow.top}}px" aria-hidden="{{true}}"></view>
+      <view class="photo-album__grid">
+        <template is="album-photo-tile" wx:for="{{albumWindow ? albumWindow.photos : feedAlbumPhotos}}" wx:key="key"
+          data="{{photo: item, revision: feedActionRevision, disabled: !!deletedMoments[item.id] || !!pendingPlaceScenes[item.id]}}" />
+      </view>
+      <view wx:if="{{albumWindow.bottom}}" style="height: {{albumWindow.bottom}}px" aria-hidden="{{true}}"></view>
+      <view class="load-more" wx:if="{{hasMore || loading || loadingMore}}">
+        <text wx:if="{{loading || loadingMore}}" aria-role="status">正在加载照片…</text>
+        <button wx:else class="load-more__action" hover-class="u-press" data-action-revision="{{feedActionRevision}}"
+          bindtap="onRetryMore">{{loadMoreError ? '重试加载更多' : '加载更多照片'}}</button>
+      </view>
+    </view>
+    <view wx:elif="{{bootState === 'checking' || bootState === 'redirecting' || (bootState === 'ready' && loading && !rows.length && !loadError)}}"
+      class="reel-skeleton" aria-role="status">
+      <text class="moments-skeleton-status">正在加载回忆…</text>
+      <view class="scene" wx:for="{{[1,2]}}" wx:key="*this" aria-hidden="{{true}}">
+        <view class="scene__cell">
+          <view class="sk-line sk-line--date skeleton-shimmer"></view>
+          <view class="sk-thumb skeleton-shimmer"></view>
+          <view class="sk-line skeleton-shimmer"></view>
+          <view class="sk-line sk-line--short skeleton-shimmer"></view>
+        </view>
+      </view>
+    </view>
+    <view class="reel-stream anim-card-rise" wx:elif="{{!empty && bootState !== 'redirecting'}}">
+      <text wx:if="{{resultSearchKeyword && searchResultCount}}" class="search-result-count" aria-role="status">{{hasMore ? '已加载' : '共'}} {{searchResultCount}} 条结果</text>
       <block wx:for="{{rows}}" wx:key="key">
-        <view class="reel-month" wx:if="{{item.type === 'month'}}">
-          <view class="reel-month__line"></view>
+        <view class="reel-month" id="timeline-month-{{item.key}}" wx:if="{{item.type === 'month'}}">
           <text class="reel-month__text">{{item.label}}</text>
-          <view class="reel-month__line"></view>
+          <view class="reel-month__line" aria-hidden="{{true}}"></view>
         </view>
 
         <view class="reel-milestone" wx:elif="{{item.type === 'milestone'}}">
-          <text class="reel-milestone__star">✦</text>
+          <ui-icon name="sparkles" size="26" color="accent" aria-hidden="{{true}}" />
           <text class="reel-milestone__title">{{item.title}}</text>
           <text class="reel-milestone__sub">{{item.sub}}</text>
         </view>
@@ -94,53 +480,87 @@
           wx:elif="{{item.type === 'moment'}}"
           class="scene scene--{{item.scene.stagger}} scene--{{item.scene.role === 'A' ? 'you' : 'them'}}"
           data-id="{{item.scene.id}}"
-          bindtap="onTapScene">
-          <view class="scene__sprocket scene__sprocket--l"></view>
+          data-feed-scene-revision="{{feedActionRevision}}"
+          hover-class="{{pendingPlaceScenes[item.scene.id] === true || deletedMoments[item.scene.id] ? 'none' : 'u-press'}}"
+          bindtap="{{pendingPlaceScenes[item.scene.id] === true || deletedMoments[item.scene.id] ? '' : 'onTapScene'}}">
 
-          <view class="scene__cell">
-            <text class="scene__watermark">#{{item.scene.sceneNo}}</text>
-
-            <block wx:if="{{item.scene.layout === 'signal'}}">
+          <view class="scene__cell {{item.editorialFeatured && !pendingPlaceScenes[item.scene.id] && !deletedMoments[item.scene.id] ? 'scene__cell--featured' : ''}}">
+            <text wx:if="{{pendingPlaceScenes[item.scene.id] === 'deleted'}}" class="scene__notice" aria-role="status">{{loadError ? '这条回忆已删除，请重试刷新列表' : '这条回忆已删除，正在刷新列表'}}</text>
+            <text wx:elif="{{pendingPlaceScenes[item.scene.id] === true}}" class="scene__notice" aria-role="status">{{loadError ? '暂时无法确认这条回忆的地点，请重试刷新' : '正在确认这条回忆是否仍在此地点'}}</text>
+            <view wx:if="{{item.scene.capsuleLocked}}" class="capsule-envelope" aria-role="button"
+              aria-label="{{'寄给未来的时光胶囊，' + item.scene.unlockDate + ' 拆封'}}">
+              <view class="capsule-envelope__seal" aria-hidden="{{true}}"><ui-icon name="seal" size="48" color="#FFE5CC" /></view>
+              <text class="capsule-envelope__title serif">寄给未来的时光胶囊</text>
+              <text class="capsule-envelope__date">封存于 {{item.scene.momentDate}} · 还有 {{item.scene.capsuleDaysLeft}} 天拆封（{{item.scene.unlockDate}} 开启）</text>
+              <view class="scene__author-badge capsule-envelope__signature">
+                <image wx:if="{{authorAvatars[item.scene.role] && authorAvatars[item.scene.role] !== failedAuthorAvatars[item.scene.role]}}"
+                  class="scene__author-avatar" src="{{authorAvatars[item.scene.role]}}" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" aria-hidden="{{true}}"
+                  data-role="{{item.scene.role}}" data-src="{{authorAvatars[item.scene.role]}}" binderror="onAuthorAvatarError" />
+                <view wx:else class="scene__author-dot" aria-hidden="{{true}}"></view>
+                <text class="scene__author">{{item.scene.author}}</text>
+              </view>
+            </view>
+            <block wx:elif="{{item.scene.layout === 'signal'}}">
               <view class="scene__signal">
-                <text class="scene__signal-badge">特别记录</text>
-                <text class="scene__signal-text">{{item.scene.content}}</text>
+                <view class="scene__signal-badge"><ui-icon name="sparkles" size="24" color="accent" /><text>特别记录</text></view>
+                <text class="scene__signal-text serif">{{item.scene.content}}</text>
               </view>
             </block>
 
             <block wx:else>
-              <view class="scene__head">
-                <view class="scene__head-left">
-                  <text class="scene__index">回忆 #{{item.scene.sceneNo}}</text>
-                  <text class="scene__author role-{{item.scene.role === 'A' ? 'you' : 'them'}}">{{item.scene.author}}</text>
-                </view>
-                <view class="scene__head-right">
-                  <text class="scene__md">{{item.scene.md}}</text>
+              <view class="scene__head {{item.scene.capsuleUnlocked ? 'scene__head--unsealed' : ''}}">
+                <view class="scene__head-date">
+                  <text class="scene__md serif">{{item.scene.md}}</text>
                   <text class="scene__dow">{{item.scene.dow}}</text>
+                </view>
+                <text wx:if="{{item.scene.capsuleUnlocked}}" class="capsule-open-stamp">时光胶囊 · 已拆封</text>
+                <view wx:if="{{item.scene.author && item.scene.layout !== 'verse'}}" class="scene__author-badge {{item.scene.role === myRole ? 'scene__author-badge--you' : ''}}">
+                  <image wx:if="{{authorAvatars[item.scene.role] && authorAvatars[item.scene.role] !== failedAuthorAvatars[item.scene.role]}}"
+                    class="scene__author-avatar" src="{{authorAvatars[item.scene.role]}}" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" aria-hidden="{{true}}"
+                    data-role="{{item.scene.role}}" data-src="{{authorAvatars[item.scene.role]}}" binderror="onAuthorAvatarError" />
+                  <view wx:else class="scene__author-dot" aria-hidden="{{true}}"></view>
+                  <text class="scene__author">{{item.scene.author}}</text>
                 </view>
               </view>
 
-              <view class="scene__cinema {{item.scene.showPhotoPlaceholder ? 'scene__cinema--photo-placeholder' : ''}}" wx:if="{{item.scene.layout === 'cinema'}}">
-                <image
-                  wx:if="{{item.scene.coverUrl}}"
+              <text wx:if="{{item.searchMatch && (!item.searchMatch.inline || item.scene.voiceOnly)}}" class="scene__search-match"><template is="scene-search-match" data="{{...item.searchMatch}}" /></text>
+
+              <view wx:if="{{item.scene.voiceOnly}}" class="voice-vinyl-card">
+                <button class="voice-vinyl-card__play" hover-class="u-press" data-id="{{item.scene.id}}" data-revision="{{feedActionRevision}}"
+                  aria-label="{{vinylPlayingId === item.scene.id ? '停止语音' : '播放语音'}}" catchtap="onPlayVinyl">
+                  <view class="voice-vinyl-card__disc {{vinylPlayingId === item.scene.id ? 'voice-vinyl-card__disc--playing' : ''}}" aria-hidden="{{true}}"><view class="voice-vinyl-card__label"></view></view>
+                </button>
+                <view class="voice-vinyl-card__copy">
+                  <text class="voice-vinyl-card__title serif">{{item.scene.voiceExcerpt || '一段语音回忆'}}</text>
+                  <view class="voice-vinyl-card__actions">
+                    <button class="voice-vinyl-card__action" hover-class="u-press" data-id="{{item.scene.id}}" data-revision="{{feedActionRevision}}" catchtap="onPlayVinyl">
+                      <ui-icon name="{{vinylPlayingId === item.scene.id ? 'pause' : 'play'}}" size="22" color="accent" aria-hidden="{{true}}" />
+                      {{vinylPlayingId === item.scene.id ? '停止' : '播放'}}<text wx:if="{{item.scene.voiceDuration > 0}}"> {{item.scene.voiceDuration}}″</text>
+                    </button>
+                    <text class="voice-vinyl-card__detail">查看回忆 ›</text>
+                  </view>
+                </view>
+              </view>
+              <view class="scene__cinema {{item.cinemaFit.width && item.cinemaFit.src === item.scene.coverUrl && item.cinemaFailedSrc !== item.scene.coverUrl ? 'scene__cinema--portrait' : ''}} {{item.scene.showPhotoPlaceholder ? 'scene__cinema--photo-placeholder' : ''}}" wx:elif="{{item.scene.layout === 'cinema'}}">
+                <image wx:if="{{(!item.editorialFeatured || pendingPlaceScenes[item.scene.id] || deletedMoments[item.scene.id]) && item.scene.hasPhotos && !item.scene.hasLive && item.scene.storedPreviews[item.scene.coverUrl] && item.cinemaFailedSrc !== item.scene.coverUrl}}"
+                  class="scene__cinema-img scene__cinema-img--adaptive" src="{{item.scene.coverUrl}}" mode="widthFix" webp="{{true}}" lazy-load="{{true}}"
+                  style="{{item.cinemaFit.src === item.scene.coverUrl ? 'max-width: ' + item.cinemaFit.width + 'rpx;' : ''}}"
+                  data-id="{{item.scene.id}}" data-src="{{item.scene.coverUrl}}" bindload="onCinemaImageLoad" binderror="onCinemaImageError"
+                  aria-role="img" aria-label="回忆照片" />
+                <thumbnail-image
+                  wx:elif="{{item.scene.coverUrl}}"
                   class="scene__cinema-img"
-                  src="{{item.scene.coverUrl}}"
-                  data-id="{{item.scene.id}}" data-src="{{item.scene.coverUrl}}" binderror="onPreviewError"
-                  mode="aspectFill"
-                  lazy-load />
+                  src="{{item.scene.coverUrl}}" stored="{{item.scene.storedPreviews[item.scene.coverUrl]}}" original="{{item.scene.previewOriginals[item.scene.coverUrl]}}"
+                  photo-label="{{item.scene.hasVideoCover ? '视频封面' : item.scene.hasLive ? '实况照片' : '回忆照片'}}" retryable="{{true}}" max-edge="{{960}}" />
                 <view wx:elif="{{item.scene.showPhotoPlaceholder}}" class="scene__cinema-empty scene__photo-placeholder">
                   <text>照片预览暂不可用</text>
-                  <text class="scene__photo-placeholder-link">查看详情 →</text>
+                  <view class="scene__photo-placeholder-link">查看详情 <ui-icon name="chevron-right" size="24" color="accent" /></view>
                 </view>
                 <view wx:else class="scene__cinema-empty">
-                  <text class="scene__cinema-empty-icon">{{item.scene.hasVideo ? '▶' : '•••'}}</text>
+                  <ui-icon name="{{item.scene.hasVideo ? 'play' : item.scene.hasLive ? 'sparkles' : item.scene.hasVoice ? 'mic' : 'photo'}}" size="38" color="accent" aria-hidden="{{true}}" />
                   <text>{{item.scene.hasVideo ? '视频记录' : item.scene.hasLive ? '实况照片' : '媒体记录'}}</text>
                 </view>
-                <view wx:if="{{item.scene.hasVideo && item.scene.coverUrl}}" class="scene__cinema-play">▶</view>
-                <view class="scene__cinema-badges">
-                  <text wx:if="{{item.scene.hasLive}}" class="scene__badge">实况</text>
-                  <text wx:if="{{item.scene.hasVideo}}" class="scene__badge">视频</text>
-                  <text wx:if="{{item.scene.hasVoice}}" class="scene__badge">语音 {{item.scene.voiceDuration}}″</text>
-                </view>
+                <view wx:if="{{item.scene.hasVideoCover}}" class="scene__cinema-play media-play-badge"><ui-icon name="play" size="40" color="text" aria-hidden="{{true}}" /></view>
               </view>
 
               <view class="scene__bento scene__bento--{{item.scene.bentoClass}}" wx:elif="{{item.scene.layout === 'collage'}}">
@@ -149,185 +569,325 @@
                   wx:for="{{item.scene.previewImages}}"
                   wx:for-item="src"
                   wx:key="*this">
-                  <image class="scene__bento-img" src="{{src}}" data-id="{{item.scene.id}}" data-src="{{src}}" binderror="onPreviewError" mode="aspectFill" lazy-load />
-                  <view wx:if="{{index === 0 && item.scene.hasVideo}}" class="scene__bento-video-mark">▶ 视频</view>
+                  <thumbnail-image class="scene__bento-img" src="{{src}}" stored="{{item.scene.storedPreviews[src]}}" original="{{item.scene.previewOriginals[src]}}" retryable="{{true}}" max-edge="{{640}}" />
+                  <view wx:if="{{index === 0 && item.scene.hasVideoCover}}" class="scene__bento-video-mark media-play-badge"><ui-icon name="play" size="24" color="text" aria-hidden="{{true}}" /></view>
                 </view>
               </view>
 
-              <scroll-view
-                class="scene__filmstrip"
-                scroll-x
-                enhanced
-                show-scrollbar="{{false}}"
-                wx:elif="{{item.scene.layout === 'reel'}}">
-                <view class="scene__filmstrip-inner">
-                  <view
-                    class="scene__frame-thumb"
-                    wx:for="{{item.scene.previewImages}}"
-                    wx:for-item="src"
-                    wx:key="*this">
-                    <image src="{{src}}" data-id="{{item.scene.id}}" data-src="{{src}}" binderror="onPreviewError" mode="aspectFill" lazy-load />
-                    <view wx:if="{{index === 0 && item.scene.hasVideo}}" class="scene__frame-video-mark">▶ 视频</view>
+              <view class="scene__filmstrip-wrap" wx:elif="{{item.scene.layout === 'reel'}}">
+                <scroll-view class="scene__filmstrip" scroll-x enhanced show-scrollbar="{{false}}">
+                  <view class="scene__filmstrip-inner">
+                    <view
+                      class="scene__frame-thumb"
+                      wx:for="{{item.scene.previewImages}}"
+                      wx:for-item="src"
+                      wx:key="*this">
+                      <thumbnail-image class="scene__frame-image" src="{{src}}" stored="{{item.scene.storedPreviews[src]}}" original="{{item.scene.previewOriginals[src]}}" retryable="{{true}}" max-edge="{{480}}" />
+                      <view wx:if="{{index === 0 && item.scene.hasVideoCover}}" class="scene__frame-video-mark media-play-badge"><ui-icon name="play" size="24" color="text" aria-hidden="{{true}}" /></view>
+                    </view>
+                    <view class="scene__frame-more" wx:if="{{item.scene.previewOverflow > 0}}">
+                      +{{item.scene.previewOverflow}}
+                    </view>
                   </view>
-                  <view class="scene__frame-more" wx:if="{{item.scene.previewOverflow > 0}}">
-                    +{{item.scene.previewOverflow}}
-                  </view>
-                </view>
-              </scroll-view>
+                </scroll-view>
+                <text class="scene__filmstrip-count">共 {{item.filmstripCount || (item.scene.previewImages.length + item.scene.previewOverflow)}} 张</text>
+              </view>
 
               <view class="scene__verse" wx:elif="{{item.scene.layout === 'verse'}}">
-                <text class="scene__verse-text {{item.scene.content.length > 180 && !expandedTexts[item.scene.id] ? 'text-collapsed' : ''}}">{{item.scene.content || '（这一格只有沉默）'}}</text>
-                <text wx:if="{{item.scene.content.length > 180}}" class="text-expand" data-id="{{item.scene.id}}" catchtap="onExpandText">{{expandedTexts[item.scene.id] ? '收起' : '展开'}}</text>
-                <view class="scene__verse-badges" wx:if="{{item.scene.hasVideo || item.scene.hasLive || item.scene.hasVoice}}">
-                  <text wx:if="{{item.scene.hasLive}}">实况</text>
-                  <text wx:if="{{item.scene.hasVideo}}">视频</text>
-                  <text wx:if="{{item.scene.hasVoice}}">语音</text>
+                <text class="scene__verse-quote" aria-hidden="true">“</text>
+                <text id="scene-text-{{index}}" class="scene__verse-text {{item.scene.content.length > 180 && !expandedTexts[item.scene.id] ? 'text-collapsed' : ''}}">
+                  <template wx:if="{{item.searchMatch.inline}}" is="scene-search-match" data="{{...item.searchMatch}}" />
+                  <block wx:else>{{item.scene.content || '（这一格只有沉默）'}}</block>
+                </text>
+                <template wx:if="{{item.scene.content.length > 180}}" is="scene-text-actions"
+                  data="{{sceneId: item.scene.id, expanded: expandedTexts[item.scene.id], revision: feedActionRevision}}" />
+                <view wx:if="{{item.scene.author}}" class="scene__verse-signature">
+                  <text aria-hidden="{{true}}">——</text>
+                  <view class="scene__author-badge {{item.scene.role === myRole ? 'scene__author-badge--you' : ''}}">
+                    <image wx:if="{{authorAvatars[item.scene.role] && authorAvatars[item.scene.role] !== failedAuthorAvatars[item.scene.role]}}"
+                      class="scene__author-avatar" src="{{authorAvatars[item.scene.role]}}" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" aria-hidden="{{true}}"
+                      data-role="{{item.scene.role}}" data-src="{{authorAvatars[item.scene.role]}}" binderror="onAuthorAvatarError" />
+                    <view wx:else class="scene__author-dot" aria-hidden="{{true}}"></view>
+                    <text class="scene__author">{{item.scene.author}}</text>
+                  </view>
                 </view>
               </view>
 
               <view
                 class="scene__caption"
-                wx:if="{{item.scene.content && item.scene.layout !== 'verse' && item.scene.layout !== 'signal'}}">
-                <text class="scene__caption-text {{item.scene.content.length > 180 && !expandedTexts[item.scene.id] ? 'text-collapsed' : ''}}">{{item.scene.content}}</text>
-                <text wx:if="{{item.scene.content.length > 180}}" class="text-expand" data-id="{{item.scene.id}}" catchtap="onExpandText">{{expandedTexts[item.scene.id] ? '收起' : '展开'}}</text>
+                wx:if="{{!item.scene.voiceOnly && item.scene.content && item.scene.layout !== 'verse' && item.scene.layout !== 'signal'}}">
+                <text id="scene-text-{{index}}" class="scene__caption-text {{item.scene.content.length > 180 && !expandedTexts[item.scene.id] ? 'text-collapsed' : ''}}">
+                  <template wx:if="{{item.searchMatch.inline}}" is="scene-search-match" data="{{...item.searchMatch}}" />
+                  <block wx:else>{{item.scene.content}}</block>
+                </text>
+                <template wx:if="{{item.scene.content.length > 180}}" is="scene-text-actions"
+                  data="{{sceneId: item.scene.id, expanded: expandedTexts[item.scene.id], revision: feedActionRevision}}" />
               </view>
 
               <view class="scene__meta">
-                <text wx:if="{{item.scene.tagLabel}}" class="scene__tag">{{item.scene.tagLabel}}</text>
-                <text wx:if="{{item.scene.location}}" class="scene__loc">{{item.scene.location}}</text>
+                <text wx:if="{{item.scene.hasLive}}" class="scene__badge">实况</text>
+                <text wx:if="{{item.scene.hasVideo && item.scene.coverUrl}}" class="scene__badge">{{item.scene.hasVideoCover ? '视频' : '含视频'}}</text>
+                <view wx:if="{{item.scene.moodLabel}}" class="scene__mood">
+                  <ui-icon name="{{item.scene.moodIcon}}" size="24" color="{{item.editorialFeatured && !pendingPlaceScenes[item.scene.id] && !deletedMoments[item.scene.id] ? '#FFFFFF' : 'muted'}}" aria-hidden="{{true}}" /><text>{{item.scene.moodLabel}}</text>
+                </view>
+                <text wx:if="{{item.scene.hasVoice && !item.scene.voiceOnly}}" class="scene__badge">{{item.scene.voiceDuration > 0 ? '语音 ' + item.scene.voiceDuration + '″' : '语音'}}</text>
+                <button wx:if="{{item.scene.tagLabel && submittedKeyword && resultSearchKeyword === submittedKeyword && !loading && !loadError && !canReturnToCollections && !collectionSearchReturnRevision && !pendingPlaceScenes[item.scene.id] && !deletedMoments[item.scene.id]}}"
+                  class="scene__tag scene__tag-action" hover-class="u-press" data-id="{{item.scene.id}}"
+                  data-action-revision="{{feedActionRevision}}" aria-label="{{'查看「' + item.scene.tagLabel + '」主题回忆'}}"
+                  catchtap="onOpenSearchCardTag">{{item.scene.tagLabel}} →</button>
+                <text wx:elif="{{item.scene.tagLabel}}" class="scene__tag">{{item.scene.tagLabel}}</text>
+                <button wx:if="{{item.scene.location && submittedKeyword && resultSearchKeyword === submittedKeyword && !loading && !loadError && !canReturnToCollections && !collectionSearchReturnRevision && !pendingPlaceScenes[item.scene.id] && !deletedMoments[item.scene.id]}}"
+                  class="scene__loc scene__tag-action" hover-class="u-press" data-id="{{item.scene.id}}"
+                  data-action-revision="{{feedActionRevision}}" aria-label="{{'查看「' + item.scene.location + '」的回忆'}}"
+                  catchtap="onOpenSearchCardPlace"><ui-icon name="pin" size="25" color="{{item.editorialFeatured && !pendingPlaceScenes[item.scene.id] && !deletedMoments[item.scene.id] ? '#FFFFFF' : 'muted'}}" /><text>{{item.scene.location}}</text><ui-icon name="chevron-right" size="22" color="{{item.editorialFeatured && !pendingPlaceScenes[item.scene.id] && !deletedMoments[item.scene.id] ? '#FFFFFF' : 'muted'}}" /></button>
+                <view wx:elif="{{item.scene.location}}" class="scene__loc"><ui-icon name="pin" size="24" color="{{item.editorialFeatured && !pendingPlaceScenes[item.scene.id] && !deletedMoments[item.scene.id] ? '#FFFFFF' : 'muted'}}" /><text>{{item.scene.location}}</text></view>
               </view>
 
               <view class="scene__pulse">
-                <text
+                <view
                   class="scene__pulse-item scene__pulse-like {{item.scene.likedByMe ? 'is-on' : ''}}"
                   data-id="{{item.scene.id}}"
                   data-index="{{index}}"
+                  hover-class="u-press"
+                  aria-role="button"
+                  aria-pressed="{{item.likesUnknown ? undefined : !!item.scene.likedByMe}}"
+                  aria-busy="{{!!item.likeBusy}}"
+                  aria-disabled="{{!!item.likeBusy}}"
+                  aria-label="{{item.likeBusy ? '正在处理点赞状态' : item.likesUnknown ? (item.likeUnconfirmed ? '轻触核对点赞' : '重试读取点赞') : (item.scene.likedByMe ? '已点赞，取消点赞' : '未点赞，点赞') + '，' + (item.scene.likeCount || 0) + ' 个赞'}}"
                   catchtap="onToggleSceneLike">
-                  {{item.scene.likedByMe ? '♥' : '♡'}}<text wx:if="{{item.scene.likeCount > 0}}"> {{item.scene.likeCount}}</text>
-                </text>
-                <text class="scene__pulse-item">
-                  ◦<text wx:if="{{item.scene.commentCount > 0}}"> {{item.scene.commentCount}}</text> 评论
-                </text>
+                  <text wx:if="{{item.likesUnknown}}">{{item.likeUnconfirmed ? '…' : '重试'}}</text>
+                  <block wx:else>
+                    <view class="scene__heart {{item.likePop && item.scene.likedByMe ? 'anim-heart-pop' : ''}}" aria-hidden="true">
+                      <ui-icon name="{{item.scene.likedByMe ? 'heart-fill' : 'heart'}}" size="33" color="{{item.editorialFeatured && !pendingPlaceScenes[item.scene.id] && !deletedMoments[item.scene.id] ? (item.scene.likedByMe ? '#FF8273' : '#FFFFFF') : (item.scene.likedByMe ? 'accent' : 'muted')}}" />
+                    </view>
+                    <text wx:if="{{item.scene.likeCount > 0}}" class="scene__pulse-count">{{item.scene.likeCount}}</text>
+                  </block>
+                </view>
+                <view wx:if="{{item.scene.commentCount > 0 || item.scene.commentCount === null}}"
+                  class="scene__pulse-item scene__pulse-comments"
+                  data-id="{{item.scene.id}}"
+                  data-feed-scene-revision="{{feedActionRevision}}"
+                  aria-role="button"
+                  aria-label="{{item.scene.commentCount === null ? '查看详情，留言数暂未知' : '查看详情，' + item.scene.commentCount + ' 条留言'}}"
+                  hover-class="u-press"
+                  catchtap="onTapScene">
+                  <ui-icon name="comment" size="32" color="{{item.editorialFeatured && !pendingPlaceScenes[item.scene.id] && !deletedMoments[item.scene.id] ? '#FFFFFF' : 'muted'}}" /><text>{{item.scene.commentCount === null ? '…' : item.scene.commentCount + ' 条留言'}}</text>
+                </view>
               </view>
             </block>
           </view>
 
-          <view class="scene__sprocket scene__sprocket--r"></view>
         </view>
       </block>
 
-      <view class="load-more" wx:if="{{loadingMore}}">加载中…</view>
-      <view class="load-more load-more--hint" wx:elif="{{loadMoreError}}" hover-class="u-press" bindtap="onRetryMore">加载更多失败，点此重试</view>
-      <view class="load-more" wx:elif="{{!hasMore}}">故事暂时翻到这里</view>
-      <view class="load-more load-more--hint" wx:else>上拉加载更多</view>
-    </view>
-
-    <view wx:elif="{{bootState === 'checking' || bootState === 'redirecting' || (bootState === 'ready' && loading)}}" class="reel-skeleton">
-      <view class="sk-card" wx:for="{{[1,2,3]}}" wx:key="*this">
-        <view class="sk-row">
-          <view class="sk-line sk-line--head"></view>
-          <view class="sk-line sk-line--date"></view>
-        </view>
-        <view class="sk-thumb"></view>
-        <view class="sk-line"></view>
-        <view class="sk-line sk-line--short"></view>
+      <view class="load-more" wx:if="{{bootState === 'ready'}}">
+        <text wx:if="{{loading}}">{{pendingSearchKeyword ? '正在搜索…' : (submittedKeyword ? '正在更新…' : '正在刷新，当前显示上次加载的回忆')}}</text>
+        <text wx:elif="{{loadingMore}}">正在加载更多回忆…</text>
+        <block wx:elif="{{hasMore}}">
+          <text class="load-more__error" wx:if="{{loadMoreError}}">加载更多失败</text>
+          <button class="load-more__action" hover-class="u-press" data-action-revision="{{feedActionRevision}}" bindtap="onRetryMore">{{loadMoreError ? (submittedKeyword ? '继续加载「' + submittedKeyword + '」' : (draftKeyword ? '加载更多' : '重试加载更多')) : '加载更多'}}</button>
+        </block>
+        <text wx:elif="{{!hasMore && !loading && !loadingMore && !loadError && rows.length && !hasActiveFilters && !searchActive}}" class="timeline-signature">{{startDate ? '— 故事从 ' + startDate + ' 开始，未完待续 —' : '— 故事未完待续 —'}}</text>
+        <text wx:else>故事暂时翻到这里</text>
+        <scroll-view wx:if="{{skip > 20 && !loading && !loadingMore}}" class="timeline-month-links" scroll-x="{{true}}" enhanced show-scrollbar="{{false}}">
+          <view class="timeline-month-links__row">
+            <button class="load-more__top" hover-class="u-press"
+              data-action-revision="{{feedActionRevision}}" bindtap="onReturnToTimelineFilters">回到筛选 ↑</button>
+            <button wx:for="{{timelineMonths}}" wx:key="key" class="load-more__top"
+              hover-class="u-press" aria-label="跳到 {{item.label}}" data-month-row="{{item.key}}"
+              data-action-revision="{{feedActionRevision}}" bindtap="onJumpToTimelineMonth">{{item.label}}</button>
+          </view>
+        </scroll-view>
       </view>
     </view>
 
-    <view wx:elif="{{loadError}}" class="err-banner card-soft" hover-class="u-press" bindtap="onRetry">
+    <view wx:elif="{{loadError}}" class="err-banner card-soft" hover-class="u-press" data-retry-revision="{{feedRetryRevision}}" bindtap="onRetry">
       <text>{{loadError}}</text>
-      <text class="err-banner__retry">点此重试</text>
+      <text class="err-banner__retry">{{bootState === 'ready' && submittedKeyword ? '重试「' + submittedKeyword + '」' : (bootState === 'ready' && draftKeyword ? '重试' : '点此重试')}}</text>
     </view>
 
     <view wx:elif="{{bootState === 'ready' && feedLoaded}}" class="empty-stage">
-      <text class="key">{{searchActive ? '没搜到' : '还没有回忆'}}</text>
-      <text wx:if="{{!searchActive}}">写下第一段回忆吧</text>
-      <view wx:if="{{!searchActive}}" style="margin-top:40rpx; display:flex; justify-content:center;">
-        <view class="sticker-send" hover-class="u-press" bindtap="onTapCompose">记一条</view>
-      </view>
+      <block wx:if="{{hasActiveFilters}}">
+        <empty-state illustration="polaroid" title="没有符合条件的回忆" />
+        <view class="context-filter" wx:if="{{locationName || locationKey}}">
+          <text>{{contextLabel || locationName || '当前地点'}}</text>
+          <button class="search-bar__clear" hover-class="u-press" aria-label="清除地点" data-action-revision="{{feedActionRevision}}" bindtap="onClearContext">清除地点 ×</button>
+        </view>
+        <view class="context-filter month-filter" wx:if="{{dateDay || dateYear}}">
+          <text>{{dateDay ? '日期 · ' + dateDay : (dateMonth ? '月份 · ' + dateYear + ' 年 ' + dateMonth + ' 月' : '年份 · ' + dateYear + ' 年')}}</text>
+          <button wx:if="{{!canReturnToRecapAlbum || submittedKeyword || locationKey || locationName || mediaFilter || authorFilter || (canReturnToCollections && filterTag)}}" class="month-filter__clear" hover-class="u-press" aria-label="{{dateDay ? '清除日期' : (dateMonth ? '清除月份' : '清除年份')}}"
+            data-picker-revision="{{placeMonthPickerRevision}}" bindtap="onClearPlaceMonth">{{dateDay ? '清除日期 ×' : (dateMonth ? '清除月份 ×' : '清除年份 ×')}}</button>
+          <button wx:else class="month-filter__clear" hover-class="u-press" aria-label="清除月份"
+            data-action-revision="{{feedActionRevision}}" bindtap="onClearContext">清除月份 ×</button>
+        </view>
+        <view class="context-filter" wx:if="{{filterTagLabel}}">
+          <text>标签 · {{filterTagLabel}}</text>
+          <button class="search-bar__clear" hover-class="u-press" aria-label="清除标签" data-key="" data-action-revision="{{feedActionRevision}}" bindtap="onPickFilter">清除标签 ×</button>
+        </view>
+        <view class="context-filter" wx:if="{{submittedKeyword}}">
+          <text>关键词 · {{submittedKeyword}}</text>
+          <button class="search-bar__clear" hover-class="u-press" aria-label="清除已提交的关键词"
+            data-action-revision="{{feedActionRevision}}" data-preserve-draft="{{true}}" bindtap="onClearSearch">清除关键词 ×</button>
+        </view>
+        <view wx:if="{{submittedKeyword && draftKeyword === submittedKeyword && emptyPlaceChoices.length && !loading && !loadError && !hasMore && total === 0}}" class="empty-places">
+          <button wx:for="{{emptyPlaceChoices}}" wx:if="{{index < (emptyPlaceLimit || 3)}}" wx:key="rowKey" class="empty-places__choice" data-keyword="{{submittedKeyword}}" data-row-key="{{item.rowKey}}"
+            data-action-revision="{{feedActionRevision}}" bindtap="onOpenEmptyPlace" hover-class="u-press">
+            <text>去看「{{item.name}}」的回忆 ›</text><text wx:if="{{item.address && item.address !== item.name}}" class="collection-note">{{item.address}}</text>
+          </button>
+          <button wx:if="{{emptyPlaceChoices.length > (emptyPlaceLimit || 3)}}" class="search-bar__clear" hover-class="u-press"
+            data-action-revision="{{feedActionRevision}}" data-keyword="{{submittedKeyword}}" bindtap="onShowMoreEmptyPlaces">更多匹配地点</button>
+        </view>
+        <text wx:if="{{submittedKeyword && suggestSingleSearchWord && !loading && !loadError}}" class="empty-stage__search-hint">试试只搜其中一个词。</text>
+        <button wx:if="{{submittedKeyword && !loading && !loadError}}" class="empty-stage__edit-search" hover-class="u-press"
+          data-action-revision="{{feedActionRevision}}" bindtap="onEditEmptySearch">修改关键词 ↑</button>
+        <block wx:if="{{total === 0 && !loadingMore && searchRelaxation}}">
+          <button wx:if="{{submittedKeyword && authorFilter && mediaFilter}}" class="empty-stage__relax-search" hover-class="u-press"
+            data-empty-filter="author-media" data-action-revision="{{feedActionRevision}}" bindtap="onRelaxEmptySearch">不限作者和媒体</button>
+          <view class="context-filter" wx:if="{{authorFilter}}">
+            <text>作者 · {{authorFilterLabels[authorFilter]}}</text>
+            <button class="search-bar__clear" hover-class="u-press" aria-label="不限作者，清除{{authorFilterLabels[authorFilter]}}筛选"
+              data-empty-filter="author" data-action-revision="{{feedActionRevision}}" bindtap="onRelaxEmptySearch">不限作者</button>
+          </view>
+          <view class="context-filter" wx:if="{{mediaFilter}}">
+            <text>媒体 · {{mediaFilterLabels[mediaFilter]}}</text>
+            <button class="search-bar__clear" hover-class="u-press" aria-label="{{mediaFilter === 'image' ? '取消只看照片' : '不限媒体，清除' + mediaFilterLabels[mediaFilter] + '筛选'}}"
+              data-empty-filter="media" data-action-revision="{{feedActionRevision}}" bindtap="onRelaxEmptySearch">{{mediaFilter === 'image' ? '取消只看照片' : '不限媒体'}}</button>
+          </view>
+          <button wx:if="{{!authorFilter && !mediaFilter && searchRelaxation !== '不限时间' && searchRelaxation !== '不限地点'}}" class="empty-stage__relax-search" hover-class="u-press" data-action-revision="{{feedActionRevision}}" bindtap="onRelaxEmptySearch">{{searchRelaxation}}</button>
+        </block>
+        <button class="empty-stage__clear-filters {{searchRelaxation || (dateYear && dateMonth) ? 'empty-stage__clear-filters--secondary' : ''}}" hover-class="u-press" data-action-revision="{{feedActionRevision}}" bindtap="onClearAllFilters">查看全部回忆</button>
+      </block>
+      <block wx:else>
+        <empty-state illustration="polaroid" title="还没有回忆" subtitle="写下第一段回忆吧"
+          action-text="记一条" bind:action="onTapCompose" />
+      </block>
     </view>
 
-    <view class="fab" hover-class="u-press" bindtap="onTapCompose" wx:if="{{bootState === 'ready' && !empty && !searchActive}}">
-      <view class="fab-sticker">+</view>
-    </view>
   </block>
 
   <view class="map-panel" wx:if="{{bootState === 'ready' && viewMode === 'map'}}">
-    <view wx:if="{{secondaryLoading && mapEmpty}}" class="load-more">加载足迹…</view>
+    <view class="map-panel__intro">
+      <view class="map-panel__intro-row">
+        <text class="map-panel__title serif">我们的足迹</text>
+        <button class="place-all map-overview-action" hover-class="u-press"
+          data-place-entry-revision="{{placeEntryRevision}}" bindtap="onOpenFullFootprint">打开完整足迹 <ui-icon name="chevron-right" size="24" color="accent" /></button>
+      </view>
+      <text wx:if="{{!mapEmpty}}" class="map-panel__sub">每一个地点，都藏着一段只属于你们的时间。</text>
+    </view>
+    <view wx:if="{{secondaryLoading && mapEmpty}}" class="map-skeleton" aria-role="status">
+      <text class="moments-skeleton-status">加载足迹…</text>
+      <view class="map-panel__map-wrap card-soft" aria-hidden="{{true}}">
+        <view class="sk-map-frame skeleton-shimmer"></view>
+      </view>
+      <view class="map-story card-soft" aria-hidden="{{true}}">
+        <view class="map-story__media skeleton-shimmer"></view>
+        <view class="map-story__body">
+          <view class="sk-line sk-line--short skeleton-shimmer"></view>
+          <view class="sk-line skeleton-shimmer"></view>
+        </view>
+      </view>
+    </view>
     <view wx:elif="{{mapEmpty && !secondaryError}}" class="map-empty card-soft">
-      <view class="map-empty__seal">✦</view>
-      <text class="map-empty__title serif">故事还没走到地图上</text>
-      <text class="map-empty__sub">在写回忆时选一个地点，<br />这里就会亮起你们的第一站。</text>
+      <empty-state class="map-empty__illustration" illustration="map" title="故事还没走到地图上"
+        subtitle="写回忆时，点「选择地点」添加你们的第一站。"
+        action-text="记下第一站" bind:action="onTapCompose" />
     </view>
 
     <block wx:elif="{{!mapEmpty}}">
-      <view class="map-panel__intro">
-        <view class="map-panel__kicker"><text>✦</text><text>我们的足迹</text></view>
-        <text class="map-panel__title serif">我们的足迹</text>
-        <text class="map-panel__sub">每一个地点，都藏着一段只属于你们的时间。</text>
-      </view>
-
       <view class="map-panel__stats card-soft">
         <view class="map-panel__stat"><text>{{mapPlaceCount}}</text><text>个地点</text></view>
         <view class="map-panel__stat-divider"></view>
         <view class="map-panel__stat"><text>{{mapMemoryCount}}</text><text>段回忆</text></view>
-        <view class="map-panel__stat-divider"></view>
-        <view class="map-panel__stat"><text>{{mapCityCount}}</text><text>座城市</text></view>
+        <view wx:if="{{mapCityCount > 0}}" class="map-panel__stat-divider"></view>
+        <view wx:if="{{mapCityCount > 0}}" class="map-panel__stat"><text>{{mapCityCount}}</text><text>座城市</text></view>
       </view>
 
-      <view class="map-panel__map-wrap card-soft">
-        <footprint-map places="{{places}}" selected-id="{{selectedMapPlaceId}}" theme-id="{{themeId}}" bindselect="onSelectMapPlace" />
-        <view class="map-panel__stamp"><text>♥</text><text>一起走过</text></view>
+      <view class="map-panel__map-wrap card-soft anim-card-rise">
+        <footprint-map places="{{places}}" selected-id="{{selectedMapPlaceId}}" overview="{{mapOverview}}" theme-id="{{themeId}}" bindselect="onSelectMapPlace" />
+        <view class="map-panel__stamp"><ui-icon name="heart" size="24" color="accent" /><text>一起走过</text></view>
         <view class="map-panel__hint">点一点地图上的足迹</view>
       </view>
-
       <view class="map-place-section">
         <view class="map-place-section__head">
-          <view><text class="map-place-section__title">地点故事</text><text class="map-place-section__sub">从地图上选一站</text></view>
-          <text class="map-place-section__count">{{mapPlaceCount}} 站</text>
+          <view><text class="map-place-section__title">地点故事</text><text class="map-place-section__sub" aria-role="status">{{secondaryLoading ? '正在翻看足迹…' : '从地图或列表选一站'}}</text></view>
+          <button wx:if="{{!mapOverview}}" class="place-all map-overview-action" hover-class="u-press"
+            data-place-entry-revision="{{placeEntryRevision}}" data-map-overview-revision="{{mapOverviewRevision}}"
+            bindtap="onShowAllMapPlaces">查看全部地点</button>
+          <text wx:else class="map-place-section__count">{{mapPlaceCount}} 站</text>
         </view>
-        <scroll-view class="map-place-chips" scroll-x enhanced show-scrollbar="{{false}}">
+        <scroll-view class="map-place-chips" scroll-x enhanced show-scrollbar="{{false}}" scroll-into-view="{{selectedMapChipId}}">
           <view
             wx:for="{{places}}"
             wx:key="id"
+            id="embedded-place-{{index}}"
             class="map-place-chip {{selectedMapPlaceId === item.id ? 'is-on' : ''}}"
             data-id="{{item.id}}"
             hover-class="u-press"
             bindtap="onTapMapPlace">
-            <text class="map-place-chip__mark">♥</text>
-            <text class="map-place-chip__name">{{item.name}}</text>
+            <ui-icon name="pin" size="26" color="accent" />
+            <view class="map-place-chip__label">
+              <text class="map-place-chip__name">{{item.name}}</text>
+              <text wx:if="{{item.chipAddress}}" class="map-place-chip__address">{{item.chipAddress}}</text>
+            </view>
+            <text wx:if="{{item.latestMomentDate && item.latestMomentDate !== '0000-00-00'}}" class="map-place-chip__address">{{item.latestMomentDate}}</text>
             <text class="map-place-chip__count">{{item.momentCount}}</text>
           </view>
         </scroll-view>
 
-        <view wx:if="{{selectedMapPlace}}" class="map-story card-soft" hover-class="u-press" bindtap="onTapMapStory">
+        <view wx:if="{{selectedMapPlace}}" class="map-station-actions">
+          <button wx:if="{{!mapOverview}}" class="map-station-action map-visit-action" hover-class="u-press"
+            disabled="{{secondaryLoading || !!secondaryError}}" aria-label="记录在{{selectedMapPlace.name}}{{selectedMapPlace.chipAddress ? '，' + selectedMapPlace.chipAddress : ''}}的一次到访"
+            data-place-id="{{selectedMapPlace.id}}" data-place-entry-revision="{{placeEntryRevision}}" bindtap="onRecordMapVisit">记一次到访</button>
+          <button class="map-station-action map-station-link" hover-class="u-press"
+            aria-label="{{'查看' + selectedMapPlace.name + (selectedMapPlace.chipAddress ? '，' + selectedMapPlace.chipAddress : '') + '所有月份的回忆'}}" data-place-id="{{selectedMapPlace.id}}"
+            data-place-entry-revision="{{placeEntryRevision}}" bindtap="onOpenMapPlace">查看本站所有月份的回忆 <ui-icon name="chevron-right" size="24" color="accent" /></button>
+        </view>
+        <view wx:if="{{selectedMapPlace}}" class="map-story card-soft anim-card-rise" hover-class="u-press"
+          data-id="{{selectedMapPlace.latestMomentId || ''}}" data-place-id="{{selectedMapPlace.id}}"
+          data-place-entry-revision="{{placeEntryRevision}}"
+          bindtap="{{deletedMoments[selectedMapPlace.latestMomentId] ? '' : 'onTapMapStory'}}">
           <view class="map-story__media">
-            <image wx:if="{{selectedMapPlace.latestMomentCover}}" class="map-story__image" src="{{selectedMapPlace.latestMomentCover}}" mode="aspectFill" lazy-load />
+            <block wx:if="{{mapCoverUrl && !mapCoverFailed}}">
+              <image wx:for="{{[mapCoverAttempt]}}" wx:key="*this" class="map-story__image"
+                src="{{mapCoverUrl}}" data-cover-attempt="{{item}}" binderror="onMapCoverError" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" />
+            </block>
             <view wx:else class="map-story__placeholder">
-              <text>{{selectedMapPlace.latestMomentHasVideo ? '▶' : '✦'}}</text>
-              <text>{{selectedMapPlace.latestMomentHasVideo ? '一段视频回忆' : '这一站，留下过回忆'}}</text>
+              <ui-icon name="{{selectedMapPlace.latestMomentHasVideo ? 'play' : 'photo'}}" size="40" color="accent" aria-hidden="{{true}}" />
+              <text wx:if="{{mapCoverFailed}}" class="map-story__retry" aria-role="button" aria-label="封面加载失败，重试加载封面" data-cover-attempt="{{mapCoverAttempt}}" catchtap="onRetryMapCover">封面加载失败 · 重试</text>
+              <text wx:else>{{selectedMapPlace.latestMomentHasVideo ? '一段视频回忆' : '这一站，留下过回忆'}}</text>
             </view>
             <view wx:if="{{selectedMapPlace.latestMomentHasVideo}}" class="map-story__tag">视频</view>
           </view>
           <view class="map-story__body">
             <view class="map-story__title-row">
-              <text class="map-story__title">{{selectedMapPlace.name}}</text>
+              <view class="map-story__title"><ui-icon name="pin" size="32" color="accent" /><text>{{selectedMapPlace.name}}</text></view>
               <text class="map-story__total">{{selectedMapPlace.momentCount}} 条回忆</text>
             </view>
-            <text wx:if="{{selectedMapPlace.address}}" class="map-story__address">{{selectedMapPlace.address}}</text>
-            <text class="map-story__content">{{selectedMapPlace.latestMomentContent || (selectedMapPlace.latestMomentHasVideo ? '一段视频，等你回看。' : '这一站，也被你们好好记住了。')}}</text>
+            <text wx:if="{{selectedMapPlace.chipAddress || selectedMapPlace.address}}" class="map-story__address">{{selectedMapPlace.chipAddress || selectedMapPlace.address}}</text>
+            <text wx:if="{{selectedMapPlace.address && selectedMapPlace.chipAddress && selectedMapPlace.chipAddress !== selectedMapPlace.address}}" class="map-story__address">{{selectedMapPlace.address}}</text>
+            <text wx:if="{{mapStoryState === 'loading'}}" aria-role="status">正在查找本站回忆…</text>
+            <button wx:elif="{{mapStoryState === 'failed'}}" class="btn-action btn-action--ghost"
+              data-story-retry-revision="{{mapStoryRetryRevision}}" catchtap="onRetryMapStory">暂时无法找到最近回忆 · 重试</button>
+            <text class="map-story__content">{{selectedMapPlace.latestMomentContent ? selectedMapPlace.latestMomentContent : (selectedMapPlace.latestMomentHasVideo ? '一段视频，等你回看。' : '这一站，也被你们好好记住了。')}}</text>
             <view class="map-story__foot">
               <text>{{selectedMapPlace.latestMomentDate ? '最近记录 · ' + selectedMapPlace.latestMomentDate : '最近留下的回忆'}}</text>
-              <text wx:if="{{selectedMapPlace.latestMomentId}}" class="map-story__open">打开回忆 →</text>
+              <text wx:if="{{deletedMoments[selectedMapPlace.latestMomentId]}}" class="map-story__open" aria-role="status">{{secondaryError ? '这条回忆已删除，请重试刷新' : '这条回忆已删除，正在刷新'}}</text>
+              <view wx:elif="{{selectedMapPlace.latestMomentId}}" class="map-story__open">打开回忆 <ui-icon name="chevron-right" size="24" color="accent" /></view>
+              <view wx:else class="map-story__open">查看地点合辑 <ui-icon name="chevron-right" size="24" color="accent" /></view>
             </view>
           </view>
         </view>
       </view>
 
-      <view class="place-all" bindtap="onOpenMapPlace">查看这一站的全部回忆 →</view>
-      <view class="map-cities" wx:if="{{cities.length}}">
+      <view wx:if="{{selectedMapPlace && !mapOverview}}" class="map-station-links">
+        <button class="map-station-action map-station-link" hover-class="u-press"
+          data-place-id="{{selectedMapPlace.id}}" data-place-entry-revision="{{placeEntryRevision}}"
+          bindtap="onOpenFullFootprint">在完整足迹看本站 <ui-icon name="chevron-right" size="24" color="accent" /></button>
+      </view>
+      <view class="map-cities" wx:if="{{cities.length || unknownCityMomentCount}}">
         <view class="map-cities__head"><text class="map-cities__title">城市小记</text><text>你们的故事正在变多</text></view>
-        <scroll-view class="map-cities__list" scroll-x enhanced show-scrollbar="{{false}}">
+        <text wx:if="{{unknownCityMomentCount}}" class="map-city-unknown">{{unknownCityMomentCount}} 段回忆的城市未识别</text>
+        <scroll-view wx:if="{{cities.length}}" class="map-cities__list" scroll-x enhanced show-scrollbar="{{false}}">
           <view class="map-cities__chip" wx:for="{{cities}}" wx:key="name"><text>{{item.name}}</text><text> {{item.count}} 次</text></view>
         </scroll-view>
       </view>
@@ -335,126 +895,253 @@
   </view>
 
   <view class="collections-panel" wx:if="{{bootState === 'ready' && viewMode === 'collections'}}">
-    <view wx:if="{{secondaryLoading}}" class="load-more">加载合辑…</view>
-    <view class="collections-hero card-soft">
-      <view class="collections-hero__copy">
-        <text class="collections-hero__eyebrow">整理你们的故事</text>
-        <text class="collections-hero__title">把回忆放进喜欢的主题</text>
-        <text class="collections-hero__sub">按标签或地点，回到某一种心情。</text>
+    <view wx:if="{{secondaryLoading && (hasCollectionsSnapshot || collections.tags.length || collections.places.length)}}" class="load-more" aria-role="status">{{collections.tags.length || collections.places.length ? '正在更新合辑，当前显示上次加载的内容' : '正在更新合辑…'}}</view>
+    <view class="collection-masthead">
+      <view wx:if="{{hasCollectionsSnapshot}}" class="timeline-filter-group collection-category" aria-role="group" aria-label="合辑分类">
+        <button class="seg-sticker seg-sticker--chip {{collectionSection === 'tags' ? 'is-on' : ''}}"
+          aria-pressed="{{collectionSection === 'tags'}}" data-collection-section="tags"
+          data-place-entry-revision="{{placeEntryRevision}}" bindtap="onPickCollectionSection" hover-class="u-press"><text class="collection-category__label">按主题</text></button>
+        <button class="seg-sticker seg-sticker--chip {{collectionSection === 'places' ? 'is-on' : ''}}"
+          aria-pressed="{{collectionSection === 'places'}}" data-collection-section="places"
+          data-place-entry-revision="{{placeEntryRevision}}" bindtap="onPickCollectionSection" hover-class="u-press"><text class="collection-category__label">按地点</text></button>
       </view>
-      <view class="collections-hero__stamp">
-        <text class="collections-hero__stamp-number">{{collections.tags.length}}</text>
-        <text class="collections-hero__stamp-label">个主题</text>
-      </view>
+      <view wx:if="{{hasCollectionsSnapshot}}" class="collection-masthead__label">{{collectionSection === 'tags' ? collectionTagTotal + ' 篇归档' : collections.places.length + ' 处足迹'}}</view>
     </view>
-
-    <view class="collection-section-head">
-      <view class="collection-section-head__copy">
-        <text class="collection-section-head__title">主题合辑</text>
-        <text class="collection-section-head__sub">每一种标签，都是一种语气</text>
-      </view>
-      <text class="collection-section-head__count">{{collectionTagTotal}} 条</text>
+    <view wx:if="{{collectionReelFeature && !collectionTagQuery && !collectionPlaceQuery}}" class="collection-reel-entry">
+      <text class="collection-reel-entry__title">{{collectionReelFeature.title}}</text>
+      <button class="chapter-reel-action" disabled="{{reelLoading}}" hover-class="u-press"
+        data-cover-id="{{collectionReelFeature.coverId}}" data-revision="{{placeEntryRevision}}" bindtap="onOpenMemoryReel">
+        <ui-icon name="play" size="22" color="accent" aria-hidden="{{true}}" />{{reelLoading ? '准备影像…' : '放映这一章'}}
+      </button>
     </view>
-    <view class="coll-grid" wx:if="{{collections.tags.length}}">
-      <view
-        class="coll-card coll-card--{{item.tone}}"
-        wx:for="{{collections.tags}}"
-        wx:key="key"
-        data-key="{{item.key}}"
-        hover-class="u-press"
-        bindtap="onTapCollectionTag">
-        <view class="coll-card__top">
-          <view class="coll-card__icon">{{item.icon}}</view>
-          <view class="coll-card__copy">
-            <text class="coll-card__label">{{item.label}}</text>
-            <text class="coll-card__count">{{item.count}} 条回忆</text>
-          </view>
-          <text class="coll-card__arrow">↗</text>
+    <button class="curated-link" hover-class="u-press" bindtap="onOpenCuratedCollections" aria-label="一起编的合辑">
+      <view class="curated-link__book" aria-hidden="{{true}}"><ui-icon name="book" size="34" color="accent" /></view>
+      <view class="curated-link__copy">
+        <text class="curated-link__title">一起编的合辑</text>
+        <text class="curated-link__subtitle">把喜欢的片段，编成你们的专题画册</text>
+      </view>
+      <ui-icon name="chevron-right" size="26" color="muted" />
+    </button>
+    <view wx:if="{{secondaryLoading && !hasCollectionsSnapshot && !collections.tags.length && !collections.places.length}}"
+      class="coll-grid coll-skeleton" aria-role="status">
+      <text class="moments-skeleton-status">加载合辑…</text>
+      <view class="coll-card" wx:for="{{[1,2,3,4]}}" wx:key="*this" aria-hidden="{{true}}">
+        <view class="coll-card__cover skeleton-shimmer"></view>
+        <view class="collection-row__copy">
+          <view class="sk-line sk-line--short skeleton-shimmer"></view>
+          <view class="sk-line sk-line--date skeleton-shimmer"></view>
         </view>
-        <view class="coll-card__bar"><view class="coll-card__bar-fill" style="width: {{item.percent}}%;"></view></view>
-        <text class="coll-card__hint">打开这组回忆</text>
       </view>
     </view>
-    <view wx:else class="collection-empty card-soft">
-      <text class="collection-empty__icon">✦</text>
-      <text class="collection-empty__title">还没有主题合辑</text>
-      <text class="collection-empty__sub">给回忆加一个标签，它们就会在这里聚起来。</text>
-    </view>
-
-    <view class="collection-section-head collection-section-head--places">
-      <view class="collection-section-head__copy">
-        <text class="collection-section-head__title">地点合辑</text>
-        <text class="collection-section-head__sub">那些一起抵达过的地方</text>
+    <block wx:elif="{{collectionSection === 'tags'}}">
+      <view wx:if="{{collections.tags.length > 5 || collectionTagQuery}}" id="collection-tag-search" class="collection-place-search collection-tag-search">
+        <input class="collection-place-search__input collection-tag-search__input" type="text" value="{{collectionTagQuery}}"
+          maxlength="100" confirm-type="search" cursor-spacing="24" placeholder="搜索主题" placeholder-class="collection-place-search__placeholder" aria-label="搜索主题"
+          data-place-entry-revision="{{placeEntryRevision}}" bindinput="onCollectionTagSearchInput" />
+        <button wx:if="{{collectionTagQuery}}" class="collection-place-search__clear collection-tag-search__clear" hover-class="u-press"
+          aria-label="清空主题搜索" data-place-entry-revision="{{placeEntryRevision}}" data-tag-query-revision="{{collectionTagQueryRevision}}"
+          bindtap="onClearCollectionTagSearch">清空</button>
       </view>
-      <text class="collection-section-head__count">{{collectionPlaceTotal}} 条</text>
-    </view>
-    <view class="place-list" wx:if="{{collections.places.length}}">
-      <view
-        class="place-row"
-        wx:for="{{collections.places}}"
-        wx:key="name"
-        data-name="{{item.name}}"
-        hover-class="u-press"
-        bindtap="onTapCollectionPlace">
-        <view class="place-row__rank">{{item.rank}}</view>
-        <view class="place-row__copy">
-          <view class="place-row__top">
-            <text class="place-row__name">{{item.name}}</text>
-            <text class="place-row__n">{{item.count}} 条</text>
-          </view>
-          <view class="place-row__bar"><view class="place-row__bar-fill" style="width: {{item.percent}}%;"></view></view>
+      <view wx:if="{{collectionTagMatches && !collectionTagMatches.length}}" class="collection-empty collection-empty--small card-soft collection-tag-no-match" aria-role="status">
+        <text class="collection-empty__title">没有匹配的主题</text>
+      </view>
+      <view wx:elif="{{collections.tags.length}}" class="coll-grid anim-card-rise">
+        <view wx:for="{{collectionTagMatches || collections.tags}}" wx:key="key" id="collection-tag-{{item.sourceIndex}}"
+          class="{{!collectionTagQuery && index === 0 && collections.tags.length % 2 === 1 ? 'coll-card coll-card--hero' : 'coll-card'}}">
+          <button class="coll-card__open" hover-class="u-press" bindtap="onTapCollectionTag" aria-label="{{'打开主题合辑：' + item.label}}"
+            data-key="{{item.key}}" data-collection-id="collection-tag-{{item.sourceIndex}}" data-place-entry-revision="{{placeEntryRevision}}"
+            data-tag-query-revision="{{collectionTagQueryRevision}}">
+            <view class="coll-card__cover coll-card__cover--{{item.tone || 'default'}}">
+              <view class="coll-card__jacket" aria-hidden="{{true}}">
+                <view class="coll-card__imprint">
+                  <text>{{item.enLabel || 'ARCHIVE'}}</text><ui-icon name="{{item.icon || 'book'}}" size="26" color="accent" />
+                </view>
+                <text wx:if="{{item.fallbackExcerpt && !(!collectionTagQuery && index === 0 && collections.tags.length % 2 === 1)}}" class="coll-card__jacket-quote">{{item.fallbackExcerpt}}</text>
+                <view wx:else class="coll-card__ornament"><ui-icon name="sparkles" size="28" color="accent" /></view>
+              </view>
+              <collection-cover wx:if="{{item.coverId && item.coverHasPhoto}}" class="collection-row__photo" source-id="{{item.coverId}}" version="{{collectionCoverVersion}}" photo="{{true}}" fill="{{true}}" hide-excerpt="{{true}}" />
+              <view wx:elif="{{!item.coverId && item.fallbackCover && !item.fallbackCoverFailed}}" class="coll-card__fallback">
+                <image class="coll-card__fallback-img" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" src="{{item.fallbackCover}}"
+                  data-section="tags" data-source-index="{{item.sourceIndex}}" data-src="{{item.fallbackCover}}"
+                  data-revision="{{placeEntryRevision}}" binderror="onCollectionFallbackError" />
+              </view>
+            </view>
+            <view class="collection-row__copy">
+              <text class="coll-card__issue" aria-hidden="{{true}}">ISSUE · {{item.enLabel || 'ARCHIVE'}}</text>
+              <text class="coll-card__label">{{item.label}}</text>
+              <text wx:if="{{item.fallbackExcerpt && !(item.coverId && !item.coverHasPhoto)}}" class="coll-card__summary">{{item.fallbackExcerpt}}</text>
+              <collection-cover wx:if="{{item.coverId && !item.coverHasPhoto}}" source-id="{{item.coverId}}" version="{{collectionCoverVersion}}" compact="{{true}}" />
+              <view class="coll-card__foot">
+                <text class="collection-meta">{{item.count}} 条回忆<block wx:if="{{item.fallbackDate || (item.latestDate && item.latestDate !== '0000-00-00')}}"><text class="coll-card__date"> · {{item.fallbackDate || item.latestDate}}</text></block></text>
+                <ui-icon name="chevron-right" size="26" color="muted" />
+              </view>
+            </view>
+          </button>
         </view>
-        <text class="place-row__arrow">→</text>
       </view>
-    </view>
-    <view wx:else class="collection-empty collection-empty--small card-soft">
-      <text class="collection-empty__title">还没有地点合辑</text>
-      <text class="collection-empty__sub">写回忆时选一个地点，这里会自动整理。</text>
-    </view>
+      <view wx:elif="{{hasCollectionsSnapshot && !secondaryLoading && !secondaryError}}" class="collection-empty card-soft">
+        <empty-state illustration="book" title="还没有主题合辑" subtitle="给回忆加一个标签，它们就会在这里聚起来。" />
+      </view>
+    </block>
+    <block wx:else>
+      <view wx:if="{{collections.places.length || collectionPlaceQuery}}" id="collection-place-search" class="collection-place-search">
+        <input class="collection-place-search__input" type="text" value="{{collectionPlaceQuery}}"
+          maxlength="100" confirm-type="search" cursor-spacing="24" placeholder="搜索地点或地址" placeholder-class="collection-place-search__placeholder" aria-label="搜索地点或地址"
+          data-place-entry-revision="{{placeEntryRevision}}" bindinput="onCollectionPlaceSearchInput" />
+        <button wx:if="{{collectionPlaceQuery}}" class="collection-place-search__clear" hover-class="u-press"
+          aria-label="清空地点搜索" data-place-entry-revision="{{placeEntryRevision}}" data-place-query-revision="{{collectionPlaceQueryRevision || 0}}"
+          bindtap="onClearCollectionPlaceSearch">清空</button>
+      </view>
+      <view wx:if="{{collectionPlaceMatches && !collectionPlaceMatches.length}}" class="collection-empty collection-empty--small card-soft collection-place-no-match" aria-role="status">
+        <text class="collection-empty__title">没有匹配的地点</text>
+        <text class="collection-empty__sub">试试地点名称或地址的一部分。</text>
+      </view>
+      <view wx:elif="{{collections.places.length}}" class="place-list anim-card-rise">
+        <view wx:for="{{collectionPlaceMatches || collections.places}}" wx:key="rowKey" class="place-row" id="collection-place-{{item.rank - 1}}">
+          <button class="place-row__open" hover-class="u-press" bindtap="onTapCollectionPlace" aria-label="{{'打开地点合辑：' + item.name + (item.address ? '，' + item.address : '')}}"
+            data-name="{{item.sourceName}}" data-label="{{item.name}}" data-location-key="{{item.key || ''}}" data-collection-id="collection-place-{{item.rank - 1}}"
+            data-place-entry-revision="{{placeEntryRevision}}" data-place-query-revision="{{collectionPlaceQueryRevision || 0}}">
+            <view class="place-row__pin" aria-hidden="{{true}}"><ui-icon name="pin" size="32" color="accent" /></view>
+            <view class="collection-row__copy">
+              <text class="place-row__name">{{item.name}}</text>
+              <text wx:if="{{item.address}}" class="place-row__address">{{item.address}}</text>
+              <text class="collection-meta">{{item.count}} 条回忆{{item.fallbackDate ? ' · ' + item.fallbackDate : (item.latestDate && item.latestDate !== '0000-00-00' ? ' · ' + item.latestDate : '')}}</text>
+              <collection-cover wx:if="{{item.coverId && !item.coverHasPhoto}}" source-id="{{item.coverId}}" version="{{collectionCoverVersion}}" compact="{{true}}" />
+            </view>
+            <collection-cover wx:if="{{item.coverId && item.coverHasPhoto}}" class="collection-row__photo place-row__photo" source-id="{{item.coverId}}" version="{{collectionCoverVersion}}" photo="{{true}}" compact="{{true}}" fill="{{true}}" hide-excerpt="{{true}}" />
+            <image wx:elif="{{!item.coverId && item.fallbackCover && !item.fallbackCoverFailed}}" class="place-row__photo"
+              mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" src="{{item.fallbackCover}}" data-section="places" data-source-index="{{item.rank - 1}}"
+              data-src="{{item.fallbackCover}}" data-revision="{{placeEntryRevision}}" binderror="onCollectionFallbackError" />
+            <ui-icon name="chevron-right" size="26" color="muted" />
+          </button>
+        </view>
+      </view>
+      <view wx:elif="{{hasCollectionsSnapshot && !secondaryLoading && !secondaryError}}" class="collection-empty collection-empty--small card-soft">
+        <empty-state illustration="book" title="还没有地点合辑" subtitle="写回忆时选一个地点，这里会自动整理。" />
+      </view>
+      <button wx:if="{{collectionPlaceMatches ? collectionPlaceMatches.length > 6 : collections.places.length > 6}}" class="collection-section-jump" hover-class="u-press"
+        data-section="place-search" data-place-entry-revision="{{placeEntryRevision}}" bindtap="onJumpToCollectionSection">回到地点搜索</button>
+    </block>
   </view>
 
   <view class="recap-panel" wx:if="{{bootState === 'ready' && viewMode === 'recap'}}">
-    <picker mode="selector" range="{{recapYears}}" bindchange="onPickRecapYear">
-      <view class="recap-year">{{recapYear}} 年 ▾</view>
-    </picker>
-    <view class="recap-cover card-soft">
-      <view class="recap-cover__copy">
-        <text class="recap-cover__eyebrow">这一月的回忆</text>
-        <text class="recap-cover__title">把这个月，慢慢看一遍</text>
-        <text class="recap-cover__sub">{{recapYear}} 年 {{recapMonth}} 月 · 你们留下的日子</text>
+    <view class="recap-album-nav" wx:if="{{recapAlbumMonths.length}}">
+      <button class="recap-album-nav__step" data-step="{{-1}}" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+        data-revision="{{recapControlRevision}}" disabled="{{recapAlbumIndex === 0}}"
+        bindtap="onStepRecapAlbum" aria-label="上一个月" hover-class="u-press"><ui-icon name="chevron-left" size="34" color="muted" /></button>
+      <picker class="recap-month-title" mode="date" fields="month" value="{{recapAlbumMonths[recapAlbumIndex].key}}" start="{{recapAlbumMonths[0].key}}" end="{{recapAlbumMonths[recapAlbumMonths.length - 1].key}}"
+        data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}" bindchange="onPickRecapMonthTitle" aria-label="选择年月">
+        <view class="recap-month-title__label"><text class="recap-album-nav__current serif">{{recapYear}} 年 {{recapMonth}} 月</text><ui-icon name="chevron-down" size="26" color="muted" /></view>
+      </picker>
+      <button class="recap-album-nav__step" data-step="{{1}}" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+        data-revision="{{recapControlRevision}}" disabled="{{recapAlbumIndex === recapAlbumMonths.length - 1}}"
+        bindtap="onStepRecapAlbum" aria-label="下一个月" hover-class="u-press"><ui-icon name="chevron-right" size="34" color="muted" /></button>
+    </view>
+    <view class="recap-toolbar" wx:if="{{recapAlbumMonths.length}}">
+      <button class="recap-details-toggle" aria-expanded="{{recapDetailsExpanded}}" hover-class="u-press"
+        data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}" bindtap="onToggleRecapDetails"><ui-icon name="book" size="25" color="accent" />本月索引</button>
+      <button class="recap-compose-action" wx:if="{{recapCanCompose && !(recapStats && !recapStats.total && !recapDiaryDays.length && !recapTotalsChanged && !recapStatsFailed && (!recapPreviewFailed || recapAlbumCovers[recapAlbumMonths[recapAlbumIndex].key].total === 0) && !recapLoading && !secondaryError)}}" hover-class="u-press"
+        data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-recap-revision="{{recapControlRevision}}" bindtap="onTapRecapCompose"><ui-icon name="edit" size="25" color="accent" />补记本月</button>
+      <button class="recap-postcard-action" wx:if="{{recapAlbumCovers[recapAlbumMonths[recapAlbumIndex].key].total || recapAlbumCovers[recapAlbumMonths[recapAlbumIndex].key].excerpt || recapAlbumCovers[recapAlbumMonths[recapAlbumIndex].key].memory}}"
+        hover-class="u-press" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+        data-revision="{{recapControlRevision}}" bindtap="onOpenRecapPostcard"><ui-icon name="photo" size="25" color="accent" />存月刊卡</button>
+    </view>
+    <view wx:if="{{recapLoading && !recapStats && !recapMemories.length}}" class="recap-skeleton" aria-role="status">
+      <text class="moments-skeleton-status">正在翻看这一页…</text>
+      <view class="recap-album sk-recap-cover" aria-hidden="{{true}}">
+        <view class="sk-recap-cover__photo skeleton-shimmer"></view>
+        <view class="sk-line sk-line--short skeleton-shimmer"></view>
+        <view class="sk-line sk-line--date skeleton-shimmer"></view>
       </view>
-      <view class="recap-cover__stamp">
-        <text class="recap-cover__number" wx:if="{{recapStats}}">{{recapStats.total}}</text>
-        <text class="recap-cover__number" wx:else>—</text>
-        <text class="recap-cover__label">条回忆</text>
+      <view class="recap-diary-day" wx:for="{{[1,2]}}" wx:key="*this" aria-hidden="{{true}}">
+        <view class="sk-line sk-line--date skeleton-shimmer"></view>
+        <view class="sk-line skeleton-shimmer"></view>
       </view>
     </view>
-
-    <view class="collection-section-head recap-section-head">
-      <view class="collection-section-head__copy">
-        <text class="collection-section-head__title">选择月份</text>
-        <text class="collection-section-head__sub">看看哪一段日子最想回去</text>
-      </view>
-      <text class="collection-section-head__count">{{recapMonth}} 月</text>
+    <swiper class="recap-album anim-card-rise {{recapAlbumCovers[recapAlbumMonths[recapAlbumIndex].key].memory ? 'recap-album--picture' : 'recap-album--writing'}}" wx:if="{{recapAlbumMonths.length}}"
+      hidden="{{(recapLoading && !recapStats && !recapMemories.length) || (recapAlbumCovers[recapAlbumMonths[recapAlbumIndex].key].total === 0 && !recapStatsFailed && !recapPreviewFailed && !recapTotalsChanged)}}" current="{{recapAlbumIndex}}"
+      wx:for="{{[recapSwiperRevision]}}" wx:for-item="swiperRevision" wx:key="*this" data-revision="{{swiperRevision}}"
+      vertical="{{false}}" duration="260" skip-hidden-item-layout="{{true}}" bindchange="onRecapAlbumChange">
+      <swiper-item wx:for="{{recapAlbumMonths}}" wx:key="key" item-id="{{item.key}}">
+        <button wx:if="{{recapAlbumCovers[item.key]}}" class="recap-cover card-soft {{recapAlbumCovers[item.key].total === 0 ? 'recap-cover--quiet' : ''}} {{recapAlbumCovers[item.key].memory ? 'recap-cover--photo' : ''}}"
+          disabled="{{index !== recapAlbumIndex || (recapAlbumCovers[item.key].total === 0 && !recapStatsFailed && !recapPreviewFailed && !recapTotalsChanged)}}"
+          aria-hidden="{{index !== recapAlbumIndex}}" aria-label="{{'查看 ' + item.year + ' 年 ' + item.month + ' 月全部回忆'}}"
+          data-key="{{item.key}}" data-revision="{{recapControlRevision}}" bindtap="onTapRecapCover" hover-class="u-press">
+          <text class="recap-cover__issue" aria-hidden="{{true}}">{{item.recapIssueLabel}}</text>
+          <block wx:if="{{recapAlbumCovers[item.key].memory}}">
+            <thumbnail-image wx:for="{{[recapAlbumCovers[item.key].imageAttempt]}}" wx:for-item="attempt" wx:key="*this" class="recap-cover__image"
+              src="{{recapAlbumCovers[item.key].memory.coverUrl}}" stored="{{recapAlbumCovers[item.key].memory.storedPreviews[recapAlbumCovers[item.key].memory.coverUrl]}}" original="{{recapAlbumCovers[item.key].memory.previewOriginals[recapAlbumCovers[item.key].memory.coverUrl]}}" data-src="{{recapAlbumCovers[item.key].memory.coverUrl}}"
+              data-year="{{item.year}}" data-month="{{item.month}}" data-surface="recapAlbum"
+              data-cover-attempt="{{attempt}}" binderror="onPreviewError" max-edge="{{720}}" />
+          </block>
+          <view class="recap-cover__copy">
+            <text wx:if="{{recapAlbumCovers[item.key].date}}" class="recap-cover__date">{{recapAlbumCovers[item.key].date}}</text>
+            <text class="recap-cover__title serif">{{recapAlbumCovers[item.key].excerpt || (recapAlbumCovers[item.key].memory ? '当月影像' : item.month + ' 月的回忆')}}</text>
+            <text wx:if="{{!recapAlbumCovers[item.key].excerpt}}" class="recap-cover__sub">{{recapAlbumCovers[item.key].total === 0 && (index !== recapAlbumIndex || (!recapStatsFailed && !recapPreviewFailed && !recapTotalsChanged)) ? '本月没有回忆' : '查看当月回忆 →'}}</text>
+          </view>
+          <view class="recap-cover__stamp" wx:if="{{recapAlbumCovers[item.key].total >= 0}}">
+            <text class="recap-cover__number">{{recapAlbumCovers[item.key].total}}</text>
+            <text class="recap-cover__label">条回忆</text>
+          </view>
+        </button>
+        <view wx:else class="recap-history-empty">{{item.year}} 年 {{item.month}} 月</view>
+        <button wx:if="{{index === recapAlbumIndex && recapHasReel && recapAlbumCovers[item.key]}}"
+          class="chapter-reel-action recap-reel-action {{recapAlbumCovers[item.key].memory ? 'recap-reel-action--on-photo' : ''}}"
+          disabled="{{reelLoading}}" hover-class="u-press" data-month-key="{{item.key}}" data-revision="{{recapControlRevision}}" catchtap="onOpenMemoryReel">
+          <ui-icon name="play" size="22" color="accent" aria-hidden="{{true}}" />{{reelLoading ? '准备影像…' : '放映这一章'}}
+        </button>
+      </swiper-item>
+    </swiper>
+    <view wx:if="{{secondaryError}}" class="err-banner" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+      data-recap-revision="{{recapControlRevision}}" data-retry-revision="{{recapRetryRevision}}" bindtap="onRetrySecondary">
+      <text>{{secondaryError}}</text>
+      <text wx:if="{{recapLoading}}" aria-role="status">{{recapStatsLoading ? '正在重试统计…' : '正在重试预览…'}}</text>
+      <button wx:if="{{recapStatsFailed || recapTotalsChanged || recapSameDayNeedsStats}}" class="recap-same-day__retry" disabled="{{recapLoading}}"
+        data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-recap-revision="{{recapControlRevision}}" data-retry-revision="{{recapRetryRevision}}"
+        data-part="stats" catchtap="onRetryRecapPart">重试统计</button>
+      <button wx:if="{{recapPreviewFailed || recapTotalsChanged}}" class="recap-same-day__retry" disabled="{{recapLoading}}"
+        data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-recap-revision="{{recapControlRevision}}" data-retry-revision="{{recapRetryRevision}}"
+        data-part="preview" catchtap="onRetryRecapPart">重试预览</button>
     </view>
-    <scroll-view class="recap-months" scroll-x enhanced show-scrollbar="{{false}}">
-      <view
-        class="recap-month {{recapMonth === item ? 'is-on' : ''}}"
-        wx:for="{{recapMonths}}"
-        wx:key="*this"
-        data-month="{{item}}"
-        bindtap="onRecapMonthTap">
-        <text class="recap-month__number">{{item}}</text>
-        <text class="recap-month__label">月</text>
+    <view class="load-more" wx:elif="{{recapLoading && (recapStats || (recapMemoriesFromCache && recapMemories.length))}}" aria-role="status">正在翻看这一月…</view>
+    <view class="load-more" wx:elif="{{recapLoading && recapMemories.length}}">正在更新统计，已显示当月回忆</view>
+    <button wx:if="{{recapSavedMomentId && !recapLoading && !recapPreviewFailed && !deletedMoments[recapSavedMomentId]}}"
+      class="recap-preview-more" hover-class="u-press" data-id="{{recapSavedMomentId}}"
+      data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}"
+      bindtap="onOpenRecapSavedMemory">查看刚保存的回忆</button>
+    <button wx:if="{{recapYearsError}}" class="load-more__action" bindtap="onRetryRecapYears"
+      data-retry-revision="{{recapYearsRetryRevision}}" disabled="{{recapYearsRetrying}}"
+      hover-class="u-press">{{recapYearsRetrying ? '正在加载历史年份…' : '历史年份加载失败 · 重试'}}</button>
+    <view class="recap-same-day-status" wx:if="{{recapStats.sameDayStatus === 'incomplete' || recapSameDayLoading || (recapStats.sameDayConfirmed && (recapStats.sameDayStatus !== 'complete' || recapStatsLoading || recapStatsFailed || recapTotalsChanged))}}">
+      <text class="recap-same-day__status" wx:if="{{recapSameDayNeedsStats && recapStats.sameDayStatus === 'incomplete'}}" aria-role="status">{{recapStatsLoading ? '正在更新统计…' : '请先重试统计，再更新同日回忆'}}</text>
+      <text class="recap-same-day__status" wx:elif="{{recapSameDayLoading}}" aria-role="status">正在更新同日回忆…</text>
+      <text class="recap-same-day__status" wx:elif="{{recapStats.sameDayStatus === 'incomplete'}}">同日回忆暂时无法更新</text>
+      <text class="recap-same-day__status" wx:if="{{recapStats.sameDayConfirmed && (recapStats.sameDayStatus !== 'complete' || recapSameDayLoading || recapStatsLoading || recapStatsFailed || recapTotalsChanged)}}">{{recapStats.sameDay.length ? '以下为上次结果' : '上次未找到同日回忆'}}</text>
+      <button class="recap-same-day__retry" wx:if="{{recapStats.sameDayStatus === 'incomplete' && !recapSameDayNeedsStats}}"
+        data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-recap-revision="{{recapControlRevision}}"
+        data-retry-revision="{{recapSameDayLoading || (recapLoading && (recapStatsLoading || !recapSameDayRetryWithPreview)) ? 0 : recapStats.sameDayRetryRevision}}"
+        bindtap="onRetryRecapSameDay" disabled="{{recapSameDayLoading || (recapLoading && (recapStatsLoading || !recapSameDayRetryWithPreview))}}" hover-class="u-press">
+        {{recapSameDayLoading ? '更新中…' : '重试同日回忆'}}
+      </button>
+    </view>
+    <text wx:if="{{recapPhotoOpening || recapPhotoPartial}}" class="recap-photo-hint" aria-role="status">{{recapPhotoOpening ? '正在获取原图…' : '上次有 ' + recapPhotoPartial + ' 张原图未加载，可重试。'}}</text>
+    <bottom-sheet wx:if="{{recapDetailsExpanded}}" visible="{{recapDetailsExpanded}}"
+      title="{{recapYear}} 年 {{recapMonth}} 月 · 索引" max-height="86vh"
+      data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}" bind:close="onToggleRecapDetails">
+      <scroll-view class="recap-details" scroll-y enhanced show-scrollbar="{{false}}" scroll-into-view="{{recapIndexTarget}}">
+        <view class="recap-details__content">
+      <view class="recap-section-links" wx:if="{{recapStats.recordedDays.length || (recapStats.total || recapMemories.length || recapStatsFailed || recapPreviewFailed || recapTotalsChanged)}}">
+        <button wx:if="{{recapStats.recordedDays.length}}" class="recap-photo-browse" hover-class="u-press" data-section="recorded-days"
+          data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}" bindtap="onJumpToRecapSection">按日期找</button>
+        <button wx:if="{{recapDiaryDays.length}}" class="recap-photo-browse place-all" hover-class="u-press"
+          data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}" bindtap="onOpenRecap">查看当月全部回忆 →</button>
+        <button class="recap-photo-browse" hover-class="u-press" data-section="month-picker"
+          data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}" bindtap="onJumpToRecapSection">选择月份</button>
       </view>
-    </scroll-view>
-
-    <view class="load-more" wx:if="{{recapLoading && recapStats}}">正在更新，当前显示该月缓存</view>
     <view class="recap-stats card-soft" wx:if="{{recapStats && recapStats.total > 0}}">
       <view class="recap-stats__head">
         <view>
           <text class="recap-stats__title">{{recapMonth}} 月的记录</text>
-          <text class="recap-stats__sub">每一次留下，都会变成你们的时间</text>
         </view>
         <text class="recap-stats__mark">✦</text>
       </view>
@@ -464,50 +1151,352 @@
           <text class="recap-metric__label">条回忆</text>
         </view>
         <view class="recap-metric">
-          <text class="recap-metric__value">{{myRole === 'A' ? recapStats.countA : recapStats.countB}}</text>
-          <text class="recap-metric__label">我写下</text>
-        </view>
-        <view class="recap-metric">
-          <text class="recap-metric__value">{{myRole === 'A' ? recapStats.countB : recapStats.countA}}</text>
-          <text class="recap-metric__label">TA 写下</text>
-        </view>
-        <view class="recap-metric">
           <text class="recap-metric__value">{{recapStats.placeCount}}</text>
           <text class="recap-metric__label">个地点</text>
+        </view>
+        <view class="recap-metric" wx:if="{{recapPreviewPhotoCount > 0}}">
+          <text class="recap-metric__value">{{recapPreviewPhotoCount}}</text>
+          <text class="recap-metric__label">张照片</text>
         </view>
       </view>
       <view class="recap-share">
         <view class="recap-share__bar">
-          <view class="recap-share__bar-a" style="width: {{recapStats.percentA}}%;"></view>
-          <view class="recap-share__bar-b" style="width: {{recapStats.percentB}}%;"></view>
+          <view wx:if="{{recapStats.percentA > 0}}" class="recap-share__bar-a {{myRole === 'B' ? 'recap-share__bar--them' : 'recap-share__bar--you'}}"
+            style="width: {{recapStats.percentA}}%;"></view>
+          <view wx:if="{{recapStats.percentB > 0}}" class="recap-share__bar-b {{myRole === 'B' ? 'recap-share__bar--you' : 'recap-share__bar--them'}}"
+            style="width: {{recapStats.percentB}}%;"></view>
         </view>
         <view class="recap-share__legend">
-          <text><text class="recap-share__dot recap-share__dot--a"></text>{{myRole === 'A' ? '我' : 'TA'}} {{recapStats.countA}}</text>
-          <text><text class="recap-share__dot recap-share__dot--b"></text>{{myRole === 'B' ? '我' : 'TA'}} {{recapStats.countB}}</text>
+          <button class="recap-share__author" hover-class="u-press" disabled="{{!recapStats.countA}}"
+            aria-label="{{'看 ' + authorNames.A + ' 本月的回忆，' + recapStats.countA + ' 条'}}"
+            data-author="{{myRole === 'A' ? 'me' : 'partner'}}" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+            data-revision="{{recapControlRevision}}" bindtap="onOpenRecapAuthor">
+            <text class="recap-share__dot recap-share__dot--a {{myRole === 'B' ? 'recap-share__dot--them' : 'recap-share__dot--you'}}"></text><text class="recap-share__name">{{authorNames.A + ' '}}</text><text>{{recapStats.countA}}</text></button>
+          <button class="recap-share__author" hover-class="u-press" disabled="{{!recapStats.countB}}"
+            aria-label="{{'看 ' + authorNames.B + ' 本月的回忆，' + recapStats.countB + ' 条'}}"
+            data-author="{{myRole === 'B' ? 'me' : 'partner'}}" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+            data-revision="{{recapControlRevision}}" bindtap="onOpenRecapAuthor">
+            <text class="recap-share__dot recap-share__dot--b {{myRole === 'B' ? 'recap-share__dot--you' : 'recap-share__dot--them'}}"></text><text class="recap-share__name">{{authorNames.B + ' '}}</text><text>{{recapStats.countB}}</text></button>
         </view>
       </view>
-      <view class="recap-tone" wx:if="{{recapStats.topTag !== '—'}}">
-        <text class="recap-tone__label">本月主调</text>
-        <text class="recap-tone__value">{{recapStats.topTag}}</text>
+      <view class="recap-tone" wx:if="{{recapStats.topTagKey || recapStats.placeCount}}">
+        <text wx:if="{{recapStats.topTagKey}}" class="recap-tone__label">本月主调</text>
+        <button wx:if="{{recapStats.topTagKey}}" class="recap-tone__action" hover-class="u-press" aria-label="{{'查看本月' + recapStats.topTag + '回忆'}}"
+          data-tag="{{recapStats.topTagKey}}" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+          data-revision="{{recapControlRevision}}" bindtap="onOpenRecapTopTag">{{recapStats.topTag}}回忆 →</button>
+        <button wx:if="{{recapStats.placeCount && recapStats.mappedPlaceCount !== 0}}" class="recap-tone__action" hover-class="u-press"
+          data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}"
+          bindtap="onOpenRecapMap">{{recapStats.mappedPlaceCount ? '本月足迹 →' : '查看本月地点 →'}}</button>
+      </view>
+      <view id="recap-historical-places" wx:if="{{recapStats.historicalPlaces.length}}" class="recap-tone">
+        <text class="recap-tone__label">未标坐标的旧地名</text>
+        <button wx:for="{{recapStats.historicalPlaces}}" wx:key="key" class="recap-tone__action" hover-class="u-press"
+          data-location-key="{{item.key}}" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+          data-revision="{{recapControlRevision}}" bindtap="onOpenRecapHistoricalPlace">{{item.name}} · {{item.count}} 条回忆 →</button>
       </view>
     </view>
-    <view wx:elif="{{recapStats && !recapLoading && !secondaryError}}" class="recap-empty card-soft">
-      <text class="recap-empty__icon">☼</text>
-      <text class="recap-empty__title">这个月还很安静</text>
-      <text class="recap-empty__sub">留下一条回忆，给 {{recapMonth}} 月添一点颜色。</text>
-      <view class="recap-empty__action" hover-class="u-press" bindtap="onTapRecapCompose">记一条 →</view>
+    <view wx:if="{{recapPhotoStart || ((recapAlbumPhotos.length || recapPhotoListAvailable) && !recapLoading) || recapHasVideo || recapHasLive || recapHasVoice}}" class="recap-photo-controls">
+      <view class="recap-photo-actions">
+        <button wx:if="{{recapPhotoStart}}" class="recap-photo-browse" hover-class="u-press" disabled="{{!!recapPhotoOpening}}"
+          data-photo-binding="{{recapPhotoStart}}" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+          data-recap-revision="{{recapControlRevision}}" bindtap="onPreviewRecapPhoto">{{recapPhotoOpening ? '正在打开照片…' : '看本页照片'}}</button>
+        <button wx:if="{{(recapAlbumPhotos.length || recapPhotoListAvailable) && !recapLoading}}"
+          class="recap-photo-browse" hover-class="u-press" disabled="{{!!recapPhotoOpening}}"
+          data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}"
+          bindtap="onOpenRecapPhotos">{{recapPhotoCanResume ? '接着看照片' : '整月照片列表'}}</button>
+        <button wx:if="{{recapHasVideo}}" class="recap-photo-browse" hover-class="u-press"
+          aria-label="{{'查看 ' + recapYear + ' 年 ' + recapMonth + ' 月的视频回忆'}}"
+          data-media="video" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}"
+          bindtap="onOpenRecapMedia">当月视频</button>
+        <button wx:if="{{recapHasLive}}" class="recap-photo-browse" hover-class="u-press"
+          aria-label="{{'查看 ' + recapYear + ' 年 ' + recapMonth + ' 月的实况照片'}}"
+          data-media="live" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}"
+          bindtap="onOpenRecapMedia">当月实况</button>
+        <button wx:if="{{recapHasVoice}}" class="recap-photo-browse" hover-class="u-press"
+          aria-label="{{'查看 ' + recapYear + ' 年 ' + recapMonth + ' 月的语音回忆'}}"
+          data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}"
+          bindtap="onOpenRecapVoices">当月语音</button>
+      </view>
+      <text wx:if="{{recapPhotoPartial}}" class="recap-photo-hint" aria-role="status">上次有 {{recapPhotoPartial}} 张照片未加载，可再点上方按钮重试。</text>
+      <text wx:elif="{{recapPhotoOpening}}" class="recap-photo-hint" aria-role="status">正在获取原图</text>
+      <text wx:elif="{{recapPhotoStart}}" class="recap-photo-hint">打开后可左右滑动</text>
+      <text wx:elif="{{!recapAlbumPhotos.length && recapPhotoListAvailable && !recapLoading}}" class="recap-photo-hint" aria-role="status">暂未确认本月照片，可打开整月列表查看。</text>
     </view>
-    <view wx:elif="{{!recapStats}}" class="recap-empty card-soft">
-      <text class="recap-empty__title">{{recapLoading ? '正在翻看这一页…' : '暂时没有加载成功'}}</text>
-    </view>
-    <view class="recap-photo-grid" wx:if="{{recapMemories.length}}">
-      <view wx:for="{{recapMemories}}" wx:key="id" data-id="{{item.id}}" bindtap="onTapScene">
-        <image wx:if="{{item.coverUrl}}" src="{{item.coverUrl}}" data-id="{{item.id}}" data-src="{{item.coverUrl}}" data-surface="recap" binderror="onPreviewError" mode="aspectFill" lazy-load />
-        <view wx:else class="recap-photo-placeholder">{{item.content || '一段回忆'}}</view>
-        <text>{{item.md}}</text>
+
+    <view wx:if="{{!(recapHasVideo && recapHasLive && recapHasVoice) && !recapLoading && (recapMemories.length || (recapStats && recapStats.total > 0) || recapStatsFailed || recapPreviewFailed || recapTotalsChanged)}}" class="recap-media-lookup">
+      <button class="recap-photo-browse" hover-class="u-press" aria-expanded="{{recapMediaLookupExpanded}}"
+        data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}"
+        bindtap="onToggleRecapMediaLookup">{{recapMediaLookupExpanded ? '收起媒体查找' : '查找当月其他媒体'}}</button>
+      <view wx:if="{{recapMediaLookupExpanded}}" class="recap-photo-actions">
+        <button wx:if="{{!recapHasVideo}}" class="recap-photo-browse" hover-class="u-press"
+          aria-label="{{'查找 ' + recapYear + ' 年 ' + recapMonth + ' 月的视频回忆'}}"
+          data-media="video" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}"
+          bindtap="onOpenRecapMedia">查找视频</button>
+        <button wx:if="{{!recapHasLive}}" class="recap-photo-browse" hover-class="u-press"
+          aria-label="{{'查找 ' + recapYear + ' 年 ' + recapMonth + ' 月的实况照片'}}"
+          data-media="live" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}"
+          bindtap="onOpenRecapMedia">查找实况</button>
+        <button wx:if="{{!recapHasVoice}}" class="recap-photo-browse" hover-class="u-press"
+          aria-label="{{'查找 ' + recapYear + ' 年 ' + recapMonth + ' 月的语音回忆'}}"
+          data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}"
+          bindtap="onOpenRecapVoices">查找语音</button>
       </view>
     </view>
-    <view class="place-all" wx:if="{{recapStats && recapStats.total > 0}}" bindtap="onOpenRecap">查看当月全部回忆 →</view>
+
+    <view id="recap-recorded-days" class="recap-same-day" wx:if="{{recapStats.recordedDays.length}}">
+      <text class="recap-same-day__title">有回忆的日期</text>
+      <template is="recap-day-list" wx:for="{{recapStats.recordedDays}}" wx:for-item="day" wx:key="date"
+        data="{{date: day.date, count: day.count, panel: recapDayPanel, authorNames: authorNames, monthKey: recapAlbumMonths[recapAlbumIndex].key, revision: recapControlRevision, toggleRevision: recapDayToggleRevision, canCompose: recapCanCompose, today: timelineDayEnd, olderDate: recapStats.recordedDays[index + 1].date, newerDate: recapStats.recordedDays[index - 1].date}}" />
+    </view>
+    <view id="recap-month-picker" class="collection-section-head recap-section-head">
+      <view class="collection-section-head__copy">
+        <text class="collection-section-head__title">选择月份</text>
+      </view>
+      <text class="collection-section-head__count">{{recapMonth}} 月</text>
+    </view>
+    <view class="recap-date-controls">
+      <picker wx:for="{{[recapYearPickerRevision]}}" wx:for-item="pickerRevision" wx:key="*this" data-revision="{{pickerRevision}}"
+        mode="selector" range="{{recapYears}}" value="{{recapYearIndex}}" bindchange="onPickRecapYear"
+        aria-role="button" aria-label="选择回顾年份，当前 {{recapYear}} 年">
+        <view class="recap-year"><text>{{recapYear}} 年</text><ui-icon name="chevron-down" size="22" color="muted" aria-hidden="{{true}}" /></view>
+      </picker>
+      <button wx:if="{{recapEarliestConfirmedYear && recapYear > recapEarliestConfirmedYear}}"
+        class="recap-return" hover-class="u-press" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+        data-revision="{{recapControlRevision}}" bindtap="onPreviousRecapYearSameMonth">上一年同月</button>
+      <button wx:if="{{recapCurrentMonthKey && recapAlbumMonths.length && recapAlbumMonths[recapAlbumIndex].key !== recapCurrentMonthKey}}"
+        class="recap-return" hover-class="u-press" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+        data-revision="{{recapControlRevision}}" bindtap="onReturnToCurrentRecapMonth">回本月</button>
+    </view>
+    <view class="recap-months">
+      <button
+        class="recap-month {{recapMonth === item ? 'is-on' : ''}}"
+        wx:for="{{recapMonths}}"
+        wx:key="*this"
+        data-revision="{{recapControlRevision}}" data-year="{{recapYear}}" data-month="{{item}}"
+        bindtap="onRecapMonthTap" hover-class="u-press" aria-pressed="{{recapMonth === item}}"
+        aria-label="{{recapYear + ' 年 ' + item + ' 月' + (recapMonthOccupancy[item] ? '，' + recapMonthOccupancy[item] : '')}}">
+        <text class="recap-month__number">{{item}}</text>
+        <view class="recap-month__label">
+          <text>月</text>
+          <text wx:if="{{recapMonth === item}}" class="recap-month__check" aria-hidden="{{true}}">✓</text>
+        </view>
+        <text wx:if="{{recapMonthOccupancy[item]}}" class="recap-month__occupancy">{{recapMonthOccupancy[item]}}</text>
+      </button>
+    </view>
+    <text class="recap-compose-note" wx:if="{{recapComposeUnavailable === 'before-start'}}">本月早于「在一起」开始日，无法补记。若有未发草稿，可从首页「记录」继续。</text>
+    <text class="recap-compose-note" wx:elif="{{recapComposeUnavailable === 'future'}}">本月还没到，暂不能补记。</text>
+
+        </view>
+      </scroll-view>
+    </bottom-sheet>
+    <view wx:if="{{recapStats && !recapStats.total && !recapDiaryDays.length && !recapTotalsChanged && !recapStatsFailed && (!recapPreviewFailed || recapAlbumCovers[recapAlbumMonths[recapAlbumIndex].key].total === 0)}}" class="recap-empty card-soft">
+      <text class="recap-empty__title" wx:if="{{recapLoading || secondaryError}}">上次查看时，该月还没有回忆</text>
+      <block wx:else>
+        <empty-state illustration="stamp" title="这个月还很安静" subtitle="{{recapCanCompose ? '从这个月的一天记起。' : ''}}" />
+        <view class="recap-empty__actions" wx:if="{{recapCanCompose || recapKnownMonth}}">
+          <button class="recap-empty__action" wx:if="{{recapCanCompose}}" hover-class="u-press" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+            data-recap-revision="{{recapControlRevision}}" bindtap="onTapRecapCompose">补记本月</button>
+          <button class="recap-empty__browse" wx:if="{{recapKnownMonth}}" hover-class="u-press"
+            data-month="{{recapKnownMonth}}" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}" bindtap="onOpenKnownRecapMonth">看 {{recapKnownMonth}} 月回忆</button>
+        </view>
+      </block>
+    </view>
+    <button wx:if="{{!recapDiaryDays.length && (recapStats.total || recapMemories.length || recapStatsFailed || recapPreviewFailed || recapTotalsChanged)}}" class="recap-preview-more" hover-class="u-press"
+      data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}" bindtap="onOpenRecap">查看当月全部回忆 →</button>
+    <view id="recap-month-preview" class="recap-photo-grid anim-card-rise {{recapDiaryDays.length === 1 && recapDiaryDays[0].entries.length === 1 ? 'recap-photo-grid--single' : ''}}" wx:if="{{recapDiaryDays.length}}">
+      <view class="recap-diary-day {{day.paired ? 'recap-same-day__group' : ''}} {{index === 0 && recapTurn ? 'recap-diary-day--' + recapTurn : ''}}" wx:for="{{recapDiaryDays}}" wx:for-item="day" wx:key="date">
+        <view class="recap-diary-day__header">
+          <text class="recap-photo-date">{{day.date}}</text>
+          <text wx:if="{{day.paired}}" class="recap-diary-day__pair">同一天，我们都写了</text>
+        </view>
+        <view class="recap-photo-tile {{entry.memory.coverUrl || entry.memory.hasAlbumPhoto ? 'recap-photo-tile--media' : ''}}" wx:for="{{day.entries}}" wx:for-item="entry" wx:for-index="entryIndex" wx:key="id">
+          <button wx:if="{{entry.memory.coverUrl || entry.memory.hasAlbumPhoto}}" class="recap-photo-media {{entry.memory.coverUrl ? '' : 'recap-photo-media--original'}}" hover-class="u-press" aria-label="{{'打开' + (entry.mediaLabel || '照片') + '，' + day.date}}"
+            data-id="{{entry.id}}" data-cover-attempt="{{entry.memory.coverAttempt}}" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-recap-revision="{{recapControlRevision}}"
+            bindtap="onTapRecapPreviewImage" disabled="{{!!recapPhotoOpening}}">
+            <block wx:if="{{entry.memory.coverUrl}}">
+              <thumbnail-image wx:for="{{[entry.memory.coverAttempt]}}" wx:for-item="attempt" wx:key="*this" class="recap-photo-image"
+                src="{{entry.memory.coverUrl}}" stored="{{entry.memory.storedPreviews[entry.memory.coverUrl]}}" original="{{entry.memory.previewOriginals[entry.memory.coverUrl]}}"
+                data-id="{{entry.id}}" data-src="{{entry.memory.coverUrl}}" data-year="{{recapYear}}" data-month="{{recapMonth}}"
+                data-cover-attempt="{{attempt}}" data-surface="recap" binderror="onPreviewError" max-edge="{{720}}" />
+            </block>
+            <view wx:else class="recap-photo-original-link">查看原图 <ui-icon name="chevron-right" size="24" color="accent" /></view>
+          </button>
+          <button class="recap-diary-entry {{entry.memory ? 'recap-photo-card' : ''}} {{entry.paired ? 'recap-same-day__card' : ''}} {{entry.paired && entryIndex % 2 ? 'recap-same-day__card--second' : ''}} {{entry.paired ? ((myRole ? entry.role === myRole : (entry.isMe === true || (entry.isMe !== false && entryIndex === 0))) ? 'recap-same-day__card--you' : 'recap-same-day__card--them') : ''}}" hover-class="u-press"
+            aria-label="{{entry.paired ? ('查看' + (authorNames[entry.role] === '我' ? '我的' : (authorNames[entry.role] || entry.author) + ' 的') + '原文，' + day.date + (entry.content ? '，' + entry.content : '')) : entry.memory.openLabel}}"
+            data-id="{{entry.id}}" data-date="{{day.date}}" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-recap-revision="{{recapControlRevision}}"
+            data-detail-scope="recap" bindtap="{{entry.paired ? 'onTapRecapSameDay' : 'onTapScene'}}">
+            <view class="recap-photo-meta">
+              <text class="recap-photo-author {{entry.paired ? 'recap-same-day__role' : ''}}"><text wx:if="{{entry.paired}}" class="recap-same-day__dot" aria-hidden="true" />{{authorNames[entry.role] || entry.author}}</text>
+              <text wx:if="{{entry.mediaLabel}}" class="recap-photo-type">{{entry.mediaLabel}}</text>
+            </view>
+            <text class="recap-photo-placeholder">{{entry.content || '查看原文'}}</text>
+          </button>
+          <button wx:if="{{entry.photoBinding && recapPreviewPhotoCount > 1}}" class="recap-photo-start" hover-class="u-press"
+            disabled="{{!!recapPhotoOpening}}" aria-label="{{'从' + day.date + '这条回忆开始看本页照片'}}"
+            data-id="{{entry.id}}" data-photo-binding="{{entry.photoBinding}}" data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}"
+            data-recap-revision="{{recapControlRevision}}" bindtap="onPreviewRecapCardPhoto">从这里看</button>
+        </view>
+        <template wx:if="{{day.paired && !recapStats.recordedDays}}" is="recap-day-list"
+          data="{{date: day.date, panel: recapDayPanel, authorNames: authorNames, monthKey: recapAlbumMonths[recapAlbumIndex].key, revision: recapControlRevision, toggleRevision: recapDayToggleRevision, canCompose: recapCanCompose, today: timelineDayEnd}}" />
+      </view>
+    </view>
+    <view wx:if="{{(recapDiaryDays.length && !recapLoading && !recapStatsFailed && !recapPreviewFailed && !recapTotalsChanged && recapStats.total > recapMemories.length) || (recapMemories.length >= 6 && recapMonths.length > 1)}}" class="recap-footer-links">
+      <button wx:if="{{recapDiaryDays.length && !recapLoading && !recapStatsFailed && !recapPreviewFailed && !recapTotalsChanged && recapStats.total > recapMemories.length}}" class="recap-preview-more" hover-class="u-press"
+        data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}" bindtap="onOpenRecap">查看整月回忆 · 共 {{recapStats.total}} 条 ›</button>
+      <button wx:if="{{recapMemories.length >= 6 && recapMonths.length > 1}}" class="recap-picker-return" hover-class="u-press"
+        data-month-key="{{recapAlbumMonths[recapAlbumIndex].key}}" data-revision="{{recapControlRevision}}" bindtap="onReturnToRecapMonthPicker">返回选择月份 ↑</button>
+    </view>
+    <view wx:if="{{recapYear}}" class="year-imprint">
+      <view class="year-imprint__head">
+        <text class="year-imprint__title serif">时光年轮 · {{recapYear}} 年度印记</text>
+        <picker mode="selector" range="{{recapYears}}" value="{{recapYearIndex}}" data-revision="{{recapYearPickerRevision}}" bindchange="onPickRecapYear">
+          <view class="year-imprint__year" aria-role="button" aria-label="切换年度印记年份">{{recapYear}} <ui-icon name="chevron-down" size="22" color="accent" aria-hidden="{{true}}" /></view>
+        </picker>
+      </view>
+      <block wx:if="{{yearHeatmap.year === recapYear}}">
+        <view class="year-imprint__stats">
+          <text>共记录 <text class="year-imprint__number">{{yearHeatmap.totalMoments}}</text> 篇</text>
+          <text>点亮 <text class="year-imprint__number">{{yearHeatmap.activeDays}}</text> 天</text>
+          <text>最长连续 <text class="year-imprint__number">{{yearHeatmap.longestStreak}}</text> 天</text>
+        </view>
+        <scroll-view class="year-imprint__scroll" scroll-x="{{true}}" enhanced="{{true}}" aria-label="逐月浏览年度印记">
+          <view class="year-imprint__months">
+            <view class="year-imprint__month" wx:for="{{yearHeatmap.months}}" wx:key="month" wx:for-item="month">
+              <text class="year-imprint__month-title">{{month.month}} 月</text>
+              <view class="year-imprint__grid">
+                <block wx:for="{{month.cells}}" wx:key="key" wx:for-item="cell">
+                  <view wx:if="{{cell.date && (cell.count || cell.anniversaryTitle)}}" class="year-imprint__slot"
+                    aria-role="button" aria-pressed="{{heatmapDay.date === cell.date}}" aria-label="{{cell.label + '，' + cell.count + ' 篇回忆' + (cell.anniversaryTitle ? '，' + cell.anniversaryTitle : '')}}"
+                    data-month="{{month.month}}" data-date="{{cell.date}}" bindtap="onPickHeatmapDay">
+                    <view class="year-imprint__cell imprint-level-{{cell.level}} {{heatmapDay.date === cell.date ? 'year-imprint__cell--selected' : ''}}" aria-hidden="{{true}}">
+                      <text wx:if="{{cell.anniversaryTitle}}" class="year-imprint__star">★</text>
+                    </view>
+                  </view>
+                  <view wx:else class="year-imprint__slot" aria-hidden="{{true}}">
+                    <view wx:if="{{cell.date}}" class="year-imprint__cell imprint-level-0" />
+                  </view>
+                </block>
+              </view>
+            </view>
+          </view>
+        </scroll-view>
+        <view class="year-imprint__day" wx:if="{{heatmapDay && heatmapDay.year === recapYear}}">
+          <text class="year-imprint__day-title serif">{{heatmapDay.label}}</text>
+          <text class="year-imprint__day-summary">{{heatmapDay.count}} 篇回忆<text wx:if="{{heatmapDay.anniversaryTitle}}"> · ★ {{heatmapDay.anniversaryTitle}}</text></text>
+          <button class="year-imprint__action" hover-class="u-press" data-date="{{heatmapDay.date}}" bindtap="onOpenHeatmapDay">{{heatmapDay.count > 0 ? '翻看这一天 ›' : heatmapDay.date <= timelineDayEnd ? '为这一天补记 ›' : '去纪念日看看 ›'}}</button>
+        </view>
+        <view class="year-imprint__legend" aria-label="印记从少到多，星标为纪念日">
+          <text>少</text><view wx:for="{{[0,1,2,3,4]}}" wx:key="*this" class="year-imprint__swatch imprint-level-{{item}}" aria-hidden="{{true}}"></view><text>多</text>
+          <text class="year-imprint__legend-star">★</text><text>纪念日</text>
+        </view>
+      </block>
+      <view wx:elif="{{heatmapErrorYear === recapYear}}" class="year-imprint__status" aria-role="status">
+        <text>年度印记暂未加载</text><button class="year-imprint__action" hover-class="u-press" bindtap="onRetryYearHeatmap">重试</button>
+      </view>
+      <text wx:else class="year-imprint__status" aria-role="status">正在翻看这一年…</text>
+    </view>
   </view>
 
+  <memory-reel wx:if="{{memoryReel}}" visible="{{true}}" title="{{memoryReel.title}}" slides="{{memoryReel.slides}}"
+    bind:close="onCloseMemoryReel" bind:open="onMemoryReelOpen" bind:postcard="onMemoryReelPostcard" />
+  <postcard-sheet wx:if="{{recapPostcardOpen && (viewMode === 'recap' || viewMode === 'collections') && bootState === 'ready'}}" visible="{{recapPostcardOpen}}"
+    mode="recap" title="{{reelPostcard ? '放映帧明信片' : '月度画册明信片'}}" month-label="{{recapPostcard.monthLabel}}"
+    summary-line="{{recapPostcard.summaryLine}}" meta-line="{{recapPostcard.metaLine}}"
+    image-url="{{recapPostcard.imageUrl}}" caption="{{recapPostcard.caption}}" date-label="{{recapPostcard.dateLabel}}"
+    bind:close="onCloseRecapPostcard" bind:previewstart="onRecapPostcardPreviewStart"
+    bind:previewcancel="onRecapPostcardPreviewCancel" />
+
+  <view wx:if="{{albumViewer && bootState === 'ready'}}" class="album-viewer" style="--gallery-nav-height: {{albumViewer.navHeight || 64}}px;" aria-role="dialog" aria-label="{{albumDayPanel ? '当天回忆' : '照片浏览'}}">
+    <block wx:if="{{albumDayPanel}}">
+      <view class="album-viewer__head">
+        <text>{{albumDayPanel.date}} 的回忆</text>
+        <button class="album-viewer__button" hover-class="u-press" data-attempt="{{albumDayPanel.attempt}}" bindtap="onCloseAlbumDay">返回照片</button>
+      </view>
+      <button wx:if="{{albumDayPanel.state === 'ready'}}" class="album-viewer__button" hover-class="u-press"
+        data-attempt="{{albumDayPanel.attempt}}" bindtap="onOpenAlbumDayTimeline">查看当天时间线</button>
+      <button wx:if="{{albumDayPanel.state === 'ready' && albumDayPanel.canCompose}}" class="album-viewer__button" hover-class="u-press"
+        data-attempt="{{albumDayPanel.attempt}}" bindtap="onComposeAlbumDay">补记这一天</button>
+      <view wx:if="{{albumDayPanel.entries.length || albumDayPanel.matches}}" class="album-viewer__day-filters"
+        aria-role="group" aria-label="按媒体筛选当天回忆">
+        <button wx:for="{{albumDayFilters}}" wx:key="*this"
+          class="album-viewer__button {{albumDayPanel.filter === item ? 'is-selected' : ''}}" hover-class="u-press"
+          aria-label="{{item}}" aria-pressed="{{albumDayPanel.filter === item}}"
+          data-filter="{{item}}" data-attempt="{{albumDayPanel.attempt}}" bindtap="onFilterAlbumDayMedia">{{item === '实况照片' ? '实况' : item}}</button>
+      </view>
+      <text wx:if="{{albumDayPanel.continuation || albumDayPanel.state === 'loading' || (albumDayPanel.state === 'ready' && !albumDayPanel.entries.length)}}"
+        class="album-viewer__status" aria-role="status">
+        <block wx:if="{{albumDayPanel.continuation}}">已加载 {{albumDayPanel.entries.length}} 条{{albumDayPanel.state === 'loading' ? '，正在加载更多…' : ''}}</block>
+        <block wx:elif="{{albumDayPanel.state === 'loading'}}">正在加载当天回忆…</block>
+        <block wx:else>当天没有可查看的回忆</block>
+      </text>
+      <button wx:if="{{albumDayPanel.state === 'failed'}}" class="album-viewer__button" hover-class="u-press"
+        data-attempt="{{albumDayPanel.attempt}}" bindtap="onRetryAlbumDay">{{albumDayPanel.continuation ? '更多回忆加载失败 · 重试' : '当天回忆未加载完成 · 重试'}}</button>
+      <block wx:if="{{(albumDayPanel.state === 'ready' || albumDayPanel.continuation) && albumDayPanel.entries.length}}">
+        <text wx:if="{{albumDayPanel.matches && !albumDayPanel.matches.length}}" class="album-viewer__status" aria-role="status">{{albumDayPanel.continuation ? '已加载的回忆中暂无' + albumDayPanel.filter : '当天没有' + albumDayPanel.filter + '回忆'}}</text>
+        <scroll-view wx:for="{{[albumDayPanel.filter]}}" wx:for-item="dayFilter" wx:key="*this"
+          wx:if="{{!albumDayPanel.matches || albumDayPanel.matches.length}}" class="album-viewer__days" scroll-y="{{true}}" enhanced show-scrollbar="{{false}}"
+          data-attempt="{{albumDayPanel.attempt}}" data-filter="{{dayFilter}}"
+          scroll-top="{{albumDayPanel.scrollTop}}" scroll-into-view="{{albumDayPanel.scrollTarget}}" bindscroll="onAlbumDayScroll">
+          <button wx:for="{{albumDayPanel.matches || albumDayPanel.entries}}" wx:key="id" wx:if="{{!deletedMoments[item.id]}}"
+            id="album-day-entry-{{item.id}}"
+            class="album-viewer__button album-viewer__day-entry" hover-class="u-press" data-id="{{item.id}}" data-attempt="{{albumDayPanel.attempt}}" bindtap="onOpenAlbumDayEntry"
+            aria-label="{{(item.author ? (item.authorRole ? authorNames[item.authorRole] : item.author) + '记的，' : '') + (item.media && item.content ? item.media + '，' : '') + (item.content || item.media || '查看原文')}}">
+            <text class="album-viewer__day-summary">{{item.content || item.media || '查看原文'}}</text>
+            <view wx:if="{{item.author || (item.content && item.media)}}" class="album-viewer__day-meta">
+              <text wx:if="{{item.author}}">{{item.authorRole ? authorNames[item.authorRole] : item.author}}</text>
+              <text wx:if="{{item.content && item.media}}" class="album-viewer__day-media">{{item.media}}</text>
+            </view>
+          </button>
+        </scroll-view>
+      </block>
+    </block>
+    <block wx:else>
+      <view class="album-viewer__head">
+        <view class="album-viewer__heading">
+          <text class="album-viewer__photo-label">{{albumViewer.photo.date}} · {{albumViewer.photo.label}}</text>
+          <text class="album-viewer__position">相册第 {{albumViewer.index + 1}} 张{{hasMore || loadError ? '，已加载 ' : '，共 '}}{{feedAlbumPhotos.length}} 张</text>
+        </view>
+        <button class="album-viewer__button" hover-class="u-press" data-attempt="{{albumViewer.attempt}}"
+          disabled="{{albumViewer.state !== 'ready' || !albumViewer.url}}" bindtap="onPreviewAlbumPhoto">放大查看</button>
+        <button class="album-viewer__button" hover-class="u-press" data-attempt="{{albumViewer.attempt}}" bindtap="onCloseAlbumViewer">关闭</button>
+      </view>
+      <text wx:if="{{albumViewer.photo.authorRole || albumViewer.photo.excerpt}}" class="album-viewer__source">{{albumViewer.photo.authorRole ? authorNames[albumViewer.photo.authorRole] : ''}}{{albumViewer.photo.authorRole && albumViewer.photo.excerpt ? ' · ' : ''}}{{albumViewer.photo.excerpt}}</text>
+      <view wx:for="{{[albumViewer.attempt]}}" wx:for-item="gestureAttempt" wx:key="*this"
+        class="album-viewer__media" data-attempt="{{gestureAttempt}}" catchtouchstart="onAlbumTouchStart" catchtouchend="onAlbumTouchEnd" catchtouchmove="onAlbumTouchMove"
+        catchtouchcancel="onAlbumTouchCancel">
+        <image wx:if="{{albumViewer.photo.stored && albumViewer.photo.thumbnail && albumViewer.state !== 'ready'}}" class="album-viewer__thumb" src="{{albumViewer.photo.thumbnail}}" mode="aspectFit" webp="{{true}}" aria-hidden="{{true}}" />
+        <image wx:if="{{albumViewer.url}}" wx:for="{{[albumViewer.attempt]}}" wx:key="*this" class="album-viewer__image {{albumViewer.state === 'ready' ? 'is-ready' : ''}}"
+          src="{{albumViewer.url}}" mode="aspectFit" webp="{{true}}" data-attempt="{{item}}" aria-label="放大查看照片"
+          bindtap="onPreviewAlbumPhoto" bindload="onAlbumPhotoLoad" binderror="onAlbumPhotoError" />
+        <text wx:if="{{albumViewer.state === 'loading'}}" class="album-viewer__loading" aria-role="status">原图加载中…</text>
+        <button wx:elif="{{albumViewer.state === 'failed'}}" class="album-viewer__button" hover-class="u-press" data-attempt="{{albumViewer.attempt}}"
+          bindtap="onRetryAlbumPhoto">原图未加载 · 重试</button>
+      </view>
+      <button wx:if="{{loadError}}" class="album-viewer__button" hover-class="u-press" data-retry-revision="{{feedRetryRevision}}"
+        bindtap="onRetry">照片列表未刷新 · 重试</button>
+      <text wx:elif="{{loadingMore}}" class="album-viewer__status" aria-role="status">正在加载更多照片…</text>
+      <text wx:elif="{{loadMoreError}}" class="album-viewer__status" aria-role="status">更多照片加载失败，可再次点翻页重试</text>
+      <view class="album-viewer__controls">
+        <view class="album-viewer__nav">
+          <button class="album-viewer__button" hover-class="u-press" data-step="{{-1}}" data-attempt="{{albumViewer.attempt}}"
+            disabled="{{albumViewer.index === 0 || loadingMore}}" bindtap="onStepAlbumPhoto"><ui-icon name="chevron-left" size="24" color="#D8C9B9" /> 上一张</button>
+          <button class="album-viewer__button" hover-class="u-press" data-attempt="{{albumViewer.attempt}}" bindtap="onOpenAlbumOriginal">查看原文</button>
+          <button class="album-viewer__button" hover-class="u-press" data-step="{{1}}" data-attempt="{{albumViewer.attempt}}"
+            disabled="{{(albumViewer.index + 1 >= feedAlbumPhotos.length && !hasMore) || loadingMore}}" bindtap="onStepAlbumPhoto">下一张 <ui-icon name="chevron-right" size="24" color="#D8C9B9" /></button>
+        </view>
+        <view class="album-viewer__nav album-viewer__nav--secondary" wx:if="{{(albumViewer.index > 0 && feedAlbumPhotos[albumViewer.index - 1].id === albumViewer.photo.id && feedAlbumPhotos[0].id !== albumViewer.photo.id) || (albumViewer.index + 1 < feedAlbumPhotos.length && feedAlbumPhotos[albumViewer.index + 1].id === albumViewer.photo.id && (hasMore || feedAlbumPhotos[feedAlbumPhotos.length - 1].id !== albumViewer.photo.id)) || albumViewer.dayDate || ((canReturnToCollections || canReturnToRecapAlbum) && mediaFilter === 'image')}}">
+          <button wx:if="{{albumViewer.index > 0 && feedAlbumPhotos[albumViewer.index - 1].id === albumViewer.photo.id && feedAlbumPhotos[0].id !== albumViewer.photo.id}}"
+            class="album-viewer__button" hover-class="u-press" data-step="{{-1}}" data-skip-source="{{true}}" data-attempt="{{albumViewer.attempt}}"
+            disabled="{{loadingMore}}" bindtap="onStepAlbumPhoto"><ui-icon name="chevron-left" size="24" color="#D8C9B9" /> 上一条的照片</button>
+          <button wx:if="{{albumViewer.index + 1 < feedAlbumPhotos.length && feedAlbumPhotos[albumViewer.index + 1].id === albumViewer.photo.id && (hasMore || feedAlbumPhotos[feedAlbumPhotos.length - 1].id !== albumViewer.photo.id)}}"
+            class="album-viewer__button" hover-class="u-press" data-step="{{1}}" data-skip-source="{{true}}" data-attempt="{{albumViewer.attempt}}"
+            disabled="{{loadingMore}}" bindtap="onStepAlbumPhoto">下一条的照片 <ui-icon name="chevron-right" size="24" color="#D8C9B9" /></button>
+          <button wx:if="{{albumViewer.dayDate}}" class="album-viewer__button" hover-class="u-press"
+            data-attempt="{{albumViewer.attempt}}" bindtap="onOpenAlbumDay">看当天回忆</button>
+          <button wx:if="{{(canReturnToCollections || canReturnToRecapAlbum) && mediaFilter === 'image'}}" class="album-viewer__button" hover-class="u-press"
+            data-attempt="{{albumViewer.attempt}}" bindtap="onShowAllAlbumMemories">{{canReturnToCollections ? '看这组全部回忆' : '看当月全部回忆'}}</button>
+        </view>
+      </view>
+    </block>
+  </view>
 </view>

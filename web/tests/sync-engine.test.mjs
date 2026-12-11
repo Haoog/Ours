@@ -123,6 +123,51 @@ test('unchanged checks do not re-upload media and notice concurrent local edits'
   assert.deepEqual(await snapshot(remote), remoteBefore);
 });
 
+test('rejects SVG media in both local and remote snapshots', async t => {
+  const remote = await server(t);
+  const attachment = medium('image', [1, 2, 3], 'image/svg+xml');
+  const local = store([memory('a', '回忆', [attachment])]);
+  await assert.rejects(client(remote, local, 'device', { fetch: () => {
+    assert.fail('Invalid local media reached the network');
+  } }).sync(), { code: 'INVALID_DATA' });
+
+  const initial = await snapshot(remote);
+  const { blob, ...media } = attachment;
+  const value = { format: 'ours-web-sync', version: 1, spaceId: 'synthetic-space', clock: [],
+    memories: [memory('a', '回忆', [{ ...media, size: blob.size, sha256: 'a'.repeat(64) }])] };
+  assert.equal((await replaceSnapshot(remote, initial.etag, value)).status, 200);
+  const receiver = store();
+  const before = receiver.state();
+  await assert.rejects(client(remote, receiver, 'receiver').sync(), { code: 'INVALID_DATA' });
+  assert.deepEqual(receiver.state(), before);
+});
+
+test('pending recovery transfers each unpublished hash once and skips published media', async t => {
+  const remote = await server(t);
+  const local = store([memory('a', '已有回忆', [medium('original', [1, 2, 3])])]);
+  assert.equal((await client(remote, local, 'device').sync()).status, 'synced');
+  edit(local, 'a', '文字更新');
+  local.change(items => items[0].media.push(medium('new', [4, 5, 6])));
+  const uploads = [];
+  let interrupted = true;
+  const engine = client(remote, local, 'device', { fetch: async (url, options) => {
+    if (options.method === 'PUT' && url.includes('/v1/media/')) uploads.push(await bytes(options.body));
+    if (options.method === 'PUT' && url.endsWith('/v1/snapshot') && interrupted) throw new Error('offline');
+    return fetch(url, options);
+  } });
+  await assert.rejects(engine.sync(), { code: 'NETWORK', remoteCommitUnknown: true });
+  assert.ok(local.state().pending);
+  assert.deepEqual(uploads, [[4, 5, 6]]);
+
+  interrupted = false;
+  uploads.length = 0;
+  assert.equal((await engine.sync()).status, 'synced');
+  assert.deepEqual(uploads, [[4, 5, 6]]);
+  assert.equal(local.state().pending, null);
+  assert.equal((await snapshot(remote)).snapshot.memories[0].text, '文字更新');
+  assert.deepEqual(await bytes(local.state().memories[0].media[1].blob), [4, 5, 6]);
+});
+
 test('two clients exchange independent records, edits, and verified binary media', async t => {
   const remote = await server(t);
   const a = store([memory('a', '甲的初始文字', [medium('image-a', [0, 255, 1, 2, 128])])]);

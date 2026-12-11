@@ -13,7 +13,7 @@
     {
       "id": "ios",
       "name": "iPhone / iPad",
-      "detail": "原生应用，可以从这里下载安装",
+      "detail": "原生应用",
       "status": "unpublished",
       "note": "还没有可以安装的版本。现在可以先用网页版：在 Safari 里打开，轻点分享，选择「添加到主屏幕」。"
     },

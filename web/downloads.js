@@ -45,8 +45,10 @@ function render(box, model) {
   const fragment = document.createDocumentFragment();
   for (const platform of model.platforms) fragment.append(renderPlatform(platform));
   if (model.changelog.length > 0) fragment.append(renderChangelog(model.changelog));
-  fragment.append(text('p', 'download-help',
-    '安装包没有经过应用商店签名分发：下载后第一次打开可能需要手动允许。请核对校验和，从这一页下载。'));
+  if (model.platforms.some(platform => platform.downloads.length > 0)) {
+    fragment.append(text('p', 'download-help',
+      '安装包没有经过应用商店签名分发：下载后第一次打开可能需要手动允许。请核对校验和，从这一页下载。'));
+  }
   box.replaceChildren(fragment);
 }
 
@@ -71,6 +73,7 @@ function renderPlatform(platform) {
   if (platform.status === 'available' && platform.cta) {
     const link = document.createElement('a');
     link.href = platform.cta.href;
+    if (platform.cta.href.startsWith('https://')) link.rel = 'noopener noreferrer';
     link.textContent = `${platform.cta.label} ↗`;
     row.append(link);
   } else {
@@ -96,10 +99,30 @@ function renderDownloadRow(platform, download) {
   const link = document.createElement('a');
   link.className = 'download-link';
   link.href = download.url;
+  if (download.url.startsWith('https://')) link.rel = 'noopener noreferrer';
   link.setAttribute('download', download.file);
   link.textContent = '下载 ↓';
-  action.append(link);
-  action.append(text('span', 'download-checksum', `sha256 ${download.sha256.slice(0, 12)}…`));
+
+  const checksum = text('span', 'download-checksum', `sha256 ${download.sha256.slice(0, 12)}…`);
+  checksum.title = download.sha256;
+  const copy = text('button', 'button button-outline download-checksum', '复制校验和');
+  copy.type = 'button';
+  copy.setAttribute('aria-label', `复制校验和，${label} ${download.version}`);
+  const feedback = text('span', 'download-checksum', '');
+  feedback.setAttribute('role', 'status');
+  copy.addEventListener('click', async () => {
+    feedback.textContent = '';
+    try {
+      await navigator.clipboard.writeText(download.sha256);
+      feedback.textContent = '已复制校验和';
+    } catch {
+      feedback.textContent = '复制失败，请手动选择校验和。';
+      checksum.textContent = `sha256 ${download.sha256}`;
+      checksum.style.overflowWrap = 'anywhere';
+      checksum.style.maxInlineSize = '20ch';
+    }
+  });
+  action.append(link, checksum, copy, feedback);
   row.append(action);
   return row;
 }

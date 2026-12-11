@@ -1,0 +1,97 @@
+.tab-bar {
+  position: fixed;
+  z-index: 20;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  box-sizing: border-box;
+  padding-bottom: env(safe-area-inset-bottom);
+  border-top: 1rpx solid var(--c-sheet-edge);
+  border-radius: 0;
+  overflow: hidden;
+  box-shadow: 0 -8rpx 28rpx rgba(var(--c-shadow-rgb), 0.07);
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+}
+
+.tab-bar--hidden { display: none !important; }
+
+.tab-bar__paper {
+  position: absolute;
+  inset: 0;
+  background: var(--c-surface);
+  opacity: 0.86;
+  pointer-events: none;
+}
+
+.tab-bar__row {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(44px, 1fr));
+  align-items: center;
+  box-sizing: border-box;
+  height: calc(124rpx - 1rpx);
+  min-height: 44px;
+  padding: 0 24rpx;
+}
+
+button.tab-bar__tab,
+button.tab-bar__compose {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 100% !important;
+  min-width: 0;
+  min-height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  line-height: 1.15;
+}
+
+.tab-bar__tab::after,
+.tab-bar__compose::after { border: 0; }
+
+.tab-bar__tab {
+  flex-direction: column;
+  gap: 6rpx;
+  color: var(--c-muted);
+  font-size: 23rpx;
+  font-weight: 500;
+  border-radius: var(--r-pill);
+  transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tab-bar__tab--selected {
+  color: var(--c-accent-deep);
+  font-weight: 700;
+}
+
+.tab-bar__plus {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 78rpx;
+  height: 78rpx;
+  border-radius: 50%;
+  background: var(--c-accent-gradient);
+  box-shadow: 0 5rpx 14rpx rgba(var(--c-shadow-rgb), 0.24);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+button.tab-bar__tab.tab-bar__pressed {
+  background: var(--c-accent-soft);
+  opacity: 0.72;
+  transform: scale(0.96);
+}
+
+button.tab-bar__compose.tab-bar__pressed .tab-bar__plus {
+  transform: scale(0.92);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-bar__tab, .tab-bar__plus { transition: none; }
+}

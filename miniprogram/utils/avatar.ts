@@ -1,6 +1,10 @@
-// utils/avatar.ts — 选择并上传当前用户头像
+// utils/avatar.ts — 选择本地头像
 
-import { getIdentity, updateProfile, uploadAvatar } from '../services/store'
+function normalizePickerError(error: unknown): unknown {
+  const message = typeof error === 'string' ? error
+    : (error as { errMsg?: string; message?: string } | null)?.errMsg || (error as Error | null)?.message
+  return /cancel/i.test(message ?? '') ? new Error('cancel') : error
+}
 
 function pickWithChooseImage(sourceType: ('album' | 'camera')[]): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -46,51 +50,28 @@ export function pickLocalAvatar(): Promise<string> {
         }
         const sourceType: ('album' | 'camera')[] = sheet.tapIndex === 1 ? ['camera'] : ['album']
         try {
-          resolve(await pickWithChooseImage(sourceType))
-        } catch {
-          try {
+          if (typeof wx.chooseMedia === 'function') {
             resolve(await pickWithChooseMedia(sourceType))
-          } catch (err) {
-            reject(err)
+            return
+          }
+        } catch (error) {
+          const failure = normalizePickerError(error)
+          if (failure instanceof Error && failure.message === 'cancel') {
+            reject(failure)
+            return
           }
         }
+        try {
+          resolve(await pickWithChooseImage(sourceType))
+        } catch (err) {
+          reject(normalizePickerError(err))
+        }
       },
-      fail: err => {
-        if (err?.errMsg?.includes('cancel')) reject(new Error('cancel'))
-        else reject(err)
-      },
+      fail: err => reject(normalizePickerError(err)),
     })
   })
 }
 
-export async function saveMyAvatar(tempFilePath: string): Promise<void> {
-  const fileID = await uploadAvatar(tempFilePath)
-  const { nickname } = getIdentity()
-  await updateProfile({ nickname, avatarUrl: fileID })
-}
-
 export function canEditAvatarSlot(slot: 'A' | 'B', myRole: 'A' | 'B'): boolean {
   return slot === myRole
-}
-
-/** 更换自己的头像；成功返回 true */
-export async function changeAvatarForSlot(slot: 'A' | 'B', myRole: 'A' | 'B'): Promise<boolean> {
-  if (!canEditAvatarSlot(slot, myRole)) {
-    wx.showToast({ title: '只能更换自己的头像', icon: 'none' })
-    return false
-  }
-  try {
-    const path = await pickLocalAvatar()
-    wx.showLoading({ title: '上传中' })
-    await saveMyAvatar(path)
-    wx.showToast({ title: '头像已更新', icon: 'success' })
-    return true
-  } catch (err) {
-    if (err instanceof Error && err.message === 'cancel') return false
-    const msg = err instanceof Error ? err.message : '上传失败'
-    wx.showToast({ title: msg, icon: 'none' })
-    return false
-  } finally {
-    wx.hideLoading()
-  }
 }

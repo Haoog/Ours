@@ -1,42 +1,40 @@
 /* =========================================================
    Ours · 两个人的照片日记
-   照片、日期与双人头像为视觉重点
+   私人实体影集风：暖纸画布、深墨字重、把色彩与空间还给照片
    ========================================================= */
 
 page {
-  --c-accent-rgb: 139, 126, 200;
-  --c-deep-rgb: 110, 98, 168;
-  --c-text-rgb: 74, 68, 88;
-  --c-bg:           #F5F3FA;
-  --c-surface:      #FFFFFF;
-  --c-surface-soft: #EDE9F6;
-  --c-accent:       #8B7EC8;
-  --c-accent-light: #9B8ECF;
-  --c-accent-deep:  #6E62A8;
-  --c-accent-soft:  rgba(var(--c-accent-rgb), 0.22);
-  --c-you:          #7B8CB5;
-  --c-them:         #9B8ECF;
-  --c-text:         #4A4458;
-  --c-muted:        rgba(var(--c-text-rgb), 0.52);
-  --c-divider:      rgba(var(--c-deep-rgb), 0.12);
-  --c-shadow:       0 12rpx 36rpx rgba(var(--c-deep-rgb), 0.12);
-  --c-accent-gradient: linear-gradient(160deg, #9B8ECF 0%, #6E62A8 100%);
-  --c-accent-shadow: rgba(var(--c-deep-rgb), 0.35);
-  --c-grain-dot:     rgba(var(--c-accent-rgb), 0.07);
+  --c-accent-rgb: 139,74,59;
+  --c-deep-rgb: 110,54,41;
+  --c-text-rgb: 35,31,29;
+  --c-bg:           #F6F2EC;
+  --c-surface:      #FFFDFA;
+  --c-surface-soft: #EDE7DE;
+  --c-accent:       #8B4A3B;
+  --c-accent-light: #C98C7C;
+  --c-accent-deep:  #6E3629;
+  --c-accent-soft:  rgba(139, 74, 59, 0.11);
+  --c-you:          #2F5263;
+  --c-them:         #7A4458;
+  --c-text:         #231F1D;
+  --c-muted:        #5B534C;
+  --c-divider:      rgba(35, 31, 29, 0.06);
+  --c-shadow-rgb:   35, 31, 29;
+  --c-sheet-backdrop: rgba(35, 31, 29, 0.36);
+  --c-sheet-edge:   rgba(35, 31, 29, 0.08);
+  --c-grip:         rgba(123, 114, 106, 0.28);
+  --c-tray:         #EFEAE2;
+  --c-shadow:       0 10rpx 36rpx rgba(35, 31, 29, 0.045);
+  --c-accent-gradient: linear-gradient(160deg, #8B4A3B 0%, #6E3629 100%);
+  --c-accent-shadow: rgba(110, 54, 41, 0.20);
 
-  --c-cinema-black: var(--c-bg);
-  --c-film-grey:    var(--c-surface);
-  --c-film-grey-2:  var(--c-surface-soft);
-  --c-gold:         var(--c-accent);
-  --c-gold-soft:    var(--c-accent-soft);
-  --c-subtitle:     var(--c-text);
-
-  --r-frame: 16rpx;
-  --r-card:  20rpx;
+  --r-frame: 18rpx;
+  --r-card:  28rpx;
   --r-pill:  999rpx;
   --space-edge: 36rpx;
+  --tabbar-space: calc(124rpx + env(safe-area-inset-bottom));
 
-  --fs-tag:   22rpx;
+  --fs-tag:   24rpx;
   --fs-body:  28rpx;
   --fs-quote: 32rpx;
   --fs-title: 52rpx;
@@ -47,47 +45,69 @@ page {
   font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', sans-serif;
   font-size: var(--fs-body);
   line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+
+.anim-heart-pop {
+  animation: heart-pop 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes heart-pop {
+  0%, 100% { transform: scale(1); }
+  38% { transform: scale(1.26); }
+  72% { transform: scale(0.94); }
+}
+
+.anim-card-rise {
+  animation: card-rise 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes card-rise {
+  from { opacity: 0; transform: translateY(12rpx); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 .grain {
   position: relative;
 }
 .grain::after {
-  content: "";
+  content: '';
   position: absolute;
   inset: 0;
+  z-index: 0;
   pointer-events: none;
-  opacity: 0.35;
-  background-image:
-    radial-gradient(var(--c-grain-dot) 1.5rpx, transparent 1.5rpx);
-  background-size: 24rpx 24rpx;
+  opacity: 0.018;
+  background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%27128%27%20height%3D%27128%27%3E%3Cfilter%20id%3D%27paper%27%3E%3CfeTurbulence%20type%3D%27fractalNoise%27%20baseFrequency%3D%27.78%27%20numOctaves%3D%272%27%20stitchTiles%3D%27stitch%27%2F%3E%3C%2Ffilter%3E%3Cpath%20d%3D%27M0%200h128v128H0z%27%20filter%3D%27url%28%23paper%29%27%2F%3E%3C%2Fsvg%3E");
+  background-size: 128px 128px;
 }
 
-.letterbox-top,
-.letterbox-bottom {
-  display: none;
+.skeleton-shimmer {
+  background-color: var(--c-surface-soft);
+  background-image: linear-gradient(110deg, transparent 20%, rgba(var(--c-text-rgb), 0.08) 50%, transparent 80%);
+  background-size: 220% 100%;
+  animation: skeleton-breathe 2.8s ease-in-out infinite;
+}
+
+@keyframes skeleton-breathe {
+  0% { background-position: 105% 0; }
+  100% { background-position: -105% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-shimmer { animation: none; background-image: none; }
 }
 
 .tag {
   font-size: var(--fs-tag);
-  letter-spacing: 0.06em;
+  letter-spacing: 0.08em;
   color: var(--c-muted);
 }
 .tag--accent { color: var(--c-accent-deep); }
 
-.slate {
-  font-size: var(--fs-tag);
-  color: var(--c-muted);
-}
-.slate--gold { color: var(--c-accent); }
-
 .serif {
-  font-family: 'PingFang SC', -apple-system, sans-serif;
+  font-family: 'Songti SC', 'STSong', Georgia, 'PingFang SC', serif;
   font-weight: 600;
 }
-
-.role-you  { color: var(--c-you); }
-.role-them { color: var(--c-them); }
 
 .reel {
   padding: 0 var(--space-edge);
@@ -99,11 +119,6 @@ page {
   border-radius: var(--r-card);
   overflow: hidden;
   box-shadow: var(--c-shadow);
-}
-
-.frame-perf::before,
-.frame-perf::after {
-  display: none;
 }
 
 .widescreen {
@@ -121,19 +136,17 @@ page {
   height: 100%;
 }
 
-.caption-overlay {
-  position: absolute;
-  left: 0; right: 0; bottom: 0;
-  padding: 32rpx 28rpx 24rpx;
-  background: linear-gradient(to top, rgba(var(--c-text-rgb), 0.62), transparent);
-  color: #fff;
-  font-size: var(--fs-body);
-  border-radius: 0 0 var(--r-card) var(--r-card);
+.action-ring,
+.fab-sticker,
+.btn-action,
+.sticker-send {
+  min-height: 44px;
+  min-width: 44px;
 }
 
 .action-ring {
-  width: 108rpx;
-  height: 108rpx;
+  width: 104rpx;
+  height: 104rpx;
   border-radius: 50%;
   border: none;
   background: var(--c-accent-gradient);
@@ -141,21 +154,20 @@ page {
   align-items: center;
   justify-content: center;
   color: #fff;
-  font-size: 48rpx;
+  font-size: 46rpx;
   font-weight: 300;
   line-height: 1;
-  box-shadow: 0 14rpx 40rpx var(--c-accent-shadow);
+  box-shadow: 0 12rpx 32rpx rgba(var(--c-shadow-rgb), 0.18);
 }
 .action-ring:active {
-  transform: scale(0.96);
+  transform: scale(0.95);
 }
 
-/* 右下角 +：贴纸 FAB（回忆） */
+/* 右下角悬浮 +：克制正圆按钮 */
 .fab-sticker {
-  width: 108rpx;
-  height: 108rpx;
-  border-radius: 34rpx 38rpx 30rpx 36rpx;
-  transform: rotate(2.5deg);
+  width: 104rpx;
+  height: 104rpx;
+  border-radius: 50%;
   background: var(--c-accent-gradient);
   display: flex;
   align-items: center;
@@ -164,18 +176,19 @@ page {
   font-size: 48rpx;
   font-weight: 300;
   line-height: 1;
-  box-shadow: 0 14rpx 40rpx var(--c-accent-shadow);
+  box-shadow: 0 14rpx 36rpx rgba(var(--c-shadow-rgb), 0.18);
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
 }
 .fab-sticker:active {
-  transform: scale(0.96) rotate(0deg);
+  transform: scale(0.94);
 }
 
 @keyframes ours-fade-in {
-  from { opacity: 0; transform: translateY(10rpx); }
+  from { opacity: 0; transform: translateY(8rpx); }
   to   { opacity: 1; transform: translateY(0); }
 }
 .fade-in {
-  animation: ours-fade-in 480ms ease both;
+  animation: ours-fade-in 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .btn-action {
@@ -183,14 +196,17 @@ page {
   align-items: center;
   justify-content: center;
   height: 88rpx;
-  padding: 0 48rpx;
+  padding: 0 44rpx;
   border-radius: var(--r-pill);
   background: var(--c-accent-gradient);
   color: #fff;
   font-size: 28rpx;
   font-weight: 500;
-  box-shadow: 0 8rpx 24rpx var(--c-accent-shadow);
+  letter-spacing: 0.02em;
+  box-shadow: 0 6rpx 20rpx rgba(var(--c-shadow-rgb), 0.18);
 }
+button.btn-action { width: auto; }
+.btn-action::after { border: 0; }
 .btn-action--ghost {
   background: var(--c-surface);
   color: var(--c-text);
@@ -198,133 +214,98 @@ page {
   box-shadow: none;
 }
 .btn-action[disabled],
-.btn-action.is-disabled {
-  opacity: 0.45;
+.btn-action.is-disabled,
+.sticker-send[disabled] {
+  background: var(--c-surface-soft);
+  color: var(--c-muted);
+  border: 1rpx solid var(--c-divider);
   box-shadow: none;
 }
 
-/* 通用按压反馈：元素加 hover-class="u-press" 即可获得轻微回弹 */
+.u-placeholder { color: var(--c-muted); opacity: 1; }
+
+/* 通用按压反馈 */
 .u-press {
-  opacity: 0.86;
-  transform: scale(0.97);
+  opacity: 0.84;
+  transform: scale(0.985);
 }
 
-/* 二级 Tab / 筛选：书签分段（回忆视图等） */
+/* 二级 Tab / 筛选：清爽分段栏 */
 .seg-strip {
   display: flex;
-  gap: 10rpx;
+  gap: 8rpx;
   padding: 8rpx;
+  background: var(--c-surface-soft);
+  border-radius: var(--r-pill);
+  border: 1rpx solid var(--c-divider);
+  box-shadow: none;
 }
 .seg-sticker {
   flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-height: 44px;
   text-align: center;
-  padding: 16rpx 8rpx;
+  padding: 14rpx 12rpx;
   font-size: 26rpx;
+  font-weight: 500;
   color: var(--c-muted);
-  border-radius: 22rpx 30rpx 18rpx 26rpx;
-  transform: rotate(-1deg);
-  transition: transform 0.15s ease;
+  border-radius: var(--r-pill);
+  transition: background-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
 }
 .seg-sticker:active {
-  transform: scale(0.97) rotate(0deg);
+  transform: scale(0.97);
 }
 .seg-sticker.is-on {
-  background: var(--c-accent-soft);
+  background: var(--c-surface);
   color: var(--c-accent-deep);
   font-weight: 600;
-  border-radius: 30rpx 20rpx 28rpx 24rpx;
-  transform: rotate(1.2deg);
+  box-shadow: 0 4rpx 14rpx rgba(var(--c-shadow-rgb), 0.06);
 }
 .seg-sticker--chip {
   flex: none;
-  display: inline-block;
-  padding: 12rpx 24rpx;
-  font-size: 26rpx;
-  border-radius: 24rpx 18rpx 22rpx 28rpx;
-  transform: rotate(-1.5deg);
+  display: inline-flex;
+  padding: 10rpx 24rpx;
+  font-size: 25rpx;
+  border-radius: var(--r-pill);
   background: var(--c-surface);
+  border: 1rpx solid var(--c-divider);
 }
 .seg-sticker--chip.is-on {
-  border-radius: 18rpx 28rpx 24rpx 20rpx;
-  transform: rotate(1deg);
+  background: var(--c-accent-soft);
+  border-color: transparent;
+  color: var(--c-accent-deep);
+  box-shadow: none;
 }
 
-/* 弹层内发送：便签形（非全宽主 CTA） */
+@media (prefers-reduced-motion: reduce) {
+  .anim-heart-pop, .anim-card-rise, .fade-in { animation: none; }
+  .fab-sticker, .seg-sticker { transition: none; }
+}
+
+/* 弹层内发送：胶囊形主按钮 */
 .sticker-send {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 200rpx;
+  min-width: 192rpx;
   height: 80rpx;
-  padding: 0 40rpx;
-  border-radius: 26rpx 34rpx 22rpx 30rpx;
-  transform: rotate(-1deg);
+  padding: 0 38rpx;
+  border-radius: var(--r-pill);
   background: var(--c-accent-gradient);
   color: #fff;
   font-size: 28rpx;
   font-weight: 600;
-  box-shadow: 0 8rpx 22rpx var(--c-accent-shadow);
+  box-shadow: 0 6rpx 20rpx rgba(var(--c-shadow-rgb), 0.18);
 }
 .sticker-send:active {
-  transform: scale(0.96) rotate(0deg);
-}
-.sticker-send.is-off {
-  opacity: 0.42;
-  pointer-events: none;
-  box-shadow: none;
-}
-.sticker-send--ghost {
-  background: var(--c-surface);
-  color: var(--c-text);
-  border: 1rpx solid var(--c-divider);
-  box-shadow: none;
-  font-weight: 500;
-}
-
-.input-line {
-  background: var(--c-surface);
-  border-radius: var(--r-card);
-  padding: 24rpx 28rpx;
-  color: var(--c-text);
-  border: 1rpx solid var(--c-divider);
-}
-
-.scene-rail {
-  width: 128rpx;
-  flex-shrink: 0;
-  position: relative;
-  padding-top: 16rpx;
-  padding-right: 20rpx;
-}
-.scene-rail__no {
-  font-size: 20rpx;
-  color: var(--c-accent-deep);
-}
-.scene-rail__date {
-  font-size: 34rpx;
-  font-weight: 600;
-  color: var(--c-text);
-  line-height: 1.15;
-  margin-top: 4rpx;
-}
-.scene-rail__dow {
-  font-size: 22rpx;
-  color: var(--c-muted);
-  margin-top: 4rpx;
-}
-.scene-rail--active::before {
-  content: "";
-  position: absolute;
-  top: 20rpx;
-  bottom: 20rpx;
-  right: 0;
-  width: 4rpx;
-  border-radius: 4rpx;
-  background: var(--c-accent-gradient);
+  transform: scale(0.96);
 }
 
 .empty-stage {
-  padding: 120rpx 48rpx;
+  padding: 96rpx 44rpx;
   text-align: center;
   color: var(--c-muted);
 }
@@ -332,11 +313,17 @@ page {
   color: var(--c-accent-deep);
   font-size: var(--fs-tag);
   display: block;
-  margin-bottom: 20rpx;
+  margin-bottom: 16rpx;
 }
+
 .card-soft {
   background: var(--c-surface);
+  border: 1rpx solid var(--c-divider);
   border-radius: var(--r-card);
   box-shadow: var(--c-shadow);
-  border: 1rpx solid var(--c-divider);
+}
+
+.editorial-hairline {
+  height: 1rpx;
+  background: var(--c-divider);
 }

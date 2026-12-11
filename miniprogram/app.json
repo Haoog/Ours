@@ -1,78 +1,111 @@
 {
   "pages": [
-    "pages/setup/setup",
     "pages/home/home",
     "pages/moments/moments",
     "pages/profile/profile",
-    "pages/compose/compose",
-    "pages/moment-detail/moment-detail",
-    "pages/bind/bind"
+    "pages/setup/setup"
   ],
   "window": {
     "backgroundTextStyle": "dark",
-    "navigationBarBackgroundColor": "#F5F3FA",
+    "navigationBarBackgroundColor": "#F6F2EC",
     "navigationBarTitleText": "Ours",
     "navigationBarTextStyle": "black",
-    "backgroundColor": "#F5F3FA"
+    "backgroundColor": "#F6F2EC",
+    "backgroundColorTop": "#F6F2EC",
+    "backgroundColorBottom": "#F6F2EC"
   },
   "tabBar": {
-    "color": "#9A94A8",
-    "selectedColor": "#8B7EC8",
-    "backgroundColor": "#FFFFFF",
+    "custom": true,
+    "color": "#78716A",
+    "selectedColor": "#6E3629",
+    "backgroundColor": "#FFFDFA",
     "borderStyle": "white",
     "list": [
       {
         "pagePath": "pages/home/home",
-        "text": "首页"
+        "text": "首页",
+        "iconPath": "assets/tab/home.png",
+        "selectedIconPath": "assets/tab/home-active.png"
       },
       {
         "pagePath": "pages/moments/moments",
-        "text": "回忆"
+        "text": "回忆",
+        "iconPath": "assets/tab/moments.png",
+        "selectedIconPath": "assets/tab/moments-active.png"
       },
       {
         "pagePath": "pages/profile/profile",
-        "text": "我们"
+        "text": "我们",
+        "iconPath": "assets/tab/profile.png",
+        "selectedIconPath": "assets/tab/profile-active.png"
       }
     ]
   },
   "sitemapLocation": "sitemap.json",
   "style": "v2",
   "lazyCodeLoading": "requiredComponents",
-  "permission": {
-    "scope.userLocation": {
-      "desc": "用于在动态中标记你们一起去过的地方"
-    },
-    "scope.record": {
-      "desc": "用于录制语音日记"
-    },
-    "scope.camera": {
-      "desc": "用于拍摄照片和视频"
-    },
-    "scope.album": {
-      "desc": "用于从相册选择照片和视频"
-    }
-  },
   "requiredPrivateInfos": [
     "chooseLocation"
   ],
   "subpackages": [
     {
-      "root": "subpages/",
-      "pages": [
-        "map/map",
-        "anniversaries/anniversaries",
-        "backup/backup"
-      ]
+      "root": "pages/moment-detail",
+      "name": "moment-detail",
+      "pages": ["moment-detail"]
+    },
+    {
+      "root": "pages/compose",
+      "name": "compose",
+      "pages": ["compose"]
+    },
+    {
+      "root": "pages/bind",
+      "name": "bind",
+      "pages": ["bind"]
+    },
+    {
+      "root": "subpages/curated",
+      "name": "curated",
+      "pages": ["curated"]
+    },
+    {
+      "root": "subpages/map",
+      "name": "map",
+      "pages": ["map"]
+    },
+    {
+      "root": "subpages/anniversaries",
+      "name": "anniversaries",
+      "pages": ["anniversaries"]
+    },
+    {
+      "root": "subpages/wishes",
+      "name": "wishes",
+      "pages": ["wishes"]
+    },
+    {
+      "root": "subpages/backup",
+      "name": "backup",
+      "pages": ["backup"]
+    },
+    {
+      "root": "cos-trial",
+      "pages": ["trial"],
+      "independent": true
     }
   ],
   "preloadRule": {
     "pages/home/home": {
       "network": "all",
-      "packages": ["subpages/"]
+      "packages": ["moment-detail", "compose", "anniversaries", "wishes"]
+    },
+    "pages/moments/moments": {
+      "network": "all",
+      "packages": ["moment-detail", "compose", "curated", "map"]
     },
     "pages/profile/profile": {
       "network": "all",
-      "packages": ["subpages/"]
+      "packages": ["anniversaries", "map", "bind", "wishes"]
     }
   }
 }

@@ -1,0 +1,16 @@
+<view wx:if="{{visible}}" class="sheet-layer">
+  <view class="sheet-backdrop" aria-hidden="true" catchtap="onClose" catchtouchmove="onBackdropTouchMove" />
+  <view class="sheet-panel" style="max-height: {{maxHeight || '78vh'}};" aria-role="dialog" aria-modal="true" aria-label="{{title || '操作面板'}}">
+    <view class="sheet-grip" aria-hidden="true" />
+    <view class="sheet-header">
+      <view class="sheet-heading">
+        <view wx:if="{{title}}" class="sheet-title">{{title}}</view>
+        <view wx:if="{{subtitle}}" class="sheet-subtitle">{{subtitle}}</view>
+      </view>
+      <view class="sheet-close" aria-role="button" aria-label="关闭" hover-class="sheet-close-pressed" catchtap="onClose">
+        <ui-icon name="close" size="34" color="muted" />
+      </view>
+    </view>
+    <view class="sheet-content"><slot /></view>
+  </view>
+</view>

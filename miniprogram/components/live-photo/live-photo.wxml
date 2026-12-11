@@ -1,25 +1,41 @@
-<view class="live-photo" bindtap="onTap">
+<view class="live-photo" bindtap="onTap" aria-role="button"
+  aria-label="{{resolving || starting ? '正在加载实况，轻触取消' : playing ? '停止播放实况' : playbackFailed ? '重试播放实况' : '播放实况照片'}}">
   <block wx:if="{{cover && !coverFailed}}">
-    <image wx:for="{{[coverAttempt]}}" wx:key="*this" class="live-photo__cover" src="{{cover}}"
-      data-cover-attempt="{{item}}" binderror="onCoverError" mode="aspectFill" lazy-load="true" />
+    <image wx:for="{{[coverAttempt]}}" wx:key="*this" class="live-photo__cover {{coverReady ? 'is-ready' : ''}}" src="{{cover}}"
+      data-cover-attempt="{{item}}" bindload="onCoverLoad" binderror="onCoverError" mode="aspectFill" lazy-load="true" />
   </block>
   <view wx:if="{{coverFailed && !playing}}" class="live-photo__placeholder">
-    <text class="live-photo__retry" catchtap="retryCover">重试封面</text>
+    <button class="live-photo__retry" size="mini" plain hover-class="u-press" data-cover-attempt="{{coverAttempt}}" catchtap="retryCover">重试封面</button>
   </view>
   <video
     wx:if="{{playing}}"
     wx:for="{{[playbackId]}}"
     wx:key="*this"
+    id="live-photo-player"
     class="live-photo__video"
     src="{{playSrc}}"
     data-playback-id="{{item}}"
+    bindplay="onVideoPlay"
+    bindpause="onVideoPause"
     binderror="onVideoError"
     autoplay
     loop
     show-center-play-btn="{{false}}"
     controls="{{false}}"
     object-fit="cover"
-    muted="{{false}}" />
-  <view class="live-photo__badge">实况</view>
-  <view class="live-photo__hint" wx:if="{{!playing}}">{{playbackFailed ? '轻触重试播放' : '轻触播放'}}</view>
+    muted="{{false}}">
+    <cover-view class="live-photo__playback-target" data-playback-id="{{item}}" catchtap="onTapVideoOverlay"
+      aria-role="button" aria-label="{{starting ? '正在启动播放 · 轻触取消' : '轻触停止'}}">
+      <cover-view class="live-photo__playback-dot" aria-hidden="true" />
+    </cover-view>
+  </video>
+  <view class="live-photo__badge {{starting ? 'live-photo__badge--starting' : playing ? 'live-photo__badge--playing' : ''}}" aria-hidden="true">
+    <view class="live-photo__badge-bg" />
+    <view class="live-photo__badge-icon"><ui-icon name="live" size="24" color="accent" /></view>
+    <text>{{starting ? '加载中' : '实况'}}</text>
+  </view>
+  <button wx:if="{{playbackFailed}}" class="live-photo__hint live-photo__retry" size="mini" plain hover-class="u-press"
+    data-playback-id="{{playbackId}}" catchtap="retryPlayback">轻触重试播放</button>
+  <button wx:elif="{{resolving}}" class="live-photo__hint live-photo__retry" size="mini" plain
+    data-playback-id="{{playbackId}}" catchtap="cancelResolving">加载中 · 取消</button>
 </view>

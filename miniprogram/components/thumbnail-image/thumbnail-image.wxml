@@ -1,0 +1,12 @@
+<view class="thumbnail-image {{status === 'loading' ? 'thumbnail-image--loading' : ''}}" aria-role="{{retryable && status === 'failed' ? '' : 'img'}}" aria-label="{{retryable && status === 'failed' ? '' : status === 'failed' ? photoLabel + '暂不可用' : status === 'loading' ? photoLabel + '加载中' : photoLabel}}">
+  <block wx:if="{{displaySrc}}">
+    <image wx:for="{{[imageAttempt]}}" wx:key="*this" class="thumbnail-image__img {{status === 'ready' ? 'is-ready' : ''}}"
+      src="{{displaySrc}}" data-path="{{displaySrc}}"
+      data-attempt="{{item}}" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" aria-hidden="{{true}}" bindload="onImageLoad" binderror="onImageError" />
+  </block>
+  <block wx:elif="{{retryable && status === 'failed'}}">
+    <button wx:for="{{[imageAttempt]}}" wx:key="*this" class="thumbnail-image__retry" hover-class="u-press" catchtap="onRetry"
+      data-attempt="{{item}}" aria-label="{{photoLabel + '暂不可用，重试'}}">重试加载</button>
+  </block>
+  <text wx:elif="{{status === 'failed'}}" class="thumbnail-image__status" aria-hidden="{{true}}">照片暂不可用</text>
+</view>

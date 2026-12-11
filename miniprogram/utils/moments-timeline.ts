@@ -2,7 +2,7 @@ import { daysBetween } from '../services/date'
 import { Moment } from '../services/types'
 import { formatSlate } from '../services/format'
 import { tagLabel } from './tags'
-import { momentDisplayAt, momentDateOf } from './moment-time'
+import { momentDisplayAt, momentDateOf, UNKNOWN_MOMENT_DATE } from './moment-time'
 
 export type SceneLayout = 'signal' | 'verse' | 'cinema' | 'collage' | 'reel'
 
@@ -14,11 +14,14 @@ export interface SceneVO {
   timeText: string
   content: string
   previewImages: string[]
+  storedPreviews?: Record<string, boolean>
+  previewOriginals?: Record<string, string>
   previewOverflow: number
   layout: SceneLayout
   bentoClass: string
   coverUrl: string
   hasCover: boolean
+  hasVideoCover: boolean
   showPhotoPlaceholder: boolean
   hasPhotos: boolean
   hasVideo: boolean
@@ -31,7 +34,7 @@ export interface SceneVO {
   location: string
   isSystem: boolean
   tagLabel: string
-  commentCount: number
+  commentCount: number | null
   likeCount: number
   likedByMe: boolean
 }
@@ -64,7 +67,9 @@ function momentToScene(
   myRole: 'A' | 'B',
   sceneNo: string,
   stagger: 'a' | 'b',
+  authorNames?: Partial<Record<'A' | 'B', string>>,
 ): SceneVO {
+  const unknownDate = momentDateOf(m) === UNKNOWN_MOMENT_DATE
   const slate = formatSlate(momentDisplayAt(m))
   const availablePreviews = m.previewImages?.filter(url => typeof url === 'string' && url.trim()) ?? []
   const coverUrl = availablePreviews[0] || m.coverUrl?.trim() || ''
@@ -83,14 +88,18 @@ function momentToScene(
     sceneNo,
     md: slate.md,
     dow: slate.dow,
-    timeText: `${slate.md} · ${slate.dow}`,
+    timeText: unknownDate ? slate.md : `${slate.md} · ${slate.dow}`,
     content: (m.content || '').trim(),
     previewImages,
+    ...(m.storedPreviewURLs?.length ? { storedPreviews: Object.fromEntries(m.storedPreviewURLs.map(url => [url, true])) } : {}),
+    ...(m.previewOriginals ? { previewOriginals: m.previewOriginals } : {}),
     previewOverflow: Math.max(0, availablePreviews.length - previewCount),
     layout,
     bentoClass: bentoClass(previewCount),
     coverUrl,
     hasCover: previewCount > 0,
+    // The feed supplies photo or Live Photo previews before falling back to the video cover.
+    hasVideoCover: Boolean(coverUrl && hasVideo && m.videoCover && !hasPhotos && !m.livePhotos?.some(photo => photo.cover)),
     showPhotoPlaceholder: previewCount === 0 && hasPhotos && !hasVideo && !hasLive,
     hasPhotos,
     hasVideo,
@@ -98,12 +107,12 @@ function momentToScene(
     hasVoice,
     voiceDuration: m.voices?.[0]?.duration ?? 0,
     role: m.authorRole,
-    author: m.authorRole === myRole ? '我' : 'TA',
+    author: authorNames?.[m.authorRole]?.trim() || (m.authorRole === myRole ? '我' : 'TA'),
     stagger,
     location: m.location?.name ?? '',
     isSystem,
     tagLabel: tagLabel(m.tag),
-    commentCount: m.commentCount ?? 0,
+    commentCount: m.commentCount === null ? null : m.commentCount ?? 0,
     likeCount: m.likeCount ?? 0,
     likedByMe: m.likedByMe ?? false,
   }
@@ -121,6 +130,7 @@ export function withoutFailedPreview(scene: SceneVO, src: string): SceneVO {
     bentoClass: bentoClass(count),
     coverUrl: previewImages[0] ?? '',
     hasCover: count > 0,
+    hasVideoCover: scene.hasVideoCover && previewImages[0] === scene.coverUrl,
     showPhotoPlaceholder: count === 0 && scene.hasPhotos && !scene.hasVideo && !scene.hasLive,
   }
 }
@@ -128,15 +138,18 @@ export function withoutFailedPreview(scene: SceneVO, src: string): SceneVO {
 function collectMilestones(
   m: Moment,
   startDate: string,
-  postNumber: number,
+  postNumber: number | null,
+  milestoneDates: Set<string>,
 ): { key: string; title: string; sub: string }[] {
   const out: { key: string; title: string; sub: string }[] = []
   if (m.kind === 'system') return out
-  const days = daysBetween(startDate, new Date(momentDisplayAt(m)))
+  const date = momentDateOf(m)
+  const days = date === UNKNOWN_MOMENT_DATE ? NaN : daysBetween(startDate, date)
   for (const target of RELATION_MILESTONES) {
-    if (days === target) {
+    if (days === target && !milestoneDates.has(date)) {
+      milestoneDates.add(date)
       out.push({
-        key: `rel-${target}-${m.id}`,
+        key: `rel-${date}`,
         title: `在一起 ${target} 天`,
         sub: formatSlate(momentDisplayAt(m)).md,
       })
@@ -156,34 +169,36 @@ function collectMilestones(
 
 export function buildTimelineRows(
   list: Moment[],
-  total: number,
+  globalTotal: number | null,
   skip: number,
   myRole: 'A' | 'B',
   startDate: string,
   previousMonth = '',
+  milestoneDates = new Set<string>(),
+  authorNames?: Partial<Record<'A' | 'B', string>>,
 ): TimelineRow[] {
   const rows: TimelineRow[] = []
   let lastMonth = previousMonth
 
   list.forEach((m, idx) => {
     const globalIdx = skip + idx
-    const postNumber = total - globalIdx
-    const sceneNo = String(total - globalIdx).padStart(2, '0')
+    const postNumber = globalTotal === null ? null : globalTotal - globalIdx
+    const sceneNo = postNumber && postNumber > 0 ? String(postNumber).padStart(2, '0') : ''
     const stagger: 'a' | 'b' = globalIdx % 2 === 0 ? 'a' : 'b'
     const parts = momentDateOf(m).split('-')
     const mk = `${parts[0]}-${Number(parts[1])}`
-    const d = new Date(momentDisplayAt(m))
     if (mk !== lastMonth) {
       lastMonth = mk
-      rows.push({ type: 'month', key: `m-${mk}-${skip}`, label: `${d.getFullYear()} · ${d.getMonth() + 1} 月` })
+      const label = mk === '0000-0' ? '日期未知' : `${parts[0]} · ${Number(parts[1])} 月`
+      rows.push({ type: 'month', key: `m-${mk}-${skip}`, label })
     }
-    for (const ms of collectMilestones(m, startDate, postNumber)) {
+    for (const ms of collectMilestones(m, startDate, postNumber, milestoneDates)) {
       rows.push({ type: 'milestone', key: ms.key, title: ms.title, sub: ms.sub })
     }
     rows.push({
       type: 'moment',
       key: m.id,
-      scene: momentToScene(m, myRole, sceneNo, stagger),
+      scene: momentToScene(m, myRole, sceneNo, stagger, authorNames),
     })
   })
 
@@ -195,11 +210,12 @@ export function scenesFromMoments(
   total: number,
   skip: number,
   myRole: 'A' | 'B',
+  authorNames?: Partial<Record<'A' | 'B', string>>,
 ): SceneVO[] {
   return list.map((m, idx) => {
     const globalIdx = skip + idx
     const sceneNo = String(total - globalIdx).padStart(2, '0')
     const stagger: 'a' | 'b' = globalIdx % 2 === 0 ? 'a' : 'b'
-    return momentToScene(m, myRole, sceneNo, stagger)
+    return momentToScene(m, myRole, sceneNo, stagger, authorNames)
   })
 }

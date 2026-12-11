@@ -108,6 +108,7 @@ async function create(page, text, files = []) {
   await until(() => page.locator('.memory-card').filter({ hasText: text }).count(), `created ${text}`);
 }
 async function edit(page, before, after) {
+  await page.locator('.memory-card').filter({ hasText: before }).getByRole('button', { name: '回忆操作' }).click();
   await page.locator('.memory-card').filter({ hasText: before }).getByText('编辑', { exact: true }).click();
   await page.locator('#memory-text').fill(after);
   await page.locator('#save-memory').click();
@@ -221,8 +222,8 @@ test('real UI migrates old data, synchronizes media/imports, recovers offline an
   await checkNow(b);
   await until(() => b.locator('.memory-card').filter({ hasText: '甲修改后的媒体回忆' }).count(), 'B receives edit');
   const volume = await wxVolume(files[0].buffer);
-  await b.locator('#sync-panel [data-open-backup]').count(); // backup entry is the header on desktop
-  await b.locator('.app-header [data-open-backup]').click();
+  await b.locator('#sync-panel [data-open-backup]').count(); // backup entry is in the sidebar on desktop
+  await b.locator('.app-sidebar [data-open-backup]').click();
   await b.locator('#wx-import-input').setInputFiles({ name: 'synthetic.zip', mimeType: 'application/zip', buffer: volume });
   await until(async () => !(await b.locator('#wx-confirm').isDisabled()), 'mini-program preview');
   await b.locator('#wx-confirm').click();
@@ -249,7 +250,7 @@ test('real UI migrates old data, synchronizes media/imports, recovers offline an
   const backup = await readFile(await download.path());
   await b.locator('[data-close-backup]').click();
   const cContext = await f.context(), c = await open(cContext, f.origin);
-  await c.locator('.app-header [data-open-backup]').click();
+  await c.locator('.app-sidebar [data-open-backup]').click();
   await c.locator('#import-input').setInputFiles({ name: 'synthetic.ours', mimeType: 'application/octet-stream', buffer: backup });
   await until(async () => (await c.locator('#backup-status').innerText()).includes('导入完成'), 'backup restore');
   const restored = await state(c);
@@ -352,6 +353,7 @@ test('no Web Locks means no network synchronization and stale drafts cannot over
   await page.locator('#sync-save').click();
   await until(async () => (await page.locator('#sync-form-status').innerText()).includes('跨标签锁'), 'unsafe setup rejected');
   await page.locator('[data-close-sync]').click();
+  await page.locator('.memory-card').filter({ hasText: '原记录' }).getByRole('button', { name: '回忆操作' }).click();
   await page.locator('.memory-card').filter({ hasText: '原记录' }).getByText('编辑', { exact: true }).click();
   await page.locator('#memory-text').fill('未保存草稿');
   await page.evaluate(async () => {
@@ -533,6 +535,7 @@ test('delete confirmation explains unconfigured and paused synchronization', { t
   await create(page, '待确认的回忆');
   let prompt = '';
   page.once('dialog', dialog => { prompt = dialog.message(); return dialog.dismiss(); });
+  await page.locator('.memory-card').getByRole('button', { name: '回忆操作' }).click();
   await page.locator('.memory-card').getByText('删除', { exact: true }).click();
   await until(() => prompt, 'unconfigured deletion confirmation');
   assert.match(prompt, /尚未配置同步.*仅发生在本机/);
@@ -545,6 +548,7 @@ test('delete confirmation explains unconfigured and paused synchronization', { t
   await page.locator('[data-close-sync]').click();
   prompt = '';
   page.once('dialog', dialog => { prompt = dialog.message(); return dialog.dismiss(); });
+  await page.locator('.memory-card').getByRole('button', { name: '回忆操作' }).click();
   await page.locator('.memory-card').getByText('删除', { exact: true }).click();
   await until(() => prompt, 'paused deletion confirmation');
   assert.match(prompt, /暂停.*重新启用后删除可能同步到另一台设备.*同时编辑.*同步冲突/);
@@ -556,24 +560,31 @@ test('a settings change during deletion confirmation requires another confirmati
   const f = await fixture(t), ctx = await f.context(), page = await open(ctx, f.origin);
   const other = await open(ctx, f.origin);
   await create(page, '跨页面确认的回忆');
+  const entry = page.locator('.memory-card').filter({ hasText: '跨页面确认的回忆' });
+  await entry.getByRole('button', { name: '回忆操作' }).click();
+  const remove = entry.getByText('删除', { exact: true });
   let prompt = '';
   page.once('dialog', async dialog => {
     prompt = dialog.message();
     await other.evaluate(async () => {
-      await (await import('./storage.js')).writeSyncSettings({ enabled: false, baseUrl: 'http://localhost:9', token: '', tokenOrigin: '' });
+      const { importMemories, writeSyncSettings } = await import('./storage.js');
+      await importMemories([{
+        id: 'unrelated', date: '2025-03-01', text: '另一条回忆', createdAt: 1, updatedAt: 1, media: []
+      }]);
+      await writeSyncSettings({ enabled: false, baseUrl: 'http://localhost:9', token: '', tokenOrigin: '' });
     });
     await dialog.accept();
   });
-  await page.locator('.memory-card').getByText('删除', { exact: true }).click();
+  await remove.click();
   await until(async () => (await page.locator('#toast').innerText()).includes('同步设置已变化'), 'changed settings block deletion');
   assert.match(prompt, /尚未配置同步.*仅发生在本机/);
-  assert.equal((await state(page)).memories.length, 1);
+  assert.equal((await state(page)).memories.length, 2);
   prompt = '';
   page.once('dialog', dialog => { prompt = dialog.message(); return dialog.dismiss(); });
-  await page.locator('.memory-card').getByText('删除', { exact: true }).click();
+  await remove.click();
   await until(() => prompt, 'updated deletion confirmation');
   assert.match(prompt, /暂停.*重新启用后删除可能同步到另一台设备/);
-  assert.equal((await state(page)).memories.length, 1);
+  assert.equal((await state(page)).memories.length, 2);
   assert.deepEqual(f.errors, []);
 });
 
@@ -585,6 +596,7 @@ test('a deletion can synchronize to the other device', { timeout: 60000 }, async
   await configure(b, f.baseUrl, f.token);
   await until(() => b.locator('.memory-card').filter({ hasText: '可同步删除的回忆' }).count(), 'second device receives record');
   a.once('dialog', dialog => dialog.accept());
+  await a.locator('.memory-card').filter({ hasText: '可同步删除的回忆' }).getByRole('button', { name: '回忆操作' }).click();
   await a.locator('.memory-card').filter({ hasText: '可同步删除的回忆' }).getByText('删除', { exact: true }).click();
   await until(async () => (await state(a)).memories.length === 0 &&
     (await a.locator('#sync-status').innerText()).includes('上次同步成功'), 'deletion published');
@@ -605,6 +617,7 @@ test('concurrent deletion and edit pause and permit an empty backup', { timeout:
   await edit(b, '唯一的合成回忆', '另一端的并发编辑');
   let prompt = '';
   a.once('dialog', dialog => { prompt = dialog.message(); return dialog.accept(); });
+  await a.locator('.memory-card').filter({ hasText: '唯一的合成回忆' }).getByRole('button', { name: '回忆操作' }).click();
   await a.locator('.memory-card').filter({ hasText: '唯一的合成回忆' }).getByText('删除', { exact: true }).click();
   await until(() => prompt, 'enabled deletion confirmation');
   assert.match(prompt, /删除可能同步到另一台设备.*同时编辑.*同步冲突.*暂停.*两端核对/);
@@ -620,7 +633,7 @@ test('concurrent deletion and edit pause and permit an empty backup', { timeout:
   await a.locator('#export-button').click();
   const backup = await readFile(await (await downloadPromise).path());
   const cContext = await f.context(), c = await open(cContext, f.origin);
-  await c.locator('.app-header [data-open-backup]').click();
+  await c.locator('.app-sidebar [data-open-backup]').click();
   await c.locator('#import-input').setInputFiles({ name: 'empty.ours', mimeType: 'application/octet-stream', buffer: backup });
   await until(async () => (await c.locator('#backup-status').innerText()).includes('新增 0 条'), 'empty backup restored');
   assert.equal((await state(c)).memories.length, 0);

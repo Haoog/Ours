@@ -5,6 +5,7 @@ const STORE = 'memories';
 const META = 'sync-meta';
 const STATE = 'state';
 const SETTINGS = 'settings';
+const DRAFT_PREFIX = 'editor-draft:';
 let dbPromise;
 
 // Like the engine's revisions, these use 128 fresh random bits for each write.
@@ -31,7 +32,10 @@ export function openDatabase() {
         const db = request.result;
         if (settled) { db.close(); return; }
         settled = true;
-        db.onversionchange = () => { db.close(); dbPromise = null; };
+        const connection = dbPromise;
+        const clearConnection = () => { if (dbPromise === connection) dbPromise = null; };
+        db.onclose = clearConnection;
+        db.onversionchange = () => { db.close(); clearConnection(); };
         resolve(db);
       };
       request.onerror = () => { if (!settled) { settled = true; reject(request.error || new Error('无法打开本地存储。')); } };
@@ -48,9 +52,24 @@ function finish(tx) {
     tx.onerror = () => {}; // onabort reports the transaction's error once.
   });
 }
-function writeTransaction(db, stores) {
-  // Older implementations ignore the optional durability hint; never split a transaction.
-  return db.transaction(stores, 'readwrite', { durability: 'strict' });
+function writeTransaction(db, stores, durability = 'strict') {
+  try { return db.transaction(stores, 'readwrite', { durability }); }
+  catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return db.transaction(stores, 'readwrite');
+  }
+}
+
+// Older versions could persist active content. Keep the original bytes and
+// metadata, but prevent stored media from opening as a same-origin document.
+function neutralizeActiveMedia(record) {
+  if (!Array.isArray(record?.media)) return record;
+  for (const item of record.media) {
+    if (item?.blob instanceof Blob && /svg|xml|html/i.test(item.blob.type)) {
+      item.blob = item.blob.slice(0, item.blob.size, 'application/octet-stream');
+    }
+  }
+  return record;
 }
 function requireState(state) {
   if (!state || typeof state.revision !== 'string' || !state.revision ||
@@ -118,7 +137,7 @@ export async function readLocal() {
   const state = tx.objectStore(META).get(STATE);
   await finish(tx);
   const meta = requireState(state.result);
-  return { revision: meta.revision, memories: memories.result, baseline: meta.baseline, pending: meta.pending };
+  return { revision: meta.revision, memories: memories.result.map(neutralizeActiveMedia), baseline: meta.baseline, pending: meta.pending };
 }
 
 // Backup and import preview must remain usable if sync metadata is damaged.
@@ -128,7 +147,7 @@ export async function listMemories() {
   const tx = db.transaction(STORE, 'readonly');
   const memories = tx.objectStore(STORE).getAll();
   await finish(tx);
-  return memories.result;
+  return memories.result.map(neutralizeActiveMedia);
 }
 
 // Compare and replace all synchronized values in one transaction; a mismatch writes nothing.
@@ -159,7 +178,42 @@ export async function compareAndSwap({ expectedRevision, nextRevision, memories,
   return matched ? nextRevision : null;
 }
 
-async function writeMemory(memoryOrId, { expectedRevision, expectedSyncSettings, insertOnly = false, remove = false } = {}) {
+// Drafts use their own keys in the existing store, outside sync state and backups.
+export async function listEditorDrafts() {
+  const db = await openDatabase();
+  const tx = db.transaction(META, 'readonly');
+  const drafts = tx.objectStore(META).getAll(IDBKeyRange.bound(DRAFT_PREFIX, 'editor-draft;', false, true));
+  await finish(tx);
+  return drafts.result.map(neutralizeActiveMedia);
+}
+
+export async function readEditorDraft(key) {
+  const db = await openDatabase();
+  const tx = db.transaction(META, 'readonly');
+  const draft = tx.objectStore(META).get(DRAFT_PREFIX + key);
+  await finish(tx);
+  return neutralizeActiveMedia(draft.result);
+}
+
+function changeDraft(meta, key, expectedVersion, draft) {
+  const request = meta.get(DRAFT_PREFIX + key);
+  request.addEventListener('success', () => {
+    if (request.result?.version !== expectedVersion) return;
+    if (draft) meta.put(draft, DRAFT_PREFIX + key);
+    else meta.delete(DRAFT_PREFIX + key);
+  });
+  return request;
+}
+
+export async function writeEditorDraft(key, expectedVersion, draft) {
+  const db = await openDatabase();
+  const tx = writeTransaction(db, META, draft ? 'relaxed' : 'strict');
+  const request = changeDraft(tx.objectStore(META), key, expectedVersion, draft);
+  await finish(tx);
+  return request.result?.version === expectedVersion;
+}
+
+async function writeMemory(memoryOrId, { expectedRevision, expectedSyncSettings, insertOnly = false, remove = false, editorDraft } = {}) {
   const db = await openDatabase();
   const tx = writeTransaction(db, [STORE, META]);
   const done = finish(tx);
@@ -183,6 +237,7 @@ async function writeMemory(memoryOrId, { expectedRevision, expectedSyncSettings,
         if (remove) store.delete(memoryOrId);
         else if (insertOnly) store.add(memoryOrId);
         else store.put(memoryOrId);
+        if (editorDraft) changeDraft(meta, editorDraft.key, editorDraft.version);
         // Do not touch the baseline or pending journal, even if a network write is uncertain.
         meta.put({ ...state, revision: randomId() }, STATE);
       };

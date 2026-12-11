@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict')
-const { createHash } = require('node:crypto')
+const crypto = require('node:crypto')
+const { createHash } = crypto
 const { EventEmitter } = require('node:events')
 const fs = require('node:fs')
 const os = require('node:os')
@@ -22,7 +23,19 @@ function loadTS(file, imports = {}, globals = {}) {
   return context
 }
 
-async function verifyServer() {
+function loadComposeStore(imports, globals) {
+  const mediaUpload = loadTS('miniprogram/services/media-upload.ts', {}, globals).exports
+  const store = loadTS('miniprogram/services/store.ts', {
+    './cloud-api': imports['../../services/cloud-api'], './session': imports['../../services/session'],
+    './media-upload': mediaUpload,
+  }, globals).exports
+  const compose = loadTS('miniprogram/pages/compose/compose-store.ts', {
+    ...imports, '../../services/media-upload': mediaUpload, '../../services/store': store,
+  }, globals).exports
+  return { exports: { ...store, ...compose } }
+}
+
+async function verifyServer(securityOnly = false) {
   const realSdk = require(path.join(root, 'cloudfunctions/ours/node_modules/wx-server-sdk'))
   realSdk.init({ env: 'offline-test' })
   const realCommand = realSdk.database().command
@@ -43,6 +56,8 @@ async function verifyServer() {
     },
   }, moments: {}, moment_likes: {}, moment_comments: {}, rants: {} }
   const removedFiles = []
+  const deleteBatches = []
+  const cloudEnv = {}
   let failFiles = false
   let omitDeleteResults = false
   let failTransaction = false
@@ -52,9 +67,14 @@ async function verifyServer() {
   let uploadHook = null
   let zipHook = null
   let measureHook = null
+  let syntheticFileBytes = 100
   let transactionTail = Promise.resolve()
+  let failMomentRead = false
+  let documentReads
   const snapshotContents = new Map()
   const unreadableFiles = new Set()
+  let signMediaFiles
+  let drawOldMomentOffset = crypto.randomInt
   let nextResponse = { statusCode: 200, headers: { 'content-length': '300' } }
   const fakeHttps = {
     request(url, options, callback) {
@@ -66,22 +86,39 @@ async function verifyServer() {
   }
   const matches = (row, filter) => {
     if (filter.or) return filter.or.some(part => matches(row, part))
+    if (filter.and) return filter.and.every(part => matches(row, part))
     return Object.entries(filter).every(([key, expected]) => {
       const actual = key.split('.').reduce((value, part) => value?.[part], row)
+      if (expected?.exists !== undefined) return (actual !== undefined) === expected.exists
       if (expected?.gt !== undefined) return actual > expected.gt
-      if (expected?.lt !== undefined) return actual < expected.lt
-      if (expected?.in) return expected.in.includes(actual)
+      if (expected?.lt !== undefined) return actual < expected.lt && (expected.gte === undefined || actual >= expected.gte)
+      if (expected?.neq !== undefined) return actual !== expected.neq
+      if (expected?.nin) return !expected.nin.includes(actual)
+      if (expected?.gte !== undefined) return actual >= expected.gte && (expected.lte === undefined || actual <= expected.lte)
+      if (expected?.lte !== undefined) return actual <= expected.lte
+      if (expected instanceof RegExp) return typeof actual === 'string' && expected.test(actual)
+      if (expected?.in) {
+        const values = key.split('.').reduce((items, part) => items.flatMap(item => item?.[part] ?? []), [row])
+        return values.some(value => expected.in.includes(value))
+      }
       return actual === expected
     })
   }
   const db = {
+    RegExp: ({ regexp, options }) => new RegExp(regexp, options),
     command: {
       remove: () => ({ remove: true }),
       set: value => ({ __set: value }),
       or: or => ({ or }),
+      and: and => ({ and }),
+      exists: exists => ({ exists }),
       gt: gt => ({ gt }),
+      gte: gte => ({ gte, and: upper => ({ gte, ...upper }) }),
+      lte: lte => ({ lte }),
       lt: lt => ({ lt }),
+      neq: neq => ({ neq }),
       in: values => ({ in: values }),
+      nin: values => ({ nin: values }),
     },
     collection(name) {
       documents[name] ||= {}
@@ -101,7 +138,7 @@ async function verifyServer() {
             return 0
           })
           const result = { data: rows.slice(offset, offset + size).map(clone) }
-          if (afterQuery) await afterQuery(name, result)
+          if (afterQuery) await afterQuery(name, result, { filter, size })
           return result
         },
         async remove() {
@@ -111,8 +148,18 @@ async function verifyServer() {
       return {
         where: query,
         doc(id) {
+          const read = async fields => {
+            documentReads?.push({ name, id, fields })
+            if (failMomentRead && name === 'moments') throw new Error('database read unavailable')
+            const data = documents[name][id] ? clone(documents[name][id]) : null
+            if (!data || !fields) return { data }
+            const inclusive = Object.values(fields).includes(true)
+            return { data: Object.fromEntries(Object.entries(data).filter(([key]) => inclusive
+              ? key === '_id' || fields[key] === true : fields[key] !== false)) }
+          }
           return {
-            async get() { return { data: documents[name][id] ? clone(documents[name][id]) : null } },
+            get: () => read(),
+            field: fields => ({ get: () => read(fields) }),
             async set({ data }) { documents[name][id] = { ...clone(data), _id: id } },
             async remove() { delete documents[name][id] },
             async update({ data }) {
@@ -147,8 +194,13 @@ async function verifyServer() {
       try { return await run(transaction) } catch (error) { documents = before; throw error } finally { unlock() }
     },
   }
+  const reviewRequests = []
   const sdk = {
-    init() {}, database: () => db, getWXContext: () => ({ OPENID: currentOpenid }),
+    openapi: { security: { async msgSecCheck(request) {
+      reviewRequests.push(request)
+      return { result: { suggest: 'review' } }
+    } } },
+    init() {}, database: () => db, getWXContext: () => ({ OPENID: currentOpenid, ENV: 'test' }),
     async uploadFile({ cloudPath, fileContent }) {
       const fileID = `cloud://test.bucket/${cloudPath}`
       snapshotContents.set(fileID, JSON.parse(fileContent.toString('utf8')))
@@ -156,6 +208,7 @@ async function verifyServer() {
       return { fileID }
     },
     async getTempFileURL({ fileList }) {
+      if (signMediaFiles) return signMediaFiles(fileList)
       return { fileList: fileList.map(fileID => unreadableFiles.has(fileID)
         ? { fileID, status: -503003 }
         : { fileID, tempFileURL: 'https://example.invalid/media', status: 0 }) }
@@ -165,30 +218,285 @@ async function verifyServer() {
       return { fileContent: Buffer.from(JSON.stringify(snapshotContents.get(fileID))) }
     },
     async deleteFile({ fileList }) {
+      deleteBatches.push([...fileList])
+      assert(fileList.length <= 50)
       if (!failFiles) removedFiles.push(...fileList)
       if (omitDeleteResults) return { fileList: [] }
       return { fileList: fileList.map(fileID => ({ fileID, status: failFiles ? -503001 : 0 })) }
     },
   }
   const context = vm.createContext({
-    exports: {}, console, Date, Buffer, process: { env: {} },
-    require: id => id === 'wx-server-sdk' ? sdk : id === 'https' ? fakeHttps : id === './backup' ? { planFiles: async (_cloud, files) => [files.map(file => ({ ...file, size: 100 }))], zipBackupPart: (...args) => zipHook(...args) } : require(id),
+    exports: {}, console, Date, Buffer, URL, performance, setTimeout, clearTimeout, process: { env: cloudEnv },
+    require: id => id === 'wx-server-sdk' ? sdk : id === 'https' ? fakeHttps : id === 'crypto'
+      ? { ...crypto, randomInt: max => drawOldMomentOffset(max) } : id === './backup' ? {
+      ...require('../cloudfunctions/ours/backup'),
+      planFiles: async (_cloud, files) => ({ groups: [files.map(file => ({ ...file, size: 100 }))] }),
+      zipBackupPart: (...args) => zipHook(...args),
+    } : id === './curated' ? require('../cloudfunctions/ours/curated')
+      : id === './wishes' ? require('../cloudfunctions/ours/wishes') : require(id),
     readRecords: name => Object.values(documents[name] || {}).map(clone),
     onMeasure: async () => { if (measureHook) await measureHook() },
+    getSyntheticFileBytes: () => syntheticFileBytes,
   })
   vm.runInContext(fs.readFileSync(path.join(root, 'cloudfunctions/ours/index.js'), 'utf8') + `
-    assertTextSafe = async () => {};
     const originalMeasurements = [measureCloudFileSizes, measureCloudFileBytes];
     globalThis.restoreMediaMeasurements = () => {
       [measureCloudFileSizes, measureCloudFileBytes] = originalMeasurements;
     };
-    measureCloudFileSizes = async ids => { await onMeasure(); return new Map(ids.map(id => [id, 100])); };
+    measureCloudFileSizes = async ids => { await onMeasure(); return new Map(ids.map(id => [id, getSyntheticFileBytes()])); };
     measureCloudFileBytes = async ids => { await onMeasure(); return ids.length * 100; };
-    globalThis.api = { addMoment, deleteMoment, cleanupUploadedFiles, drainMediaCleanup, updateMoment, setMomentLike, compareMomentOrder,
+    globalThis.api = { addMoment, deleteMoment: (openid, payload) => deleteRecord(openid, payload, 'moments', payload.momentId, deleteMoment),
+      cleanupUploadedFiles, drainMediaCleanup: coupleId => runMediaCleanup('a', coupleId), updateMoment, setMomentLike, compareMomentOrder,
       createPartnerInvite, joinPartnerInvite, getAllByWhere, redeemAccessCode, seedDemoData, queryMomentsPage, getMomentNeighbors, deleteCloudFiles, cloudFileInPath,
       prevDayKey, daysUntilAnniversary, dateKeyEpoch, rebuildUsage, listComments, listAnniversaries, deleteComment, deleteAnniversary,
       addComment, addAnniversary, updateStartDate, requestContentLength, listMapPlaces, listMomentCollections };
   `, context)
+  const invoke = (action, payload = {}) => context.exports.main({ action, payload: { coupleId: 'space', ...payload } })
+  if (securityOnly) {
+    const couple = () => documents.couples.space
+    const ownedAvatar = 'cloud://test.bucket/avatars/space/owner.jpg'
+    const otherAvatar = 'cloud://test.bucket/avatars/elsewhere/sample.jpg'
+    const ownedImage = 'cloud://test.bucket/moments/space/images/record.jpg'
+    const ownedVoice = 'cloud://test.bucket/moments/space/voices/record.mp3'
+    const fingerprint = value => createHash('sha256').update(value).digest('hex')
+    const publish = (extra = {}) => invoke('addMoment', { requestId: 'security-record-0001', content: '样例回忆', ...extra })
+    const profile = payload => invoke('updateProfile', payload)
+    for (const [input, message] of [
+      [{ nickname: '琴'.repeat(33) }, /昵称无效.*32/],
+      [{ nickname: '  ' }, /请输入昵称/],
+      [{ nickname: { text: '非法类型' } }, /昵称无效/],
+      [{ avatarUrl: otherAvatar }, /头像地址无效/],
+    ]) {
+      const result = await profile({ writeId: 'profiletest:1', writeBase: {}, ...input })
+      assert.equal(result.ok, false)
+      assert.match(result.error, message)
+      assert.equal(Object.hasOwn(result, 'resultUncertain'), false)
+      assert.deepEqual(couple().spaceGate.tickets, {})
+      assert.equal(couple().profileWriteVersions, undefined)
+    }
+    console.log('PASS: invalid profile values are definite rejections under a write lease')
+    assert.equal((await profile({ nickname: '  阿甲  ', avatarUrl: ownedAvatar })).ok, true)
+    assert.equal(couple().memberA.nickname, '阿甲')
+    assert.equal((await profile({ avatarUrl: 'https://example.invalid/avatar.png' })).ok, true)
+    assert(Object.values(couple().mediaCleanup).some(task => task.fileIDs?.includes(ownedAvatar)))
+    assert.equal(reviewRequests.length, 0)
+    assert.match((await publish({ voices: [{ fileID: { id: ownedImage } }] })).error, /无效的媒体/)
+    const published = await publish({ images: [ownedImage], voices: [{ fileID: ownedVoice, duration: 3 }],
+      location: { name: ' 公园 ', address: '湖边', city: '苏州', latitude: 31, longitude: 120, extra: '忽略' } })
+    assert.equal(published.ok, true, published.error)
+    assert.deepEqual(clone(published.data.location), { name: '公园', address: '湖边', city: '苏州', latitude: 31, longitude: 120 })
+    assert.match((await invoke('updateMoment', { momentId: published.data.id, location: { address: 123 } })).error, /地点文字无效/)
+    assert.equal((await invoke('updateMoment', { momentId: published.data.id, location: { address: '新地址' } })).ok, true)
+    assert.deepEqual(reviewRequests.map(row => row.content), ['样例回忆', '样例回忆'])
+
+    couple().status = 'suspended'
+    assert.match((await invoke('runMediaCleanup')).error, /已被暂停/)
+    assert.equal(couple().spaceGate.backup, null)
+    assert.match((await invoke('createCouple')).error, /已被暂停/)
+    couple().status = 'active'
+    const expiredPath = 'moments/space/images/1000000000000_old.jpg'
+    couple().mediaCleanup.expiredIntent = { cloudPath: expiredPath, readyAt: Date.now() - 1 }
+    assert.equal((await invoke('runMediaCleanup')).ok, true)
+    assert(!couple().mediaCleanup.expiredIntent)
+    assert(removedFiles.includes(ownedAvatar))
+    const task = { readyAt: Date.now() + 60000, fileIDs: [ownedImage] }
+    const normalQueue = couple().mediaCleanup
+    couple().mediaCleanup = Object.fromEntries(Array.from({ length: 500 }, (_, index) => ['queued-' + index, task]))
+    couple().mediaCleanup['queued-0'] = { cloudPath: expiredPath, readyAt: Date.now() - 1 }
+    const register = cloudPath => invoke('registerUploadIntent', { cloudPath })
+    assert.equal((await register('moments/space/images/1796740000000_cap.jpg')).ok, true)
+    assert.equal(Object.keys(couple().mediaCleanup).length, 500)
+    assert(!couple().mediaCleanup['queued-0'])
+    assert.match((await register('moments/space/images/1796740000000_over.jpg')).error, /清理队列已满/)
+    couple().mediaCleanup = normalQueue
+    assert.match((await invoke('resolveMediaUrls', { fileIDs: Array(101).fill(ownedImage) })).error, /100/)
+    assert.match((await invoke('getMomentsStats', { year: 2026, month: 1.5 })).error, /有效年月/)
+    documents.moments.system = { _id: 'system', coupleId: 'space', kind: 'system' }
+    const systemLike = await invoke('setMomentLike', { momentId: 'system', liked: true })
+    assert.deepEqual({ ...systemLike }, { ok: false, error: '系统动态不能点赞' })
+    for (const action of ['addComment', 'addCommentOnce']) {
+      const comment = await invoke(action, { momentId: published.data.id, content: '🎹'.repeat(501) })
+      assert.deepEqual({ ...comment }, { ok: false, error: '留言最多 500 个字哦', commentRejected: true })
+    }
+
+    couple().curatedBooks = [{ id: 'book', title: '合辑', version: 3, ids: [published.data.id] }]
+    assert.equal((await invoke('deleteMoment', { momentId: published.data.id })).ok, true)
+    assert.deepEqual(couple().curatedBooks, [{ id: 'book', title: '合辑', version: 4, ids: [] }])
+    couple().memberB = null
+    const invitation = await invoke('createPartnerInvite')
+    assert.equal(invitation.ok, true, invitation.error)
+    currentOpenid = 'c'
+    const join = details => invoke('joinCouple', { inviteToken: invitation.data.token || invitation.data.inviteToken, ...details })
+    assert.match((await join({ avatarUrl: otherAvatar })).error, /头像地址无效/)
+    assert.equal((await join({ nickname: '伙伴' })).ok, true)
+    currentOpenid = 'd'
+    const code = 'SECURE2026'
+    documents.access_codes = { [code]: { _id: code, codeHash: fingerprint(code), status: 'unused' } }
+    const redeem = details => invoke('redeemAccessCode', { code, startDate: '2026-01-01', ...details })
+    assert.match((await redeem({ avatarUrl: otherAvatar })).error, /头像地址无效/)
+    assert.equal((await redeem({ nickname: '两人日常' })).ok, true)
+    assert.deepEqual(reviewRequests.map(row => row.content), ['样例回忆', '样例回忆'])
+    console.log('PASS B2-1: avatar ownership and cleanup, private fields, queue limits, inactive cleanup and curated deletion')
+    return
+  }
+  if (process.argv.includes('--record-attachments-only')) {
+    const path = (folder, name) => `cloud://test/moments/space/${folder}/${name}`
+    const retainedCover = path('images', 'same-moment.jpg')
+    const referencedVideo = path('videos', 'other-moment.mp4')
+    const orphan = path('voices', 'remove-me.mp3')
+    const harmless = path('voices', 'still-here.mp3')
+    const live = [{ cover: retainedCover, video: referencedVideo, duration: 2 }]
+    const voices = [{ fileID: orphan, duration: 2 }, { fileID: harmless, duration: 3, legacy: 'retain' }]
+    documents = { couples: { space: { _id: 'space', memberA: { openid: 'a' }, usageVersion: 2,
+      usage: { momentCount: 2, mediaItems: 6, storageBytes: 500 } } }, moments: {
+      target: { _id: 'target', coupleId: 'space', authorRole: 'A', kind: 'post', content: 'Keep', images: [retainedCover],
+        livePhotos: live, voices, mediaBytes: 400, editVersions: { livePhotos: 'a', voices: 'b' } },
+      other: { _id: 'other', coupleId: 'space', authorRole: 'A', kind: 'post', videos: [referencedVideo], mediaBytes: 100 },
+    }, moment_comments: {}, rants: {} }
+    const edit = () => invoke('compareAndRemoveMomentAttachments', { momentId: 'target', livePhotos: [], voices: [{ fileID: harmless, duration: 3 }],
+      baseline: { fields: { livePhotos: live, voices }, versions: { livePhotos: 'a', voices: 'b' } } })
+    const original = clone(documents.moments.target)
+    assert.match((await invoke('compareAndRemoveMomentAttachments', { momentId: 'target', livePhotos: [],
+      baseline: { fields: { livePhotos: live }, versions: { livePhotos: 'expired' } } })).error, /同一字段已在别处修改/)
+    assert.deepEqual(documents.moments.target, original)
+    failRegistration = true
+    const rolledBack = await edit()
+    failRegistration = false
+    assert.match(rolledBack.error, /registration unavailable/)
+    assert.deepEqual(documents.moments.target, original)
+    assert.deepEqual(removedFiles, [])
+    const saved = await edit()
+    assert.equal(saved.ok, true, saved.error)
+    assert.deepEqual(clone(saved.data.voices), [voices[1]])
+    assert.deepEqual(clone(saved.data.images), [retainedCover])
+    assert.deepEqual(Object.values(documents.couples.space.mediaCleanup).flatMap(task => task.fileIDs).sort(), [referencedVideo, orphan].sort())
+    assert.deepEqual(removedFiles, [])
+    const version = clone(documents.moments.target.editVersions)
+    assert.equal((await edit()).ok, true)
+    assert.deepEqual(documents.moments.target.editVersions, version)
+    assert.equal((await invoke('runMediaCleanup')).ok, true)
+    assert.deepEqual(removedFiles, [orphan])
+    assert.deepEqual(documents.moments.other.videos, [referencedVideo])
+    console.log('PASS: record attachment compare, rollback, replay and reference-aware cleanup')
+    return
+  }
+  if (process.argv.includes('--legacy-media-cleanup-only')) {
+    context.restoreMediaMeasurements()
+    await verifyLegacyMediaEdit()
+    await verifyLargeCleanup()
+    return
+  }
+  if (process.argv.includes('--activation-recovery-only')) {
+    const { runtime } = require('./verify-page-entry-recovery.cjs')
+    const turn = () => new Promise(resolve => setImmediate(resolve))
+    const main = (action, payload) => context.exports.main({ action, payload })
+    const failedRead = { ok: false, error: 'fixture read unavailable' }
+    const redeemCount = run => run.requests.filter(({ action }) => action === 'redeemAccessCode').length
+    documents.access_codes = {}
+    function prepareCode(code) {
+      documents.access_codes[code] = {
+        _id: code, codeHash: createHash('sha256').update(code).digest('hex'), status: 'unused',
+      }
+    }
+    async function openSetup(run, code) {
+      const setup = run.page('setup')
+      await setup.onLoad()
+      setup.dispatch('onCodeInput', { detail: { value: code } })
+      return setup
+    }
+
+    const code = 'ABCD1234'
+    currentOpenid = 'activation-owner'
+    prepareCode(code)
+    let createdId
+    let readResult
+    const run = runtime(null, async (action, payload) => {
+      if (action === 'bootstrap' && readResult) return readResult
+      const result = await main(action, payload)
+      if (action === 'redeemAccessCode') {
+        assert.equal(result.ok, true, result.error)
+        createdId = result.data.id
+        readResult = failedRead
+        return new Promise(() => {})
+      }
+      return result
+    })
+    const app = run.launch({})
+    const setup = await openSetup(run, code)
+    const submission = setup.dispatch('onSubmit')
+    await turn()
+    assert.ok(createdId)
+    assert.equal(documents.access_codes[code].coupleId, createdId)
+    assert.equal(setup.data.submitting, true)
+    await setup.dispatch('onSubmit')
+    assert.equal(redeemCount(run), 1)
+    await submission
+    assert.equal(setup.data.submissionError?.message, '暂时无法连接，请稍后重试')
+    assert.equal(setup.data.submitting, false)
+    assert.equal(setup.loadingVisible, false)
+    await Promise.all([setup.dispatch('onSubmit'), setup.dispatch('onSubmit')])
+    assert.equal(redeemCount(run), 1)
+    assert.equal(setup.data.activated, false)
+
+    let finishRead
+    readResult = new Promise(resolve => { finishRead = resolve })
+    run.reconnect()
+    setup.onHide()
+    app.onShow({})
+    setup.onShow()
+    readResult = null
+    finishRead(failedRead)
+    await turn()
+    assert.equal(setup.data.activated, true)
+    assert.equal(setup.data.submissionError, null)
+    assert.equal(run.session().getSession().coupleId, createdId)
+    assert.equal(run.native.tab.length, 1)
+    assert.equal(redeemCount(run), 1)
+    assert.deepEqual(run.native.modal, [])
+    console.log('PASS: timed-out activation stays read-only until foreground confirmation')
+
+    for (const [account, nextCode, omittedField] of [
+      ['old-cloud-owner', 'EFGH5678', 'viewer'],
+      ['partial-receipt-owner', 'JKLM9012', 'id'],
+    ]) {
+      currentOpenid = account
+      prepareCode(nextCode)
+      let partialRead = false
+      const next = runtime(null, async (action, payload) => {
+        const result = await main(action, payload)
+        if (action === 'redeemAccessCode' && result.ok) {
+          delete result.data[omittedField]
+          partialRead = omittedField === 'id'
+        } else if (action === 'bootstrap' && partialRead) {
+          delete result.data.couple.id
+        }
+        return result
+      })
+      next.launch({})
+      const page = await openSetup(next, nextCode)
+      await page.dispatch('onSubmit')
+      if (omittedField === 'id') {
+        assert.equal(page.data.activated, false)
+        assert.equal(page.data.submissionError?.message, '无法确认空间身份，请重试')
+        assert.equal(page.data.submitting, false)
+        assert.deepEqual(next.native.tab, [])
+        partialRead = false
+        next.reconnect()
+        await turn()
+      }
+      const session = next.session().getSession()
+      assert.equal(session.openid, account)
+      assert.equal(session.coupleId, documents.access_codes[nextCode].coupleId)
+      assert.ok(session.coupleId)
+      assert.notEqual(session.coupleId, createdId)
+      assert.equal(page.data.activated, true)
+      assert.equal(page.data.submitting, false)
+      assert.equal(page.data.submissionError, null)
+      assert.equal(redeemCount(next), 1)
+    }
+    console.log('PASS: independent accounts activate with legacy and partial receipts')
+    return
+  }
   const api = context.api
   assert.equal(api.prevDayKey('2024-03-01'), '2024-02-29')
   assert.equal(api.prevDayKey('2026-01-01'), '2025-12-31')
@@ -208,22 +516,98 @@ async function verifyServer() {
     legacy: { _id: 'legacy', coupleId: 'space', title: '历史纪念日', date: '2020-12-10' },
     past: { _id: 'past', coupleId: 'space', title: '一次性纪念日', date: '2026-11-19', yearly: false },
   }
+  let nextAnniversaryTime = anniversaryNow.getTime()
   context.Date = class extends Date {
-    constructor(...args) { super(...(args.length ? args : [anniversaryNow.getTime()])) }
-    static now() { return anniversaryNow.getTime() }
+    constructor(...args) { super(...(args.length ? args : [nextAnniversaryTime])) }
+    static now() { return nextAnniversaryTime }
   }
   try {
     const payload = { coupleId: 'space' }
-    const list = await context.exports.main({ action: 'listAnniversaries', payload })
-    assert.equal(list.ok, true, list.error)
-    assert.deepEqual(clone(list.data.map(({ id, daysLeft }) => [id, daysLeft])), [['legacy', 20], ['past', -1], ['future', 376]])
-    const next = await context.exports.main({ action: 'getNextAnniversary', payload })
-    assert.deepEqual(clone(next), {
-      ok: true, data: { id: 'legacy', title: '历史纪念日', date: '2020-12-10', daysLeft: 20, label: '还有 20 天' },
-    })
+    const call = async (action, data = {}) => {
+      const result = await context.exports.main({ action, payload: { ...payload, ...data } })
+      assert.equal(result.ok, true, result.error)
+      return clone(result.data)
+    }
+    const list = await call('listAnniversaries')
+    assert.deepEqual(list.map(({ id, daysLeft }) => [id, daysLeft]), [['legacy', 20], ['past', -1], ['future', 376]])
+    for (let i = 0; i < 205; i++) {
+      const id = `paging-${String(i).padStart(3, '0')}`
+      documents.anniversaries[id] = { _id: id, coupleId: 'space', title: '分页记录', date: '2028-01-01', yearly: false }
+    }
+    let scans = 0
+    afterQuery = name => { if (name === 'anniversaries') scans++ }
+    const next = () => call('getNextAnniversary')
+    const original = await next()
+    assert.deepEqual(original, { id: 'legacy', title: '历史纪念日', date: '2020-12-10', daysLeft: 20, label: '还有 20 天' })
+    assert.equal(scans, 3)
+    currentOpenid = 'b'
+    assert.deepEqual(await next(), original)
+    currentOpenid = 'a'
+    assert.equal(scans, 3, 'same-day reads from either partner reuse the scan')
+
+    const fields = { title: '今天新增', date: '2026-11-20', yearly: false }
+    const addRequest = { ...fields, requestId: 'anniversary-cache-fixture' }
+    const added = await call('addAnniversaryOnce', addRequest)
+    assert.equal((await next()).label, '就是今天')
+    assert.equal(scans, 6)
+    await call('addAnniversaryOnce', addRequest)
+    await next()
+    assert.equal(scans, 6, 'idempotent retry preserves the cache')
+
+    const editRequest = {
+      anniversaryId: added.id, requestId: `${nextAnniversaryTime}_cachefixture01`,
+      baseline: fields, changes: { title: '改过的纪念日' },
+    }
+    await call('updateAnniversaryOnce', editRequest)
+    const reviewCount = reviewRequests.length
+    const previousGate = documents.couples.space.spaceGate
+    const occupiedGate = { tickets: {}, backup: { token: 'occupied', expiresAt: nextAnniversaryTime + 60000 } }
+    documents.couples.space.spaceGate = clone(occupiedGate)
+    try {
+      assert.deepEqual(await call('updateAnniversaryOnce', editRequest), { requestId: editRequest.requestId })
+      assert.equal(reviewRequests.length, reviewCount, 'a confirmed edit skips moderation on retry')
+      assert.deepEqual(documents.couples.space.spaceGate, occupiedGate, 'a confirmed edit needs no lease')
+    } finally {
+      documents.couples.space.spaceGate = previousGate
+    }
+    assert.equal((await next()).title, '改过的纪念日')
+    await call('deleteAnniversary', { anniversaryId: added.id })
+    assert.deepEqual(await next(), original)
+    assert.equal(scans, 12)
+    nextAnniversaryTime += 86400000
+    assert.equal((await next()).daysLeft, 19, 'refreshes at midnight in Beijing')
+    assert.equal(scans, 15)
+    await next()
+    assert.equal(scans, 15)
+    console.log('PASS: 208 anniversaries use 3 queries on first read, 0 on the same day; writes and Beijing midnight invalidate the result')
+
+    nextAnniversaryTime += 86400000
+    let partnerWroteDuringScan = false
+    afterQuery = async name => {
+      if (name !== 'anniversaries') return
+      scans++
+      if (partnerWroteDuringScan) return
+      partnerWroteDuringScan = true
+      currentOpenid = 'b'
+      try {
+        await call('updateAnniversary', { anniversaryId: 'legacy', title: '伴侣的新标题', date: '2020-12-10', yearly: true })
+      } finally { currentOpenid = 'a' }
+    }
+    const updated = await next()
+    assert.equal(updated.title, '伴侣的新标题')
+    assert.equal(scans, 21, 'a change during the scan retries against the new revision')
+    assert.deepEqual(await next(), updated)
+    assert.equal(scans, 21)
+    nextAnniversaryTime += 5 * 60 * 1000
+    assert.deepEqual(await next(), updated)
+    assert.equal(scans, 24, 'warm cache expires on the same day')
+    console.log('PASS: an in-flight anniversary scan cannot replace a partner update with stale data')
   } finally {
     context.Date = Date
+    currentOpenid = 'a'
+    afterQuery = null
     delete documents.anniversaries
+    delete documents.couples.space.anniversaryRevision
   }
   assert.equal(await api.requestContentLength('https://example.invalid/file'), 300)
   nextResponse = { statusCode: 206, headers: { 'content-length': '1', 'content-range': 'bytes 0-0/300' } }
@@ -247,6 +631,7 @@ async function verifyServer() {
   const first = await api.addMoment('a', payload)
   const repeat = await api.addMoment('a', payload)
   assert.equal(first.id, repeat.id)
+  assert.equal(documents.couples.space.timelineVersion, 1, 'A publish replay preserves the timeline version')
   assert.equal(Object.keys(documents.moments).length, 1)
   assert.equal(documents.couples.space.usage.momentCount, 1)
   await api.cleanupUploadedFiles('a', { coupleId: 'space', fileIDs: [image] })
@@ -256,6 +641,7 @@ async function verifyServer() {
   await assert.rejects(() => api.updateMoment('b', { coupleId: 'space', momentId: first.id, content: 'wrong owner', momentDate: '2026-10-13' }), /只能编辑/)
   await api.updateMoment('a', { coupleId: 'space', momentId: first.id, content: 'edited', momentDate: '2026-10-12' })
   assert.equal(documents.moments[first.id].content, 'edited')
+  assert.equal(documents.couples.space.timelineVersion, 2)
   const previousStartDate = documents.couples.space.startDate
   documents.couples.space.startDate = '2026-10-13'
   const original = clone(documents.moments[first.id])
@@ -270,6 +656,28 @@ async function verifyServer() {
   assert.equal(updated.sortAt, original.sortAt)
   assert.deepEqual(updated.location, original.location)
   assert.equal(updated.tag, original.tag)
+  const editTarget = { coupleId: 'space', momentId: first.id }
+  const editFields = { content: updated.content, tag: updated.tag || '' }
+  const baseline = { fields: editFields, versions: clone(updated.editVersions) }
+  const compareEdit = payload => context.exports.main({ action: 'compareAndUpdateMomentFields', payload: { ...editTarget, ...payload } })
+  const firstEdit = { content: 'first editor', baseline }
+  assert.equal((await compareEdit(firstEdit)).ok, true)
+  assert.equal((await compareEdit({ tag: 'travel', baseline })).ok, true, 'disjoint edits can use the same original baseline')
+  const beforeReplay = clone(documents.moments[first.id])
+  const versionBeforeReplay = documents.couples.space.timelineVersion
+  assert.equal((await compareEdit(firstEdit)).ok, true, 'replaying a lost response confirms the applied edit')
+  assert.deepEqual(documents.moments[first.id], beforeReplay, 'confirmation does not rewrite the edit or any unrelated field')
+  const conflict = await compareEdit({ content: 'second editor', location: { name: 'Elsewhere' }, baseline })
+  assert.equal(conflict.ok, false)
+  assert.match(conflict.error, /同一字段已在别处修改/)
+  assert.deepEqual(documents.moments[first.id], beforeReplay, 'a conflicting patch is rejected atomically')
+  assert.equal(documents.couples.space.timelineVersion, versionBeforeReplay)
+  await api.updateMoment('a', { ...editTarget, content: editFields.content })
+  const staleReplay = await compareEdit(firstEdit)
+  assert.equal(staleReplay.ok, false, 'a legacy write back to the original value still invalidates the stale baseline')
+  assert.equal(documents.moments[first.id].content, editFields.content)
+  assert.equal(documents.moments[first.id].tag, 'travel')
+  assert.equal((await compareEdit({ content: 'unconditional write' })).ok, false)
   await assert.rejects(() => api.updateMoment('a', { coupleId: 'space', momentId: first.id, momentDate: '2026-10-11' }), /开始日/)
   await assert.rejects(() => api.updateMoment('a', { coupleId: 'space', momentId: first.id, momentDate: '2026-02-29' }), /日期格式/)
   await assert.rejects(() => api.addMoment('a', { ...payload, requestId: 'date_regression', momentDate: original.momentDate }), /开始日/)
@@ -284,21 +692,481 @@ async function verifyServer() {
   assert.equal(removedFiles.length, 0, 'No file deletion before the transaction commits')
   failTransaction = false
   failFiles = true
-  await api.deleteMoment('a', { coupleId: 'space', momentId: first.id })
-  assert(!documents.moments[first.id])
+  const beforeDelete = deleteBatches.length
+  const versionBeforeDelete = documents.couples.space.timelineVersion
+  await api.deleteMoment('b', { coupleId: 'space', momentId: first.id })
+  assert.equal(documents.couples.space.timelineVersion, versionBeforeDelete + 1)
+  assert.deepEqual(Object.keys(documents.moments[first.id]).sort(), ['_id', 'deletedRequestScope'])
+  for (const action of ['getPublishedMoment', 'addMoment']) {
+    const deleted = await context.exports.main({ action, payload })
+    assert.equal(deleted.ok, false)
+    assert.equal(deleted.creationDeleted, true)
+    assert.match(deleted.error, /已发布.*被删除/)
+  }
+  const unknown = await context.exports.main({ action: 'getPublishedMoment', payload: { ...payload, requestId: 'never_submitted' } })
+  assert.equal(unknown.ok, true)
+  assert.equal(unknown.data, null)
+  failMomentRead = true
+  try {
+    const failedReplay = await context.exports.main({ action: 'addMoment', payload })
+    assert.equal(failedReplay.ok, false)
+    assert.equal(failedReplay.resultUncertain, true)
+    assert.equal(failedReplay.creationDeleted, undefined)
+    assert.equal((await context.exports.main({ action: 'getPublishedMoment', payload })).ok, false)
+  } finally {
+    failMomentRead = false
+  }
   assert.equal(documents.couples.space.usage.momentCount, 0)
   assert.equal(Object.keys(documents.couples.space.mediaCleanup).length, 1)
+  assert.equal(deleteBatches.length, beforeDelete, '#94 returns before touching storage')
+  assert.equal(Object.keys(documents.moment_likes).length, 1)
+  await api.drainMediaCleanup('space')
+  assert.deepEqual(Object.values(documents.couples.space.mediaCleanup)[0].fileIDs, [image])
+  assert.equal(Object.keys(documents.moment_likes).length, 0)
   failFiles = false
   for (const task of Object.values(documents.couples.space.mediaCleanup)) task.readyAt = 0
   await api.drainMediaCleanup('space')
   assert(removedFiles.includes(image))
   assert.equal(Object.keys(documents.couples.space.mediaCleanup).length, 0)
   await api.deleteMoment('a', { coupleId: 'space', momentId: first.id })
+  assert.equal(documents.couples.space.timelineVersion, versionBeforeDelete + 1, 'A delete replay preserves the timeline version')
   assert(api.compareMomentOrder(
     { momentDate: '2026-10-13', createdAt: new Date('2026-10-13T18:00:10+08:00').getTime() },
     { momentDate: '2026-10-13', createdAt: new Date('2026-10-13T10:00:50+08:00').getTime() },
   ) < 0)
   console.log('PASS: publish deduplication, protected media, transaction rollback, cleanup retry, edit ownership, stable likes, chronological order')
+
+  const mediaPath = (folder, file) => `cloud://test.bucket/moments/space/${folder}/${file}`
+  const secondPhoto = mediaPath('images', 'second.jpg')
+  const thirdPhoto = mediaPath('images', 'third.jpg')
+  const oldVideo = mediaPath('videos', 'old.mp4')
+  const newVideo = mediaPath('videos', 'replacement.mp4')
+  const newCover = mediaPath('images', 'replacement-cover.jpg')
+  const media = await api.addMoment('a', { ...payload, requestId: 'edit_media_123456',
+    images: [image, secondPhoto, thirdPhoto], videos: [oldVideo] })
+  const mediaTarget = { coupleId: 'space', momentId: media.id }
+  const mediaEdit = async changes => clone(await context.exports.main({
+    action: 'compareAndUpdateMomentFields', payload: { ...mediaTarget, ...changes },
+  }))
+  const mediaBaseline = { fields: { images: media.images, videoMedia: { videos: media.videos, videoCover: '' } } }
+  await api.setMomentLike('b', { ...mediaTarget, liked: true })
+  documents.moment_comments = { note: { coupleId: 'space', momentId: media.id, content: 'shared note' } }
+  const beforeMediaEdit = clone(documents.couples.space.usage)
+  const nextMedia = { images: [thirdPhoto, image], videoMedia: { videos: [newVideo], videoCover: newCover }, baseline: mediaBaseline }
+  const beforeMediaDeletion = removedFiles.length
+  const changedMedia = await mediaEdit(nextMedia)
+  assert.equal(changedMedia.ok, true, changedMedia.error)
+  assert.deepEqual(changedMedia.data.images, [thirdPhoto, image])
+  assert.deepEqual(changedMedia.data.videos, [newVideo])
+  assert.equal(changedMedia.data.videoCover, newCover)
+  assert.equal(changedMedia.data.id, media.id)
+  assert.equal(changedMedia.data.createdAt, media.createdAt)
+  assert.deepEqual(documents.couples.space.usage, beforeMediaEdit, 'the new cover replaces the deleted photo in quota')
+  assert.equal(removedFiles.length, beforeMediaDeletion)
+  const tasks = clone(documents.couples.space.mediaCleanup)
+  assert.deepEqual(Object.values(tasks).flatMap(task => task.fileIDs).sort(), [secondPhoto, oldVideo].sort())
+  const mediaVersion = documents.couples.space.timelineVersion
+  const replay = await mediaEdit(nextMedia)
+  assert.equal(replay.ok, true, replay.error)
+  assert.equal(documents.couples.space.timelineVersion, mediaVersion)
+  assert.deepEqual(documents.couples.space.mediaCleanup, tasks)
+  const staleMedia = await mediaEdit({ ...nextMedia, images: [secondPhoto], content: 'stale write' })
+  assert.match(staleMedia.error, /同一字段/)
+  await api.updateMoment('a', { ...mediaTarget, content: 'legacy text', images: [] })
+  assert.deepEqual(documents.moments[media.id].images, [thirdPhoto, image])
+  await api.drainMediaCleanup('space')
+  assert.equal(Object.values(documents.moment_likes).some(row => row.momentId === media.id), true)
+  assert.equal(documents.moment_comments.note.momentId, media.id)
+  assert.deepEqual(removedFiles.slice(beforeMediaDeletion).sort(), [secondPhoto, oldVideo].sort())
+  const committedMedia = clone(documents.moments[media.id])
+  const committedBaseline = { fields: { images: committedMedia.images,
+    videoMedia: { videos: committedMedia.videos, videoCover: committedMedia.videoCover } }, versions: committedMedia.editVersions }
+  documents.couples.space.quota = { maxStorageBytes: beforeMediaEdit.storageBytes }
+  syntheticFileBytes = 400
+  const overQuota = await mediaEdit({ videoMedia: { videos: [oldVideo], videoCover: newCover }, baseline: committedBaseline })
+  assert.match(overQuota.error, /存储空间额度/)
+  assert.deepEqual(documents.moments[media.id], committedMedia)
+  assert.deepEqual(documents.couples.space.usage, beforeMediaEdit)
+  assert.deepEqual(documents.couples.space.mediaCleanup, {})
+  delete documents.couples.space.quota
+  syntheticFileBytes = 100
+  const noPhotos = await mediaEdit({ images: [], baseline: committedBaseline })
+  assert.equal(noPhotos.ok, true, noPhotos.error)
+  assert.equal(documents.moments[media.id].hasImage, false, 'edited photos update media filters')
+  assert.equal(documents.couples.space.usage.mediaItems, 2)
+  assert.equal(documents.couples.space.usage.storageBytes, 200)
+  await api.deleteMoment('a', mediaTarget)
+  await api.drainMediaCleanup('space')
+  removedFiles.length = 0
+  console.log('PASS A4: media edits atomically preserve interactions, rebalance quota, enqueue only removed files, and replay without writes')
+  {
+    const beforeQ1 = clone(documents)
+    const legacyVideos = [1, 2, 3, 4].map(n => mediaPath('videos', `q1-${n}.mp4`))
+    const legacyCover = mediaPath('images', 'q1-cover.jpg')
+    const legacy = await api.addMoment('a', { ...payload, requestId: 'legacy_q1_123456', images: [],
+      videos: [legacyVideos[0]], videoCover: legacyCover })
+    const shared = await api.addMoment('a', { ...payload, requestId: 'shared_q1_123456', images: [], videos: [legacyVideos[1]] })
+    Object.assign(documents.moments[legacy.id], { videos: legacyVideos, mediaItems: 5, mediaBytes: 500 })
+    documents.couples.space.usage.mediaItems += 3
+    documents.couples.space.usage.storageBytes += 300
+    const legacyBaseline = { fields: { videoMedia: { videos: legacyVideos, videoCover: legacyCover } } }
+    const compareVideo = async (momentId, videos, videoCover, baseline = legacyBaseline) => clone(await context.exports.main({
+      action: 'compareAndUpdateMomentFields', payload: { coupleId: 'space', momentId, videoMedia: { videos, videoCover }, baseline },
+    }))
+    for (const [videos, cover] of [
+      [[legacyVideos[0], newVideo], legacyCover], [[legacyVideos[3], legacyVideos[2]], ''],
+      [[legacyVideos[1], legacyVideos[1]], ''], [[newVideo], ''],
+      [legacyVideos.slice(1), legacyCover], [legacyVideos.slice(0, 2), newCover],
+    ]) assert.match((await compareVideo(legacy.id, videos, cover)).error, /仅可按原顺序/)
+    const sharedBaseline = { fields: { videoMedia: { videos: [legacyVideos[1]], videoCover: '' } } }
+    assert.match((await compareVideo(shared.id, legacyVideos.slice(1), '', sharedBaseline)).error, /仅可按原顺序/)
+    assert.deepEqual(documents.moments[legacy.id].videos, legacyVideos)
+    assert.deepEqual(documents.couples.space.mediaCleanup, {})
+    const remainingLegacy = legacyVideos.slice(2)
+    const editedLegacy = await compareVideo(legacy.id, remainingLegacy, '')
+    assert.equal(editedLegacy.ok, true, editedLegacy.error)
+    assert.deepEqual(editedLegacy.data.videos, remainingLegacy)
+    assert.equal(editedLegacy.data.videoCover, '')
+    assert.deepEqual(Object.values(documents.couples.space.mediaCleanup).flatMap(task => task.fileIDs),
+      [legacyVideos[0], legacyVideos[1], legacyCover])
+    const versionAfterQ1 = documents.couples.space.timelineVersion
+    assert.equal((await compareVideo(legacy.id, remainingLegacy, '')).ok, true)
+    assert.equal(documents.couples.space.timelineVersion, versionAfterQ1)
+    await api.drainMediaCleanup('space')
+    assert.deepEqual(removedFiles, [legacyVideos[0], legacyCover], 'cleanup preserves files referenced by the retained array or another record')
+    assert.deepEqual(documents.couples.space.mediaCleanup, {})
+    documents = beforeQ1
+    removedFiles.length = 0
+    console.log('PASS Q1: legacy video comparison rejects additions and reordering, protects shared files, and clears the removed first clip cover')
+  }
+
+  {
+    const previousMoments = documents.moments
+    const previousOrderVersion = documents.couples.space.momentOrderVersion
+    const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)
+    const cover = 'cloud://test.bucket/moments/space/images/old.jpg'
+    const records = Array.from({ length: 12 }, (_, i) => ({
+      _id: `old-${i + 1}`, coupleId: 'space', kind: 'post',
+      momentDate: `2020-01-${String(i + 1).padStart(2, '0')}`, createdAt: i + 1,
+      content: `旧回忆 ${i + 1}`, ...(i === 0 ? { images: [cover] } : {}),
+    }))
+    const extra = [
+      { _id: 'today', coupleId: 'space', kind: 'post', momentDate: today },
+      { _id: 'unknown-date', coupleId: 'space', kind: 'post', momentDate: '0000-00-00' },
+      { _id: 'system', coupleId: 'space', kind: 'system', momentDate: '2019-01-01' },
+      { _id: 'foreign', coupleId: 'another-space', kind: 'post', momentDate: '2018-01-01' },
+    ]
+    documents.moments = Object.fromEntries([...records, ...extra].map(row => [row._id, row]))
+    documents.couples.space.momentOrderVersion = 3
+    const draw = async (options, remaining) => {
+      const result = await invoke('listMoments', { randomOldPreview: true, ...options })
+      assert.equal(result.ok, true, result.error)
+      assert.equal(result.data.total, records.length)
+      assert.equal(result.data.remaining, remaining)
+      return clone(result.data.items)
+    }
+    drawOldMomentOffset = max => max - 1
+    try {
+      const items = await draw({ today }, 9)
+      assert.deepEqual(items.map(item => item.id), ['old-1', 'old-2', 'old-3'])
+      assert.equal(items[0].coverFileID, cover)
+      assert.equal(items[0].coverSource, 'https://example.invalid/media')
+      assert.deepEqual((await draw({ today: '2026-02-30', limit: 99, excludeIds: ['old-1', 'old-1'] }, 5)).map(item => item.id),
+        ['old-2', 'old-3', 'old-4', 'old-5', 'old-6', 'old-7'])
+      assert.deepEqual((await draw({ today, limit: 6, excludeIds: records.slice(1).map(row => row._id) }, 0)).map(item => item.id), ['old-1'])
+      assert.deepEqual(await draw({ today, excludeIds: records.map(row => row._id) }, 0), [])
+      const fullExclusion = Array.from({ length: 100 }, (_, i) => `unused-${i}`)
+      assert.deepEqual((await draw({ today, limit: 1, excludeIds: [...fullExclusion, 'old-1'] }, 11)).map(item => item.id), ['old-1'])
+
+      documents.moments.legacy = { _id: 'legacy', coupleId: 'space', content: '旧回忆', momentDate: '2020-01-01' }
+      documents.moments.checkin = { _id: 'checkin', coupleId: 'space', kind: 'post', systemKind: 'checkin' }
+      const covers = await invoke('getCollectionCovers', { ids: ['legacy', 'checkin', 'system', 'foreign', 'missing'] })
+      assert.equal(covers.ok, true, covers.error)
+      assert.deepEqual(clone(covers.data), [{ id: 'legacy', excerpt: '旧回忆', src: '' }])
+    } finally {
+      documents.moments = previousMoments
+      documents.couples.space.momentOrderVersion = previousOrderVersion
+      drawOldMomentOffset = crypto.randomInt
+    }
+    console.log('PASS: old moment draws reach beyond the newest eight, stay in scope, and sign the preview cover')
+  }
+
+  {
+    const beforeDetail = clone(documents)
+    const coupleId = 'detail-space'
+    const base = { coupleId, kind: 'post', momentDate: '2024-06-15', authorRole: 'A' }
+    const media = ['photo.jpg', 'clip.mp4', 'live-cover.jpg', 'live.mp4', 'voice.mp3']
+      .map(file => 'cloud://test.bucket/moments/' + coupleId + '/' + file)
+    const signedMedia = []
+    documents.couples[coupleId] = { _id: coupleId, memberA: { openid: 'a' }, memberB: { openid: 'b' },
+      momentOrderVersion: 3, momentTimeVersion: 1, momentQueryVersion: 2, timelineVersion: 7,
+      curatedBooks: [], backupJobs: {}, mediaCleanup: {}, spaceGate: {} }
+    documents.moments = {
+      newer: { ...base, _id: 'newer', createdAt: 3, hasVideo: true },
+      detail: { ...base, _id: 'detail', createdAt: 2, hasVideo: true,
+        images: [media[0], 'cloud://test.bucket/moments/foreign/private.jpg'], videos: [media[1]],
+        livePhotos: [{ cover: media[2], video: media[3] }], voices: [{ fileID: media[4] }] },
+      older: { ...base, _id: 'older', createdAt: 1, hasVideo: true },
+      noVideo: { ...base, _id: 'noVideo', createdAt: 1, hasVideo: false },
+      system: { ...base, _id: 'system', kind: 'system', createdAt: 4 },
+      foreign: { ...base, _id: 'foreign', coupleId: 'foreign', createdAt: 2 },
+    }
+    documents.moment_comments = Object.fromEntries([1, 2].map(createdAt => [String(createdAt), {
+      _id: String(createdAt), coupleId, momentId: 'detail', content: '留言', createdAt,
+    }]))
+    documents.moment_likes = { b: { _id: 'b', coupleId, momentId: 'detail', openid: 'b', liked: true } }
+    signMediaFiles = ids => {
+      signedMedia.push(...ids)
+      return { fileList: ids.map(fileID => ({ fileID, status: 0, maxAge: 3600, tempFileURL: 'https://example.invalid/signed' })) }
+    }
+    const detail = payload => invoke('getMomentDetail', { coupleId, ...payload })
+    let momentQueries = 0
+    afterQuery = name => { if (name === 'moments') momentQueries++ }
+    documentReads = []
+    try {
+      const result = await detail({ momentId: 'detail', includeNeighbors: true, commentLimit: 1,
+        filters: { mediaFilter: 'video' } })
+      assert.equal(result.ok, true, result.error)
+      assert.deepEqual(documentReads.map(({ name, id }) => [name, id]),
+        [['couples', coupleId], ['moments', 'detail'], ['couples', coupleId]])
+      assert.deepEqual(clone(documentReads[2].fields), { timelineVersion: true })
+      assert.deepEqual(Object.keys(documentReads[0].fields).sort(), ['anniversaryEditReceipts', 'backupCaptures',
+        'backupJobs', 'curatedBooks', 'mapContentEdits', 'mediaCleanup', 'spaceGate', 'wishVersion', 'wishes'])
+      assert.ok(Object.values(documentReads[0].fields).every(value => value === false))
+      assert.equal(momentQueries, 2)
+      assert.equal(result.data.moment.id, 'detail')
+      assert.deepEqual(clone(result.data.comments.nextCursor), { createdAt: 1, id: '1' })
+      assert.equal(result.data.comments.items.length, 1)
+      assert.deepEqual(clone(result.data.likes), { likedByA: false, likedByB: true, count: 1 })
+      const { filterKey, ...neighbors } = clone(result.data.neighbors)
+      assert.deepEqual(neighbors, { prevId: 'newer', nextId: 'older', index: 2, total: 3, timelineVersion: 7 })
+      assert.ok(filterKey)
+      assert.deepEqual(Object.keys(result.data.signedMediaUrls).sort(), [...media].sort())
+      assert.deepEqual([...signedMedia].sort(), [...media].sort())
+      for (const momentId of ['missing', 'foreign']) assert.deepEqual(clone((await detail({ momentId })).data), { moment: null })
+      assert.deepEqual(Object.keys((await detail({ momentId: 'system' })).data).sort(), ['moment', 'signedMediaUrls'])
+      assert.deepEqual(Object.keys((await detail({ momentId: 'detail', commentLimit: 0, includeLikes: false })).data).sort(),
+        ['moment', 'signedMediaUrls'])
+      const covers = await invoke('getCollectionCovers', { coupleId, ids: ['detail'], signUrls: true })
+      assert.equal(covers.ok, true, covers.error)
+      assert.equal(covers.data[0].src, 'https://example.invalid/signed')
+      assert.equal(covers.data[0].fileID, media[0])
+      assert.equal(signedMedia.length, media.length, '签名缓存供详情和合辑封面复用')
+
+      const space = documents.couples[coupleId]
+      delete space.momentQueryVersion
+      const location = { name: '旧地点' }
+      for (const id of ['newer', 'detail', 'older', 'foreign', 'system']) {
+        Object.assign(documents.moments[id], { location, livePhotos: [{ cover: media[2] }],
+          voices: [{ fileID: media[4] }], videos: [media[1]] })
+      }
+      documents.moments.noVideo.location = { name: '其他地点' }
+      const neighborDetail = filters => detail({ momentId: 'detail', includeNeighbors: true,
+        commentLimit: 0, includeLikes: false, filters })
+      const beforeLegacy = structuredClone(documents)
+      for (const filters of [{ locationKey: 'name: 旧地点' }, { mediaFilter: 'image' }, { mediaFilter: 'live' },
+        { mediaFilter: 'voice' }, { mediaFilter: 'video' }, { locationKey: 'name:旧地点', mediaFilter: 'voice' }]) {
+        const result = await neighborDetail(filters)
+        assert.equal(result.ok, true, result.error)
+        const { filterKey, ...position } = clone(result.data.neighbors)
+        assert.ok(filterKey)
+        assert.deepEqual(position, { prevId: 'newer', nextId: 'older', index: 2, total: 3, timelineVersion: 7 })
+      }
+      assert.deepEqual(documents, beforeLegacy, 'legacy detail filters must stay read-only')
+
+      afterQuery = name => { if (name === 'moments') space.timelineVersion = 8 }
+      const versionConflict = await neighborDetail({ locationKey: 'name:旧地点' })
+      assert.equal(versionConflict.data.moment.id, 'detail')
+      assert.equal(versionConflict.data.neighbors, null, 'timeline changes invalidate the neighbor snapshot')
+      delete space.memberB
+      afterQuery = name => { if (name === 'moments') space.memberB = { openid: 'b' } }
+      const authorConflict = await neighborDetail({ locationKey: 'name:旧地点', authorFilter: 'partner' })
+      assert.equal(authorConflict.data.moment.id, 'detail')
+      assert.equal(authorConflict.data.neighbors, null, 'a partner joining invalidates the filter key at the same timeline version')
+      assert.equal(space.timelineVersion, 8)
+
+      const voicePage = () => invoke('listMoments', { coupleId, mediaFilter: 'voice', cursor: null, limit: 10 })
+      afterQuery = null
+      const firstVoicePage = await voicePage()
+      assert.equal(firstVoicePage.ok, true, firstVoicePage.error)
+      assert.deepEqual(clone(firstVoicePage.data.items.map(item => item.id)), ['newer', 'detail', 'older'])
+      assert.equal(space.momentQueryVersion, 2)
+      assert.equal(documents.moments.detail.hasVoice, true)
+      const voiceFilters = []
+      afterQuery = (name, _result, { filter }) => { if (name === 'moments') voiceFilters.push(filter) }
+      const secondVoicePage = await voicePage()
+      assert.equal(secondVoicePage.ok, true, secondVoicePage.error)
+      assert.deepEqual(clone(secondVoicePage.data.items.map(item => item.id)), ['newer', 'detail', 'older'])
+      assert.ok(voiceFilters.some(filter => filter.hasVoice === true), 'a migrated voice page uses hasVoice')
+    } finally {
+      documentReads = undefined
+      afterQuery = null
+      signMediaFiles = undefined
+      documents = beforeDetail
+    }
+    console.log('PASS: aggregate detail validates its snapshot, filters legacy rows without writes, and voice pages migrate to hasVoice')
+  }
+
+  const beforeE2 = clone(documents)
+  const beforeSnapshots = new Set(snapshotContents.keys())
+  const storage = new Map()
+  const signed = [], uploads = [], intents = [], released = [], unlinked = []
+  const previewURL = id => `https://example.invalid/${id.split('/').slice(-2).join('/')}`
+  signMediaFiles = fileList => {
+    signed.push(...fileList)
+    return { fileList: fileList.map(fileID => ({ fileID, tempFileURL: previewURL(fileID), status: 0 })) }
+  }
+  const runE2 = async (action, payload = {}) => {
+    const result = await context.exports.main({ action, payload: { coupleId: 'space', ...payload } })
+    if (!result.ok) throw Object.assign(new Error(result.error), {
+      business: true, creationDeleted: result.creationDeleted, resultUncertain: result.resultUncertain,
+    })
+    return result.data
+  }
+  let loseReply = true
+  const session = { status: 'ready', coupleId: 'space', openid: 'a' }
+  const client = loadComposeStore({
+    '../../services/session': { coupleId: () => 'space', requireSession: () => session, getSession: () => session },
+    '../../utils/async-pool': loadTS('miniprogram/utils/async-pool.ts').exports,
+    '../../services/upload-cleanup': {
+      holdUpload() {},
+      releaseUploads(_owner, ids, published) { released.push({ ids: [...ids], published: [...published] }) },
+      async retryUploadCleanup() {},
+    },
+    '../../services/cloud-api': { async callOurs(action, body) {
+      const saved = await runE2(action, body)
+      if (action === 'registerUploadIntent') intents.push(body.cloudPath)
+      if (action === 'addMoment' && loseReply) { loseReply = false; throw new Error('lost response') }
+      return saved
+    } },
+  }, { wx: {
+    getImageInfo({ src, success }) {
+      success(src.includes('/tmp/') ? { width: 640, height: 480 } : { width: 2400, height: 1800 })
+    },
+    compressImage({ src, quality, compressedWidth, success, fail }) {
+      assert.equal(quality, 72)
+      assert.equal(compressedWidth, 640)
+      if (src === '/bad.jpg') fail(new Error('compression failing'))
+      else success({ tempFilePath: `/tmp${src}` })
+    },
+    getFileSystemManager: () => ({
+      getFileInfo({ success }) { success({ size: 100 }) },
+      unlink({ filePath }) { unlinked.push(filePath) },
+    }),
+    cloud: { uploadFile({ cloudPath, filePath, success }) {
+      assert(intents.includes(cloudPath), 'upload follows its registered intent')
+      const fileID = `cloud://test.bucket/${cloudPath}`
+      uploads.push(fileID)
+      storage.set(fileID, filePath)
+      queueMicrotask(() => success({ fileID }))
+      return { abort() {} }
+    } },
+  } }).exports
+  const draft = { requestId: 'e2-test-request-123', images: ['/a.jpg', '/b.jpg', '/c.jpg'], content: 'E2 test', location: null, momentDate: '2026-10-14' }
+  const receipts = []
+  const publish = () => client.addMoment(draft, undefined, (state, receipt) => { if (state === 'sending') receipts.push(receipt) }, receipts)
+  await assert.rejects(publish, /lost response/)
+  const fresh = await publish()
+  assert.equal(uploads.length, 6, 'one publication retry uploads neither originals nor previews again')
+  assert.equal(unlinked.length, 3)
+  assert.equal(fresh.imagePreviews.length, 3)
+  assert.equal(fresh.mediaItems, 3)
+  assert.equal(fresh.mediaBytes, 600)
+  const originals = clone(fresh.images)
+  const previews = clone(fresh.imagePreviews.map(entry => entry.fileID))
+  assert.deepEqual(clone(fresh.imagePreviews.map(entry => entry.image)), originals)
+  for (const [index, id] of previews.entries()) assert.equal(storage.get(id), `/tmp${draft.images[index]}`)
+  const usage = documents.couples.space.usage
+  assert.equal(usage.momentCount - beforeE2.couples.space.usage.momentCount, 1)
+  assert.equal(usage.storageBytes - beforeE2.couples.space.usage.storageBytes, 600)
+  signed.length = 0
+  const home = await client.listMomentsRecent(1)
+  assert.equal(home[0].coverFileID, previews[0])
+  assert.equal(home[0].coverSource, previewURL(previews[0]))
+  assert.deepEqual(signed, [previews[0]])
+  for (const filters of [{ cursor: null }, { cursor: null, year: 2026, month: 10 }]) {
+    signed.length = 0
+    const page = await client.listMomentsPage({ ...filters, limit: 1 })
+    assert.deepEqual(clone(page.items[0].previewImages), previews.map(previewURL))
+    assert.deepEqual(clone(page.items[0].storedPreviewURLs), previews.map(previewURL))
+    assert.deepEqual(signed, previews, 'list signing requests contain no original IDs')
+  }
+  const detail = await client.getMoment(fresh.id)
+  assert.deepEqual(clone(detail.images), originals)
+  const e2Backup = await runE2('startBackup')
+  const captured = snapshotContents.get(e2Backup.snapshotFileID)
+  const archived = captured.records.moments.find(row => row._id === fresh.id)
+  assert.deepEqual(clone(archived.images), originals)
+  assert.equal(archived.imagePreviews, undefined)
+  assert.equal(archived.mediaBytes, undefined)
+  assert.equal(archived.mediaItems, originals.length)
+  for (const id of originals) assert(captured.files.some(file => file.fileID === id))
+  for (const id of previews) {
+    assert(!captured.files.some(file => file.fileID === id))
+    assert(!captured.groups.some(group => group.some(file => file.fileID === id)))
+  }
+  const reorderedMoment = await client.updateMoment(fresh.id, { images: [originals[2], originals[0], originals[1]] },
+    { fields: { images: originals }, versions: detail.editVersions })
+  const reordered = await client.listMomentsRecent(1)
+  assert.equal(reordered[0].coverFileID, previews[2])
+  await client.updateMoment(fresh.id, { images: [originals[2], originals[0]] },
+    { fields: { images: reorderedMoment.images }, versions: reorderedMoment.editVersions })
+  const edited = await client.getMoment(fresh.id)
+  assert.deepEqual(clone(edited.images), [originals[2], originals[0]])
+  assert.deepEqual(clone(edited.imagePreviews.map(entry => entry.fileID)).sort(), [previews[0], previews[2]].sort())
+  assert.equal(edited.mediaBytes, 400)
+  await runE2('deleteMoment', { momentId: fresh.id })
+  const replayStates = []
+  await assert.rejects(() => client.addMoment(draft, undefined, state => replayStates.push(state)), {
+    creationDeleted: true,
+    message: /已发布.*被删除/,
+  })
+  assert.deepEqual(replayStates, ['correctable'])
+  assert.equal(uploads.length, 6, 'deleted receipt stops before another upload')
+  const cleanup = documents.couples.space.mediaCleanup
+  for (const task of Object.values(cleanup)) {
+    if (!task.snapshotFileID) task.readyAt = 0
+  }
+  await api.drainMediaCleanup('space')
+  for (const id of originals) assert(!removedFiles.includes(id), 'the active snapshot protects deleted originals')
+  for (const id of previews) assert(removedFiles.includes(id), 'the active snapshot does not pin deleted previews')
+  captured.records.exportedAt = Date.now() - 2 * 86400000
+  for (const task of Object.values(documents.couples.space.mediaCleanup)) {
+    task.readyAt = 0
+    if (task.snapshotFileID) task.retainUntil = 0
+  }
+  await api.drainMediaCleanup('space')
+  for (const id of [...originals, ...previews]) assert(removedFiles.includes(id), 'expired archive releases deleted original and preview')
+  assert.deepEqual(documents.couples.space.usage, beforeE2.couples.space.usage)
+  const fallback = await client.addMoment({ ...draft, requestId: 'e2-test-fallback-123', images: ['/bad.jpg'] })
+  assert.equal(fallback.images.length, 1)
+  assert.equal(fallback.imagePreviews, undefined)
+  const fallbackHome = await client.listMomentsRecent(1)
+  assert.equal(fallbackHome[0].coverFileID, fallback.images[0])
+  documents.couples.space.quota = { maxStorageBytes: documents.couples.space.usage.storageBytes + 100 }
+  const atQuota = await client.addMoment({ ...draft, requestId: 'e2-test-quota-123', images: ['/quota.jpg'] })
+  assert.equal(atQuota.mediaBytes, 100)
+  assert.equal(atQuota.imagePreviews, undefined, 'an optional preview cannot block originals at the storage boundary')
+  assert.equal(released.at(-1).ids.length, 2)
+  assert.equal(released.at(-1).published.length, 1)
+  const orphanPreview = released.at(-1).ids.find(id => !released.at(-1).published.includes(id))
+  await runE2('cleanupUploadedFiles', { fileIDs: [orphanPreview] })
+  for (const task of Object.values(documents.couples.space.mediaCleanup)) task.readyAt = 0
+  await api.drainMediaCleanup('space')
+  assert(removedFiles.includes(orphanPreview))
+  assert(!removedFiles.includes(atQuota.images[0]))
+  delete documents.couples.space.quota
+  const old = await runE2('addMoment', { ...payload, requestId: 'e2-legacy-writer-123' })
+  const includingLegacy = await client.listMomentsPage({ cursor: null, limit: 20 })
+  const legacy = includingLegacy.items.find(item => item.id === old.id)
+  assert.equal(legacy.storedPreviewURLs, undefined)
+  assert.deepEqual(clone(legacy.previewImages), [previewURL(image)])
+  console.log('PASS E2: real client store through synthetic cloud function, 3 originals + 3 previews, zero reuploads, list requests only previews, reorder/delete/archive protection and expiry, failure and quota fallback')
+  documents = beforeE2
+  removedFiles.length = 0
+  for (const id of snapshotContents.keys()) if (!beforeSnapshots.has(id)) snapshotContents.delete(id)
+  signMediaFiles = undefined
+  if (process.argv.includes('--compose-media-only')) return
 
   documents.paging = Object.fromEntries(['a', 'b', 'c', 'd', 'e'].map(id => [id, { _id: id, coupleId: 'space' }]))
   afterQuery = async name => {
@@ -326,20 +1194,25 @@ async function verifyServer() {
   await api.drainMediaCleanup('space')
   assert(!removedFiles.includes(image))
   assert.deepEqual(documents.couples.space.mediaCleanup.media.fileIDs, [image])
+  const expiredZip = 'cloud://test.bucket/backups/space/test/expired.zip'
+  documents.couples.space.mediaCleanup.zip = { fileIDs: [expiredZip], readyAt: 0 }
+  documents.couples.space.mediaCleanup.snapshot.readyAt = 0
   documents.couples.space.mediaCleanup.media.readyAt = 0
-  snapshotContents.delete(snapshotID)
-  await assert.rejects(() => api.drainMediaCleanup('space'), /download unavailable/)
+  snapshotContents.set(snapshotID, 'corrupt legacy snapshot')
+  await api.drainMediaCleanup('space')
+  assert(removedFiles.includes(expiredZip), '#82 corrupt due snapshot cannot block expired ZIP')
   assert(!removedFiles.includes(image))
   assert(documents.couples.space.mediaCleanup.media)
+  assert(documents.couples.space.mediaCleanup.snapshot)
   snapshot.records.exportedAt = Date.now() - 86400000 - 15 * 60 * 1000 - 1
   snapshotContents.set(snapshotID, snapshot)
+  documents.couples.space.mediaCleanup.media.readyAt = 0
   await api.drainMediaCleanup('space')
   assert(removedFiles.includes(image), 'Expired snapshot media can be cleaned')
   delete documents.couples.space.mediaCleanup.snapshot
   console.log('PASS: ordered pagination, registered snapshot media retention, download failure and expiry')
 
   // Exercise the actual entry point while requests are paused inside their work.
-  const invoke = (action, payload = {}) => context.exports.main({ action, payload: { coupleId: 'space', ...payload } })
   let resumeQuery, queryEntered
   const queryStarted = new Promise(resolve => { queryEntered = resolve })
   const queryRelease = new Promise(resolve => { resumeQuery = resolve })
@@ -348,11 +1221,10 @@ async function verifyServer() {
   }
   const reading = invoke('listMoments')
   await queryStarted
-  const blockedBackup = await invoke('startBackup')
-  assert.equal(blockedBackup.ok, false)
-  assert.match(blockedBackup.error, /备份或处理/)
+  const alongsideRead = await invoke('startBackup')
+  assert.equal(alongsideRead.ok, true, alongsideRead.error)
   resumeQuery()
-  await reading
+  assert.equal((await reading).ok, true)
   assert.equal(Object.keys(documents.couples.space.spaceGate.tickets).length, 0)
   const raceImage = 'cloud://test.bucket/moments/space/images/race.jpg'
   documents.couples.space.mediaCleanup = { race: { fileIDs: [raceImage], readyAt: 0 } }
@@ -362,7 +1234,7 @@ async function verifyServer() {
   afterQuery = async name => {
     if (name === 'moments') { afterQuery = null; scanEntered(); await scanRelease }
   }
-  const maintenance = invoke('deleteMoment', { momentId: 'missing' })
+  const maintenance = invoke('runMediaCleanup')
   await scanStarted
   const racingPublish = await invoke('addMoment', { requestId: 'race_request_123', content: 'race', momentDate: '2026-10-13', images: [raceImage] })
   assert.equal(racingPublish.ok, false)
@@ -381,7 +1253,7 @@ async function verifyServer() {
   measureHook = async () => { measureHook = null; measureEntered(); await measureRelease }
   const publishing = invoke('addMoment', { requestId: 'publish_race_123', content: 'published', momentDate: '2026-10-13', images: [publishedImage] })
   await measureStarted
-  const blockedMaintenance = await invoke('deleteMoment', { momentId: 'missing' })
+  const blockedMaintenance = await invoke('runMediaCleanup')
   assert.equal(blockedMaintenance.ok, false)
   const busyBoot = await invoke('bootstrap')
   assert.equal(busyBoot.ok, true, busyBoot.error)
@@ -389,9 +1261,44 @@ async function verifyServer() {
   resumeMeasure()
   const published = await publishing
   assert.equal(published.ok, true)
-  assert.equal((await invoke('deleteMoment', { momentId: 'missing' })).ok, true)
+  assert.equal((await invoke('runMediaCleanup')).ok, true)
   assert(!removedFiles.includes(publishedImage), 'Published media survives subsequent maintenance')
+  const startDateBeforePublish = documents.couples.space.startDate
+  const publishedInput = { requestId: 'publish_race_123', content: 'published', momentDate: '2026-10-13', images: [publishedImage] }
+  const countBeforeDateRace = documents.couples.space.usage.momentCount
+  const dateRace = { ...publishedInput, requestId: 'publish_date_race' }
+  measureHook = async () => {
+    measureHook = null
+    documents.couples.space.startDate = '2026-10-14'
+  }
+  const refused = await invoke('addMoment', dateRace)
+  assert.equal(refused.ok, false)
+  assert.match(refused.error, /早于.*开始日/)
+  assert.equal(documents.couples.space.usage.momentCount, countBeforeDateRace)
+  assert.equal((await invoke('getPublishedMoment', dateRace)).data, null)
+  assert.equal((await invoke('addMoment', publishedInput)).data.id, published.data.id)
+  documents.couples.space.startDate = startDateBeforePublish
+  const concurrentInput = { ...publishedInput, requestId: 'publish_date_duplicate' }
+  let duplicateEntered, resumeDuplicate
+  const duplicateStarted = new Promise(resolve => { duplicateEntered = resolve })
+  const duplicateRelease = new Promise(resolve => { resumeDuplicate = resolve })
+  measureHook = async () => { measureHook = null; duplicateEntered(); await duplicateRelease }
+  const delayedDuplicate = invoke('addMoment', concurrentInput)
+  await duplicateStarted
+  let concurrentPublish
+  try {
+    concurrentPublish = await invoke('addMoment', concurrentInput)
+    assert.equal(concurrentPublish.ok, true, concurrentPublish.error)
+    documents.couples.space.startDate = '2026-10-14'
+  } finally {
+    resumeDuplicate()
+  }
+  assert.equal((await delayedDuplicate).data.id, concurrentPublish.data.id)
+  assert.equal(documents.couples.space.usage.momentCount, countBeforeDateRace + 1)
+  documents.couples.space.startDate = startDateBeforePublish
+  assert.equal((await invoke('deleteMoment', { momentId: concurrentPublish.data.id })).ok, true)
   assert.equal((await invoke('deleteMoment', { momentId: published.data.id })).ok, true)
+  console.log('PASS #10: a new publish rechecks the current start date and a racing receipt takes precedence')
   const invalidWrite = await invoke('updateStartDate', { startDate: 'invalid' })
   assert.equal(invalidWrite.ok, false)
   // A failed action must release its ticket.
@@ -412,18 +1319,23 @@ async function verifyServer() {
   uploadHook = async () => { uploadEntered(); await uploadRelease }
   const creating = invoke('startBackup')
   await uploadStarted
-  const blockedDelete = await invoke('deleteMoment', { momentId: 'concurrent' })
-  assert.equal(blockedDelete.ok, false)
-  assert(!removedFiles.includes(protectedImage))
-  assert(documents.moments.concurrent)
-  const blockedBootstrap = await context.exports.main({ action: 'bootstrap', payload: {} })
-  assert.equal(blockedBootstrap.ok, true, blockedBootstrap.error)
+  assert.equal(documents.couples.space.spaceGate.backup, null, '#106 snapshot upload is outside the exclusive lease')
+  assert.equal((await invoke('listMoments')).ok, true)
+  const deleted = await invoke('deleteMoment', { momentId: 'concurrent' })
+  assert.equal(deleted.ok, true, deleted.error)
+  assert(!documents.moments.concurrent)
+  assert.equal((await invoke('runMediaCleanup')).ok, true)
+  assert(!removedFiles.includes(protectedImage), 'Capture marker protects deleted media before snapshot registration')
+  const boot = await context.exports.main({ action: 'bootstrap', payload: {} })
+  assert.equal(boot.ok, true, boot.error)
   releaseUpload()
   const created = await creating
   uploadHook = null
   assert.equal(created.ok, true, created.error)
-  const deleted = await invoke('deleteMoment', { momentId: 'concurrent' })
-  assert.equal(deleted.ok, true, deleted.error)
+  assert.equal(Object.keys(documents.couples.space.backupCaptures).length, 0)
+  assert(snapshotContents.get(created.data.snapshotFileID).records.moments.some(row => row._id === 'concurrent'))
+  for (const task of Object.values(documents.couples.space.mediaCleanup)) if (task.fileIDs.includes(protectedImage)) task.readyAt = 0
+  assert.equal((await invoke('runMediaCleanup')).ok, true)
   assert(!removedFiles.includes(protectedImage), 'Registered snapshot protects deleted media')
   failRegistration = true
   let failedSnapshot
@@ -442,7 +1354,11 @@ async function verifyServer() {
   const registered = snapshotContents.get(created.data.snapshotFileID)
   registered.records.exportedAt = Date.now() - 86400000 - 1
   for (const task of Object.values(documents.couples.space.mediaCleanup)) {
-    if (task.fileIDs.includes(created.data.snapshotFileID)) task.readyAt = 0
+    if (task.fileIDs.includes(created.data.snapshotFileID)) {
+      task.readyAt = 0
+      delete task.snapshotFileID
+      delete task.retainUntil
+    }
   }
   for (const task of Object.values(documents.couples.space.mediaCleanup)) {
     if (task.fileIDs.includes(protectedImage)) task.readyAt = 0
@@ -452,7 +1368,7 @@ async function verifyServer() {
   assert(!removedFiles.includes(created.data.snapshotFileID), 'Grace protects older snapshot registrations')
   registered.records.exportedAt -= 15 * 60 * 1000
   for (const task of Object.values(documents.couples.space.mediaCleanup)) {
-    if (task.fileIDs.includes(protectedImage)) task.readyAt = 0
+    if (task.fileIDs.includes(protectedImage) || task.fileIDs.includes(created.data.snapshotFileID)) task.readyAt = 0
   }
   await api.drainMediaCleanup('space')
   assert(removedFiles.includes(protectedImage), 'Expired protection eventually releases media')
@@ -492,6 +1408,8 @@ async function verifyServer() {
   const activated = await api.redeemAccessCode('new-owner', { code: 'ABCD1234', startDate: '2026-01-01' })
   assert.equal(documents.access_codes.code.coupleId, activated.id)
   assert.equal(documents.space_memberships[hash('new-owner').slice(0, 32)].coupleId, activated.id)
+  assert.equal(documents.couples[activated.id].momentOrderVersion, 3)
+  assert.equal(documents.couples[activated.id].momentQueryVersion, 2)
   await assert.rejects(() => api.seedDemoData('a', { coupleId: 'space', envVersion: 'trial' }), /未启用/)
 
   for (let i = 0; i < 102; i++) {
@@ -587,14 +1505,534 @@ async function verifyServer() {
     assert.equal(documents.couples[coupleId].usageVersion, 2)
     const [queued] = Object.values(documents.couples[coupleId].mediaCleanup)
     assert.equal(queued.momentId, targetId)
-    assert.deepEqual(queued.fileIDs, [missing])
+    assert.deepEqual(queued.fileIDs, [missing, shared])
     queued.readyAt = 0
     assert.equal((await removeTarget()).ok, true)
+    assert.equal(Object.keys(documents.couples[coupleId].mediaCleanup).length, 1)
+    assert.equal((await invoke('runMediaCleanup', { coupleId })).ok, true)
     assert.deepEqual(documents.couples[coupleId].usage, expected)
     assert.equal(Object.keys(documents.couples[coupleId].mediaCleanup).length, 0)
     assert(!removedFiles.includes(shared))
   }
   console.log('PASS: legacy media deletion rebuilds remaining usage, rolls back with cleanup registration, and safely retries')
+
+  await verifyLegacyMediaEdit()
+
+  async function verifyLegacyMediaEdit() {
+    for (const usageVersion of [undefined, 2]) {
+      const coupleId = `legacy-edit-${usageVersion ?? 'unmetered'}`
+      const target = `${coupleId}-target`
+      const other = `${coupleId}-other`
+      const file = name => `cloud://test.bucket/moments/${coupleId}/images/${name}.jpg`
+      const bad = file('bad'), good = file('good'), otherBad = file('other-bad')
+      documents.couples[coupleId] = {
+        _id: coupleId, memberA: { openid: 'a' }, memberB: { openid: 'b' },
+        ...(usageVersion === undefined ? {} : { usageVersion, usage: { momentCount: 2, mediaItems: 4, storageBytes: 2000 } }),
+      }
+      const original = documents.moments[target] = {
+        _id: target, coupleId, kind: 'post', authorRole: 'B', images: [bad, good],
+        ...(usageVersion === undefined ? {} : { mediaBytes: 0 }),
+      }
+      documents.moments[other] = { _id: other, coupleId, authorRole: 'A', images: [otherBad], mediaBytes: 700 }
+      documents.rants[other] = { _id: other, coupleId, images: [good] }
+      unreadableFiles.add(bad)
+      unreadableFiles.add(otherBad)
+      const edit = () => invoke('compareAndUpdateMomentFields', {
+        coupleId, momentId: target, images: [good], baseline: { fields: { images: [bad, good] } },
+      })
+      assert.match((await edit()).error, /只能编辑自己发布/)
+      currentOpenid = 'b'
+      unreadableFiles.add(good)
+      assert.match((await edit()).error, /媒体文件无法读取/)
+      assert.deepEqual(documents.moments[target], original)
+      unreadableFiles.delete(good)
+
+      const priorUsage = clone(documents.couples[coupleId]).usage
+      afterQuery = async name => { if (name === 'rants') throw Error('ResourceNotFound: ambiguous historical usage error') }
+      assert.match((await edit()).error, /ambiguous historical usage error/)
+      afterQuery = null
+      assert.deepEqual(documents.moments[target], original)
+      assert.deepEqual(documents.couples[coupleId].usage, priorUsage)
+      failRegistration = true
+      const rolledBack = await edit()
+      failRegistration = false
+      assert.match(rolledBack.error, /registration unavailable/)
+      assert.deepEqual(documents.moments[target], original)
+      assert.deepEqual(documents.couples[coupleId].usage, priorUsage)
+      assert.equal(documents.couples[coupleId].mediaCleanup, undefined)
+      afterQuery = async name => {
+        if (name !== 'moments') return
+        afterQuery = null
+        const concurrent = await invoke('addMoment', { coupleId, content: 'concurrent edit', requestId: 'legacy-edit-race-1' })
+        assert.match(concurrent.error, /备份或处理/)
+      }
+      const saved = await edit()
+      assert.equal(saved.ok, true, saved.error)
+      assert.equal(afterQuery, null, 'reconstruction read actually ran under the exclusive lease')
+      assert.deepEqual(clone(saved.data.images), [good])
+      assert.equal(documents.moments[target].mediaBytes, 300)
+      assert.equal(documents.moments[other].mediaBytes, 700)
+      assert.deepEqual(documents.couples[coupleId].usage, { momentCount: 2, mediaItems: 3, storageBytes: 1300 })
+      assert.equal(documents.couples[coupleId].usageVersion, 2)
+      assert.equal(documents.couples[coupleId].spaceGate.backup, null)
+      assert.deepEqual(Object.values(documents.couples[coupleId].mediaCleanup).flatMap(task => task.fileIDs), [bad])
+      assert.equal((await invoke('runMediaCleanup', { coupleId })).ok, true)
+      assert(removedFiles.includes(bad))
+      assert(!removedFiles.includes(good) && !removedFiles.includes(otherBad))
+      unreadableFiles.delete(bad)
+      unreadableFiles.delete(otherBad)
+      currentOpenid = 'a'
+    }
+    console.log('PASS: two legacy media edit cases preserve second-member ownership, other charges, rollback and lease exclusion')
+  }
+
+  const migrationId = 'legacy-dates'
+  const legacyMomentId = 'moment-without-date'
+  documents.couples[migrationId] = { _id: migrationId, memberA: { openid: 'a' }, startDate: '2020-01-01' }
+  documents.moments[legacyMomentId] = {
+    _id: legacyMomentId, coupleId: migrationId, kind: 'post', authorRole: 'A', content: 'Existing entry',
+    createdAt: new Date('2024-10-08T12:30:00+08:00').getTime(),
+  }
+  afterQuery = async name => {
+    if (name !== 'moments') return
+    afterQuery = null
+    const result = await invoke('updateMomentFields', { coupleId: migrationId, momentId: legacyMomentId, momentDate: '2024-10-01' })
+    assert.equal(result.ok, true, result.error)
+  }
+  const migrated = await invoke('listMoments', { coupleId: migrationId, limit: 1 })
+  assert.equal(migrated.ok, true, migrated.error)
+  assert.equal(migrated.data.items[0].momentDate, '2024-10-01')
+  assert.equal(documents.moments[legacyMomentId].momentDate, '2024-10-01')
+  assert.equal(documents.moments[legacyMomentId].sortAt, new Date('2024-10-01T12:30:00+08:00').getTime())
+  assert.equal(documents.couples[migrationId].momentOrderVersion, 3)
+  console.log('PASS: legacy date migration preserves a date edited after the initial scan')
+
+  const usageId = 'legacy-usage-unreadable'
+  const lostFile = `cloud://test.bucket/moments/${usageId}/images/unreadable.jpg`
+  const oldMomentId = 'old-moment-with-unreadable-media'
+  documents.couples[usageId] = {
+    _id: usageId, memberA: { openid: 'a' }, startDate: '2020-01-01',
+    usage: { momentCount: 1, mediaItems: 1, storageBytes: 900 },
+  }
+  documents.moments[oldMomentId] = {
+    _id: oldMomentId, coupleId: usageId, kind: 'post', images: [lostFile],
+  }
+  unreadableFiles.add(lostFile)
+  const text = { coupleId: usageId, content: 'Text remains publishable', requestId: 'read-loss-text-1', momentDate: '2024-10-01' }
+  assert.equal((await invoke('validateMoment', text)).ok, true)
+  assert.equal((await invoke('validateMoment', { ...text, mediaItems: 1 })).ok, false)
+  const photo = await invoke('addMoment', { ...text, requestId: 'read-loss-image-1', images: [lostFile] })
+  assert.equal(photo.ok, false)
+  const plain = await invoke('addMoment', text)
+  assert.equal(plain.ok, true, plain.error)
+  assert.equal((await invoke('addMoment', text)).data.id, plain.data.id)
+  assert.deepEqual(documents.couples[usageId].usage, { momentCount: 2, mediaItems: 1, storageBytes: 900 })
+  assert.equal(documents.couples[usageId].usageVersion, undefined)
+
+  const stalePayload = { ...text, requestId: 'read-loss-text-stale' }
+  afterQuery = async name => {
+    if (name !== 'moments') return
+    afterQuery = null
+    const newer = await invoke('addMoment', { ...text, requestId: 'read-loss-text-newer' })
+    assert.equal(newer.ok, true, newer.error)
+  }
+  const stale = await invoke('addMoment', stalePayload)
+  assert.equal(stale.ok, false)
+  assert.match(stale.error, /用量已更新/)
+  assert.equal((await invoke('addMoment', stalePayload)).ok, true)
+  assert.deepEqual(documents.couples[usageId].usage, { momentCount: 4, mediaItems: 1, storageBytes: 900 })
+
+  documents.moments[oldMomentId].mediaBytes = 300
+  const repaired = await invoke('addMoment', { ...text, requestId: 'read-loss-text-2' })
+  assert.equal(repaired.ok, true, repaired.error)
+  assert.deepEqual(documents.couples[usageId].usage, { momentCount: 5, mediaItems: 1, storageBytes: 300 })
+  assert.equal(documents.couples[usageId].usageVersion, 2)
+  unreadableFiles.delete(lostFile)
+  console.log('PASS: unreadable legacy media permits text without zeroing unknown storage and reuses recorded bytes')
+
+  const cleanupSpace = 'zz-upload-intent'
+  const plannedPath = `moments/${cleanupSpace}/images/${Date.now()}_testing.jpg`
+  const unacknowledgedFile = `cloud://test.bucket/${plannedPath}`
+  documents.couples[cleanupSpace] = { _id: cleanupSpace, memberA: { openid: 'a' } }
+  const registeredIntent = await invoke('registerUploadIntent', { coupleId: cleanupSpace, cloudPath: plannedPath })
+  assert.equal(registeredIntent.ok, true, registeredIntent.error)
+  assert.equal(registeredIntent.data.cloudPath, plannedPath)
+  const [intentTask] = Object.values(documents.couples[cleanupSpace].mediaCleanup)
+  assert.equal(intentTask.cloudPath, plannedPath)
+  assert.equal(intentTask.fileIDs, undefined)
+  intentTask.readyAt = 0
+  assert.equal((await invoke('runMediaCleanup', { coupleId: cleanupSpace })).ok, true)
+  assert(!removedFiles.includes(unacknowledgedFile), 'An unknown bucket leaves the upload intent available for retry')
+  Object.values(documents.couples[cleanupSpace].mediaCleanup)[0].readyAt = 0
+  cloudEnv.OURS_UPLOAD_FILE_ID_PREFIX = 'cloud://test.bucket/'
+  currentOpenid = ''
+  const runTimer = () => context.exports.main({ Type: 'Timer', TriggerName: 'oursMediaCleanup' })
+  assert.equal((await runTimer()).ok, false)
+  cloudEnv.OURS_ENABLE_MEDIA_CLEANUP_TIMER = '1'
+  documents.maintenance_state = { oursMediaCleanup: { _id: 'oursMediaCleanup', after: 'zz-' } }
+  const scheduled = await runTimer()
+  assert.equal(scheduled.ok, true, scheduled.error)
+  assert.deepEqual(clone(scheduled.data), { spaces: 1, processed: 1 })
+  assert(removedFiles.includes(unacknowledgedFile))
+  assert.equal(Object.keys(documents.couples[cleanupSpace].mediaCleanup).length, 0)
+  assert.equal(documents.maintenance_state.oursMediaCleanup.after, '')
+  console.log('PASS: scheduled cleanup removes an expired upload with no returned file ID after verifying the storage prefix')
+
+  currentOpenid = 'a'
+  await verifyLargeCleanup()
+
+  async function verifyLargeCleanup() {
+    for (const collection of ['moments', 'rants']) {
+      for (const count of [2500, 2501]) {
+        const coupleId = `cleanup-${collection}-${count}`
+        const file = name => `cloud://test.bucket/moments/${coupleId}/images/${name}.jpg`
+        const orphan = file('orphan'), backup = file('backup')
+        const live = ['image', 'video', 'cover', 'preview', 'live-cover', 'live-video', 'voice'].map(file)
+        const snapshot = `cloud://test.bucket/backups/${coupleId}/test/snapshot.json`
+        const exportedAt = Date.now()
+        snapshotContents.set(snapshot, { coupleId, records: { exportedAt }, files: [{ fileID: backup }] })
+        const space = documents.couples[coupleId] = { _id: coupleId, memberA: { openid: 'a' } }
+        const drain = () => invoke('runMediaCleanup', { coupleId, background: true })
+        const enqueue = () => {
+          space.mediaCleanup = {
+            task: { fileIDs: [orphan, ...live, backup], readyAt: 0 },
+            snapshot: { fileIDs: [snapshot], readyAt: exportedAt + 86400000 },
+          }
+        }
+        const rows = documents[collection]
+        const id = index => `${coupleId}-${String(index).padStart(4, '0')}`
+        for (let i = 0; i < count; i++) rows[id(i)] = { _id: id(i), coupleId }
+        Object.assign(rows[id(count - 1)], {
+          images: [live[0]], videos: [live[1]], videoCover: live[2],
+          imagePreviews: [{ image: live[0], fileID: live[3] }],
+          livePhotos: [{ cover: live[4], video: live[5] }], voices: [{ fileID: live[6] }],
+        })
+        rows[id('foreign')] = { _id: id('foreign'), coupleId: 'other-space', images: [orphan] }
+        enqueue()
+        currentOpenid = 'outsider'
+        assert.match((await drain()).error, /无权访问/)
+        currentOpenid = 'a'
+        space.status = 'suspended'
+        assert.match((await drain()).error, /暂停/)
+        delete space.status
+
+        afterQuery = async name => { if (name === collection) throw Error('ResourceNotFound: unclear query error') }
+        assert.equal((await drain()).data.deferred, 1)
+        assert(!removedFiles.includes(orphan), 'ambiguous SDK failure is not a missing collection')
+        afterQuery = null
+        enqueue()
+        rows[id(0)].images = [{ fileID: orphan }]
+        assert.equal((await drain()).data.deferred, 1)
+        assert(!removedFiles.includes(orphan), 'a malformed matching record cannot prove absence')
+        delete rows[id(0)].images
+        enqueue()
+        const lookups = []
+        afterQuery = async (name, result, { filter, size }) => { lookups.push({ name, filter, size, rows: result.data.length }) }
+        const cleaned = await drain()
+        afterQuery = null
+        assert.equal(cleaned.ok, true, cleaned.error)
+        assert.equal(cleaned.data.deferred, 1, 'only the backup-only file stays queued')
+        assert(removedFiles.includes(orphan), `${collection}/${count}: the orphan is removed during this drain`)
+        assert(live.every(fileID => !removedFiles.includes(fileID)), 'all seven references in the final row are retained')
+        assert(!removedFiles.includes(backup))
+        assert.deepEqual(space.mediaCleanup.task.fileIDs, [backup])
+        assert.equal(lookups.length, 3)
+        assert.equal(lookups.reduce((sum, lookup) => sum + lookup.rows, 0), 1)
+        assert(lookups.every(({ filter, size }) => filter.and?.[0]?.coupleId === coupleId && size === 1))
+        snapshotContents.get(snapshot).records.exportedAt = exportedAt - 86400000 - 15 * 60 * 1000 - 1
+        space.mediaCleanup.task.readyAt = 0
+        assert.equal((await drain()).data.deferred, 0)
+        assert(removedFiles.includes(backup), 'backup-only file becomes eligible after expiry')
+      }
+    }
+    console.log('PASS: four cleanup boundary cases, three candidate lookups each, with tail, backup and query-failure retention')
+
+    const coupleId = 'cleanup-candidate-continuation'
+    const files = Array.from({ length: 51 }, (_, i) => `cloud://test.bucket/moments/${coupleId}/images/${i}.jpg`)
+    const space = documents.couples[coupleId] = {
+      _id: coupleId, memberA: { openid: 'a' }, mediaCleanup: { task: { fileIDs: files, readyAt: 0 } },
+    }
+    const lookups = []
+    afterQuery = async (_name, _result, { filter }) => { lookups.push(filter.and[1].or[0].images.in.length) }
+    assert.equal((await invoke('runMediaCleanup', { coupleId })).data.deferred, 1)
+    assert.deepEqual(lookups, [20, 20, 10, 20, 20, 10])
+    assert.deepEqual(removedFiles.filter(id => files.includes(id)), files.slice(0, 50))
+    assert.deepEqual(space.mediaCleanup.task.fileIDs, files.slice(50))
+    space.mediaCleanup.task.readyAt = 0
+    assert.equal((await invoke('runMediaCleanup', { coupleId })).data.deferred, 0)
+    afterQuery = null
+    assert.deepEqual(lookups.slice(6), [1, 1])
+    assert.deepEqual(removedFiles.filter(id => files.includes(id)), files)
+    console.log('PASS: 51 cleanup candidates advance safely in two drains (50 + 1)')
+  }
+
+  const priorDocuments = documents
+  const capsuleImage = 'cloud://test.bucket/moments/space/images/capsule.jpg'
+  const wishImage = 'cloud://test.bucket/moments/space/images/wish.jpg'
+  const timedMedia = []
+  let now = Date.parse('2024-03-01T15:59:59Z')
+  context.Date = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])) }
+    static now() { return now }
+  }
+  const data = async (action, payload) => {
+    const reply = await invoke(action, payload)
+    assert.equal(reply.ok, true, `${action}: ${reply.error}`)
+    return clone(reply.data)
+  }
+  const reject = async (action, payload, message) => {
+    const reply = await invoke(action, payload)
+    assert.equal(reply.ok, false, action)
+    assert.match(reply.error, message)
+  }
+  const coupleRow = { _id: 'space', memberA: { openid: 'a', nickname: '小琴' }, memberB: { openid: 'b', nickname: '小记' },
+    startDate: '2020-01-01', momentOrderVersion: 3, momentTimeVersion: 1, usageVersion: 2,
+    usage: { momentCount: 0, mediaItems: 0, storageBytes: 0 } }
+  documents = { couples: { space: coupleRow }, moments: {}, moment_likes: {}, moment_comments: {}, rants: {}, notes: {}, anniversaries: {} }
+  currentOpenid = 'a'
+  signMediaFiles = files => {
+    timedMedia.push(...files)
+    return { fileList: files.map(fileID => ({ fileID, status: 0, tempFileURL: `https://example.invalid/${fileID.split('/').at(-1)}` })) }
+  }
+  try {
+    const ordinary = await data('addMoment', { requestId: 'wish-record', content: '远行', momentDate: '2024-02-29', images: [wishImage] })
+    documents.moments.foreign = { ...documents.moments[ordinary.id], _id: 'foreign', coupleId: 'other' }
+    const added = await data('addWish', { wishId: 'trip', title: ' 去远行 ', category: 'travel', note: '一起去' })
+    assert.equal(added.item.title, '去远行')
+    assert.equal(added.version, 1)
+    assert.deepEqual(await data('addWish', { wishId: 'trip', title: '去远行', category: 'travel' }), added)
+    const bootstrap = await data('bootstrap')
+    assert(!Object.hasOwn(bootstrap.couple, 'wishes'))
+    documentReads = []
+    await data('getMoment', { momentId: ordinary.id })
+    const projectedCouple = documentReads.find(read => read.name === 'couples').fields
+    assert.equal(projectedCouple.wishes, false)
+    assert.equal(projectedCouple.wishVersion, false)
+    documentReads = undefined
+    await reject('addWish', { title: '心愿', category: 'unknown' }, /分类/)
+    const changed = await data('updateWish', { wishId: 'trip', title: '再去远行', version: 1 })
+    assert.equal(changed.version, 2)
+    await reject('updateWish', { wishId: 'trip', note: '冲突', version: 1 }, /版本冲突/)
+    await reject('fulfillWish', { wishId: 'trip', version: 2, momentId: 'foreign' }, /不属于当前空间/)
+    currentOpenid = 'b'
+    const fulfilledPayload = { wishId: 'trip', version: 2, momentId: ordinary.id, fulfilledDate: '2024-02-29' }
+    const done = await data('fulfillWish', fulfilledPayload)
+    assert.equal(done.item.momentId, ordinary.id)
+    assert.equal(done.item.fulfilledByRole, 'B')
+    assert.equal(done.item.fulfilledDate, '2024-02-29')
+    assert.equal(done.version, 3)
+    assert.deepEqual(await data('fulfillWish', fulfilledPayload), done)
+    const wishes = await data('listWishes')
+    assert.deepEqual(wishes.counts, { total: 1, open: 0, done: 1 })
+    assert.equal(wishes.items[0].coverUrl, 'https://example.invalid/wish.jpg')
+    documents.moments[ordinary.id].archivedAt = now
+    assert.equal((await data('listWishes')).items[0].coverUrl, undefined)
+    delete documents.moments[ordinary.id].archivedAt
+    await reject('deleteWish', { wishId: 'trip', version: 2 }, /版本冲突/)
+    assert.deepEqual(await data('deleteWish', { wishId: 'trip', version: 3 }), { ok: true, version: 4 })
+    assert.deepEqual(await data('deleteWish', { wishId: 'trip', version: 3 }), { ok: true, version: 4 })
+    assert(documents.moments[ordinary.id])
+    assert.deepEqual((await data('listWishes')).counts, { total: 0, open: 0, done: 0 })
+    documents.couples.space.wishes = Array.from({ length: 120 }, (_, i) => ({ id: String(i) }))
+    await reject('addWish', { title: '超出容量', category: 'home' }, /最多可添加 120/)
+    documents.couples.space.wishes = []
+    console.log('PASS: wishes lifecycle, cover signing, optimistic versions, replay, private projection and link retention')
+
+    currentOpenid = 'a'
+    const secret = '封存正文测试'
+    const capsuleInput = { requestId: 'capsule-record', content: secret, momentDate: '2023-03-01', mood: 'cozy',
+      unlockDate: '2024-03-02', images: [capsuleImage], location: { name: '封存地址', latitude: 30, longitude: 120 } }
+    const capsule = await data('addMoment', capsuleInput)
+    const { id: momentId } = capsule
+    assert.equal(documents.moments[momentId].mood, 'cozy')
+    assert.equal(documents.moments[momentId].unlockDate, '2024-03-02')
+    assert.equal((await data('updateMoment', { momentId, mood: 'heart' })).mood, 'heart')
+    assert.equal(documents.moments[momentId].mood, 'heart')
+    await reject('addMoment', { ...capsuleInput, requestId: 'wrong-mood', mood: 'storm' }, /心情印章/)
+    await reject('updateMoment', { momentId, mood: null }, /心情印章/)
+    for (const unlockDate of ['2024-03-01', '2025-02-29', '2044-03-02']) {
+      await reject('addMoment', { ...capsuleInput, requestId: 'wrong-unlock', unlockDate }, /解锁日期/)
+    }
+    assert.equal((await data('updateMoment', { momentId, unlockDate: '2024-03-03' })).capsuleDaysLeft, 2)
+    await data('updateMoment', { momentId, unlockDate: '2024-03-02' })
+    await reject('updateMoment', { momentId: ordinary.id, unlockDate: '2024-03-02' }, /尚未解锁/)
+    const cancelled = await data('addMoment', { ...capsuleInput, requestId: 'capsule-cancel', images: [], location: null })
+    const released = await data('updateMoment', { momentId: cancelled.id, unlockDate: '', mood: '' })
+    assert.equal(released.content, secret)
+    assert.equal(documents.moments[cancelled.id].mood, '')
+    await reject('updateMoment', { momentId: cancelled.id, unlockDate: '2024-03-02' }, /尚未解锁/)
+    await data('deleteMoment', { momentId: cancelled.id })
+    currentOpenid = 'b'
+    await reject('updateMoment', { momentId, unlockDate: '' }, /只能编辑自己/)
+    timedMedia.length = 0
+    const list = await data('listMoments', { cursor: null, timelineListProjection: true })
+    const detail = await data('getMomentDetail', { momentId })
+    const recent = await data('listMoments', { recentPreview: true })
+    const dayMemory = await data('listMoments', { dayMemoryDate: '2023-03-01', dayMemoryIncludeCover: true })
+    const legacyHistory = await data('getOnThisDay')
+    for (const moment of [capsule, list.items.find(row => row.id === momentId), detail.moment,
+      recent.items.find(row => row.id === momentId), dayMemory.items[0], legacyHistory[0], await data('getMoment', { momentId })]) {
+      assert.equal(moment.capsuleLocked, true)
+      assert.equal(moment.capsuleDaysLeft, 1)
+      assert.equal(moment.content, '')
+      assert.deepEqual(moment.images, [])
+      assert.deepEqual(moment.imagePreviews, [])
+      assert.equal(moment.location, null)
+      assert.equal(moment.coverUrl, '')
+      assert(!JSON.stringify(moment).includes(capsuleImage))
+    }
+    assert.deepEqual(detail.signedMediaUrls, {})
+    const bookId = 'sealed-book'
+    await data('editCuratedBook', { bookId, op: 'create', title: '将来再看' })
+    await reject('editCuratedBook', { bookId, op: 'add', momentId, version: 1 }, /未拆封的时光胶囊暂时不能收入合辑/)
+    documents.couples.space.curatedBooks[0].ids.push(momentId)
+    const shelf = await data('readCuratedBooks')
+    assert.equal(shelf[0].coverId, '')
+    assert.equal(shelf[0].coverHasPhoto, false)
+    assert.deepEqual((await data('readCuratedBooks', { bookId })).items, [{ id: momentId, unavailable: true }])
+    for (const action of ['addComment', 'addCommentOnce', 'setMomentLike', 'toggleMomentLike']) {
+      await reject(action, { momentId, content: '想留言', requestId: 'sealed-comment', liked: true }, /这封时光胶囊还没到拆封日/)
+    }
+    assert.equal(Object.keys(documents.moment_comments).length, 0)
+    assert.equal(Object.keys(documents.moment_likes).length, 0)
+    const linked = await data('addWish', { wishId: 'sealed', title: '等到那天', category: 'ritual' })
+    await data('fulfillWish', { wishId: 'sealed', momentId, version: linked.version })
+    assert.equal((await data('listWishes')).items[0].coverUrl, undefined)
+    assert.deepEqual(await data('getCollectionCovers', { ids: [momentId], signUrls: true }), [])
+    assert(!JSON.stringify(await data('listMapPlaces')).includes('封存地址'))
+    await reject('startBackup', {}, /尚未解锁/)
+    assert.deepEqual(await data('resolveMediaUrls', { fileIDs: [capsuleImage] }), {})
+    assert(!timedMedia.includes(capsuleImage))
+    assert.deepEqual((await data('searchMoments', { keyword: secret })).items, [])
+    await reject('listMoments', { mood: 'storm' }, /心情印章/)
+    await reject('listMoments', { capsuleOnly: 'true' }, /胶囊筛选/)
+    assert.deepEqual((await data('listMoments', { mood: 'heart' })).items.map(row => row.id), [momentId])
+    assert.deepEqual((await data('listMoments', { mood: 'sunny' })).items, [])
+    const secondId = 'older-capsule'
+    documents.moments[secondId] = { ...documents.moments[momentId], _id: secondId, momentDate: '2022-03-01', unlockDate: '2023-03-01' }
+    const filters = { mood: 'heart', capsuleOnly: true }
+    const first = await data('listMoments', { ...filters, cursor: null, limit: 1, timelineListProjection: true })
+    assert.equal(first.total, 2)
+    assert.deepEqual(first.items.map(row => [row.id, row.capsuleLocked, row.content]), [[momentId, true, '']])
+    const next = await data('listMoments', { ...filters, cursor: first.nextCursor, limit: 1 })
+    assert.deepEqual(next.items.map(row => [row.id, row.capsuleUnlocked]), [[secondId, true]])
+    const neighbors = await data('getMomentNeighbors', { ...filters, momentId, versioned: true })
+    assert.equal(neighbors.nextId, secondId)
+    assert.deepEqual(JSON.parse(neighbors.filterKey).at(-1), filters)
+    delete documents.moments[secondId]
+    const draw = await data('listMoments', { randomOldPreview: true, today: '2099-01-01', limit: 6 })
+    assert.equal(draw.total, 1)
+    assert.deepEqual(draw.items.map(row => row.id), [ordinary.id])
+    assert.deepEqual((await data('listMoments', { randomOldPreview: true, capsuleOnly: true })).items, [])
+    const summary = await data('getCapsuleSummary')
+    assert.equal(summary.lockedCount, 1)
+    assert.equal(summary.nextLocked.id, momentId)
+    assert.equal(summary.nextLocked.daysLeft, 1)
+    assert.deepEqual(summary.unlockedToday, [])
+    now += 1000
+    const unlocked = await data('getMomentDetail', { momentId })
+    assert.equal(unlocked.moment.capsuleLocked, false)
+    assert.equal(unlocked.moment.capsuleUnlocked, true)
+    assert.equal(unlocked.moment.content, secret)
+    assert.equal((await data('readCuratedBooks'))[0].coverId, momentId)
+    assert.equal((await data('readCuratedBooks', { bookId })).items[0].content, secret)
+    assert.equal(unlocked.signedMediaUrls[capsuleImage], 'https://example.invalid/capsule.jpg')
+    assert.equal((await data('listWishes')).items[0].coverUrl, 'https://example.invalid/capsule.jpg')
+    assert.deepEqual((await data('listMoments', { cursor: null, expectedTimelineVersion: list.timelineVersion })).items
+      .filter(row => row.id === momentId).map(row => row.capsuleUnlocked), [true])
+    const todaySummary = await data('getCapsuleSummary')
+    assert.equal(todaySummary.lockedCount, 0)
+    assert.equal(todaySummary.nextLocked, null)
+    assert.deepEqual(todaySummary.unlockedToday.map(row => row.id), [momentId])
+    currentOpenid = 'a'
+    await reject('updateMoment', { momentId, unlockDate: '2024-03-03' }, /尚未解锁/)
+    console.log('PASS: mood validation and persistence, server-side capsule masking and signing, random exclusion, and Beijing midnight unlock')
+
+    for (const [date, count] of [['2024-02-28', 2], ['2024-03-01', 3], ['2024-03-04', 101]]) {
+      for (let i = 0; i < count; i++) {
+        const _id = `${date}-${i}`
+        documents.moments[_id] = { _id, coupleId: 'space', kind: 'post', momentDate: date, createdAt: now }
+      }
+    }
+    documents.moments.system = { _id: 'system', coupleId: 'space', kind: 'system', momentDate: '2024-02-28' }
+    documents.anniversaries.leap = { _id: 'leap', coupleId: 'space', title: '相遇', date: '2020-02-29', yearly: true }
+    documents.anniversaries.once = { _id: 'once', coupleId: 'space', title: '纪念', date: '2024-03-02', yearly: false }
+    assert.deepEqual(await data('getYearHeatmap'), { year: 2024, totalMoments: 107, activeDays: 4, longestStreak: 3, days: [
+      { date: '2024-02-28', count: 2, level: 2 }, { date: '2024-02-29', count: 1, level: 1, anniversaryTitle: '相遇' },
+      { date: '2024-03-01', count: 3, level: 3 }, { date: '2024-03-02', count: 0, level: 0, anniversaryTitle: '纪念' },
+      { date: '2024-03-04', count: 101, level: 4 },
+    ] })
+    assert.deepEqual((await data('getYearHeatmap', { year: 2025 })).days,
+      [{ date: '2025-02-28', count: 0, level: 0, anniversaryTitle: '相遇' }])
+    await reject('getYearHeatmap', { year: 2101 }, /年份/)
+    console.log('PASS: yearly heatmap batches, levels, longest streak, and leap-day anniversaries')
+
+    const mapFixtures = [
+      ['invalid', '0000-00-00', 30], ['bad-day', '2023-02-29', 30],
+      ['station-first', '2023-08-04', 30], ['station-last', '2024-01-01', 30],
+      ['city-first', '2021-05-06', 31],
+    ]
+    for (const [_id, momentDate, latitude] of mapFixtures) {
+      documents.moments[_id] = { _id, coupleId: 'space', kind: 'post', momentDate, createdAt: now,
+        location: { name: '足迹样本', city: '测试市', latitude, longitude: 121 } }
+    }
+    const map = await data('listMapPlaces')
+    const station = map.places.find(place => place.id === '30.0000,121.0000')
+    assert.equal(station.firstMomentDate, '2023-08-04')
+    assert.equal(station.latestMomentDate, '2024-01-01')
+    assert.deepEqual(map.cities.find(city => city.name === '测试市'), { name: '测试市', count: 5, firstDate: '2021-05-06' })
+    for (const [id] of mapFixtures) delete documents.moments[id]
+    console.log('PASS: first visit by station and city, ignoring sentinel and impossible dates')
+
+    const notesQueries = []
+    afterQuery = (name, result, { size }) => {
+      if (name === 'notes') notesQueries.push(size)
+    }
+    const notePayload = { content: '🫶'.repeat(120), requestId: 'note-replay' }
+    const [note, replayedNote] = await Promise.all([data('sendNote', notePayload), data('sendNote', notePayload)])
+    assert.deepEqual(replayedNote, note)
+    assert.deepEqual(await data('sendNote', notePayload), note)
+    assert.equal(Object.keys(documents.notes).length, 1)
+    await reject('sendNote', { content: '🫶'.repeat(121) }, /120/)
+    currentOpenid = 'b'
+    let own
+    for (let i = 0; i < 8; i++) {
+      now += 1000
+      own = await data('sendNote', { content: '晚安', requestId: 'own-note-' + i })
+    }
+    const latest = await data('getLatestNote')
+    assert.deepEqual(notesQueries.sort((a, b) => a - b), [1, 20])
+    assert.equal(latest.unread.id, note.id)
+    assert.equal(latest.unread.fromNickname, '小琴')
+    assert.equal(latest.latest.id, own.id)
+    assert.equal(latest.unreadCount, 1)
+    await data('markNoteRead', { noteId: note.id })
+    assert.equal((await data('getLatestNote')).unreadCount, 0)
+    for (let i = 0; i < 22; i++) {
+      const _id = 'incoming-' + i
+      documents.notes[_id] = { _id, coupleId: 'space', fromRole: 'A', toRole: 'B', readAt: null, createdAt: now + i }
+    }
+    assert.equal((await data('getLatestNote')).unreadCount, 22)
+    afterQuery = (name, result, { size }) => {
+      if (name === 'notes' && [1, 20].includes(size)) Object.assign(result, { code: 'DATABASE_QUERY_WITHOUT_INDEX' })
+    }
+    const fallback = await data('getLatestNote')
+    assert.equal(fallback.unreadCount, 22)
+    assert.equal(fallback.unread.id, 'incoming-21')
+    assert.equal(fallback.latest.id, 'incoming-21')
+    afterQuery = (name, result) => {
+      if (name === 'notes') Object.assign(result, { code: -502005, data: undefined })
+    }
+    assert.deepEqual(await data('getLatestNote'), { unread: null, latest: null, unreadCount: 0 })
+    console.log('PASS: note replay, length limit, unread priority, read state, and missing collection fallback')
+  } finally {
+    documents = priorDocuments
+    context.Date = Date
+    currentOpenid = 'a'
+    documentReads = undefined
+    signMediaFiles = undefined
+    afterQuery = null
+  }
 }
 
 async function verifyDraft(directory) {
@@ -726,16 +2164,24 @@ async function verifyClient() {
   assert.equal(calls, 2, 'Publishing may retry only with a stable request ID')
 
   let definition
+  let dragFrame
   const context = loadTS('miniprogram/pages/home/home.ts', {
     '../../services/theme': { getThemeStyle: () => '' },
   }, {
     Page: value => { definition = value },
+    setTimeout(callback, delay) {
+      assert.equal(delay, 16)
+      dragFrame = callback
+      return 1
+    },
     wx: { getSystemInfoSync: () => ({ windowWidth: 390, windowHeight: 720 }) },
   })
   const page = { ...definition, data: { ...definition.data, fabLeft: 300, fabTop: 500 }, setData(data) { Object.assign(this.data, data) } }
   const touch = (x, y) => ({ touches: [{ clientX: x, clientY: y }], changedTouches: [] })
   page.onFabTouchStart(touch(300, 500))
   page.onFabTouchMove(touch(150, 350))
+  assert.equal(page.data.fabLeft, 300)
+  dragFrame()
   assert.equal(page.data.fabLeft, 150)
   assert.equal(page.data.fabTop, 350)
   assert(context)
@@ -744,10 +2190,50 @@ async function verifyClient() {
     const source = fs.readFileSync('miniprogram/services/date.ts', 'utf8');
     const ctx = {exports: {}, Date, Math}; vm.createContext(ctx);
     vm.runInContext(ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,ctx);
-    if (ctx.exports.daysBetween('2024-03-09', new Date(2024,2,11)) !== 3) process.exit(1);
+    const { daysBetween } = ctx.exports;
+    if (daysBetween('2024-03-09', new Date(2024,2,11)) !== 3) process.exit(1);
+    if (daysBetween('', '2024-03-11') !== 0) process.exit(1);
+    if (daysBetween('2024-02-30', '2024-03-11') !== 0) process.exit(1);
+    if (daysBetween('2024-03-09', '') !== 0) process.exit(1);
+    if (daysBetween('2024-03-09', new Date(NaN)) !== 0) process.exit(1);
   `
   execFileSync(process.execPath, ['-e', dstCheck], { cwd: root, env: { ...process.env, TZ: 'America/New_York' } })
   console.log('PASS: write retry policy and live + drag coordinates')
+}
+
+async function verifyMomentsHandoffTimeout() {
+  let switchTab
+  let timer
+  const { exports: navigation } = loadTS('miniprogram/services/moments-list-state.ts', {}, {
+    wx: { switchTab(options) { switchTab = options } },
+    setTimeout(callback, delay) {
+      assert.equal(delay, 6000)
+      timer = callback
+      return callback
+    },
+    clearTimeout(callback) {
+      assert.equal(timer, callback)
+      timer = null
+    },
+  })
+  const oldContext = { locationKey: 'old', label: '旧足迹' }
+  const newContext = { locationKey: 'new', label: '新足迹' }
+  navigation.openMomentsContext(oldContext)
+  switchTab.success()
+  assert.equal(navigation.isOpeningMomentsContext(), true)
+  assert.equal(navigation.openMomentsContext(newContext), undefined)
+  const expired = timer
+  expired()
+  assert.equal(navigation.isOpeningMomentsContext(), false)
+  assert.equal(navigation.takeMomentsContext(), null)
+
+  assert.equal(typeof navigation.openMomentsContext(newContext), 'function')
+  switchTab.success()
+  expired()
+  assert.equal(await navigation.takeMomentsContext(), newContext)
+  assert.equal(timer, null)
+  assert.equal(navigation.isOpeningMomentsContext(), false)
+  console.log('PASS: a successful but unconsumed moments handoff expires and allows a new navigation')
 }
 
 async function verifyFeedRace() {
@@ -761,6 +2247,7 @@ async function verifyFeedRace() {
       getOnThisDayMoments: async () => [], getMomentsBriefStats: async () => ({ total: 1 }),
     },
     '../../services/moments-feed-cache': { feedCacheKey: () => 'key', takePrefetchedFeed: async () => null },
+    '../../utils/tags': loadTS('miniprogram/utils/tags.ts').exports,
     '../../utils/moments-timeline': {
       buildTimelineRows: items => items.map(item => ({ type: 'moment', key: item.id })),
       scenesFromMoments: () => [],
@@ -793,7 +2280,7 @@ async function verifyFeedRace() {
   assert.equal(page.data.loadingMore, false, 'Changing the filter must release the previous loading-more state')
 
   const timing = loadTS('miniprogram/utils/moment-time.ts', {
-    '../services/date': { todayKey: () => '2026-10-13' },
+    '../services/date': loadTS('miniprogram/services/date.ts').exports,
   }).exports
   const timeline = loadTS('miniprogram/utils/moments-timeline.ts', {
     '../services/date': { daysBetween: () => 20 },
@@ -808,6 +2295,11 @@ async function verifyFeedRace() {
   assert.equal(next.filter(row => row.type === 'month').length, 0)
   assert.equal(next[0].scene.author, '我')
   assert.equal(timing.momentDateOf({ momentDate: '2026-10-13', createdAt: 1 }), '2026-10-13')
+  const timestampLimit = Date.UTC(10000, 0, 1) - 8 * 3600000
+  for (const createdAt of [NaN, Infinity, timestampLimit, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(timing.isBackdatedMoment({ momentDate: '2026-10-13', createdAt }), false)
+  }
+  assert.equal(timing.isBackdatedMoment({ momentDate: '2026-10-13', createdAt: timestampLimit - 1 }), true)
   assert.equal(new Date(timing.momentDisplayAt(record('first'))).getDate(), 13)
   console.log('PASS: rapid filter switching ignores stale results; pagination avoids repeated month headings; B identity and display dates stay correct')
 }
@@ -825,11 +2317,15 @@ async function verifyUploadCancellation() {
       return task
     },
   }
-  const api = loadTS('miniprogram/services/store.ts', {
-    './cloud-api': { callOurs: async action => action === 'getPublishedMoment' ? null : {} },
-    '../utils/async-pool': pool,
-    './session': { coupleId: () => 'space', requireSession: () => ({ coupleId: 'space', openid: 'user' }), getSession: () => ({ status: 'ready', coupleId: 'space', openid: 'user' }) },
-    './upload-cleanup': { holdUpload() {}, releaseUploads() {}, forgetUploadHolds() {}, retryUploadCleanup: async () => {}, fallbackUploadCleanup: async () => true },
+  const api = loadComposeStore({
+    '../../services/cloud-api': { callOurs: async (action, payload) => {
+      if (action === 'getPublishedMoment') return null
+      if (action === 'registerUploadIntent') return { cloudPath: payload.cloudPath }
+      return {}
+    } },
+    '../../utils/async-pool': pool,
+    '../../services/session': { coupleId: () => 'space', requireSession: () => ({ coupleId: 'space', openid: 'user' }), getSession: () => ({ status: 'ready', coupleId: 'space', openid: 'user' }) },
+    '../../services/upload-cleanup': { holdUpload() {}, releaseUploads() {}, forgetUploadHolds() {}, retryUploadCleanup: async () => {}, fallbackUploadCleanup: async () => true },
   }, { wx: { cloud, getFileSystemManager: () => ({ getFileInfo: options => options.success({ size: 10 }) }) } }).exports
   const publish = api.addMoment({ content: 'memory', images: ['local.jpg'], location: null, requestId: 'request_upload' },
     value => { progress = Math.max(progress, value) })
@@ -848,9 +2344,10 @@ async function verifyUploadCancellation() {
 
 async function verifyComposeSubmitDraftRace() {
   const identity = { status: 'ready', coupleId: 'space', role: 'A', openid: 'user' }
-  async function scenario({ backgroundFailure = false, switchIdentity = false, preflightFailure = false, publishFailure = false, uncertain = false }) {
+  async function scenario({ hidden = false, switchIdentity = false, preflightFailure = false, publishFailure = false, uncertain = false }) {
     let definition, page, saves = 0, publishes = 0, clears = 0, stale = 0
-    let session = identity
+    let session = identity, stored
+    const receipt = JSON.stringify([[], [], '', [], []])
     const toasts = []
     const timers = []
     const wx = { showToast: value => toasts.push(value), switchTab() {}, navigateBack() {} }
@@ -858,30 +2355,41 @@ async function verifyComposeSubmitDraftRace() {
       '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
       '../../services/date': { todayKey: () => '2026-01-01' },
       '../../utils/tags': { MOMENT_TAG_POST: [] },
-      '../../services/session': { getSession: () => session },
-      '../../services/compose-draft': {
-        saveComposeDraft: async () => {
-          saves++
-          if ((preflightFailure && saves === 1) || (backgroundFailure && saves === 2)) throw new Error('draft failed')
+      '../../services/session': {
+        getSession: () => session,
+        captureCoupleWriteSession: () => {
+          const captured = session
+          return { getCurrent: () => session.openid === captured.openid ? session : null }
         },
+      },
+      '../../services/compose-draft': {
+        saveComposeDraft: async draft => {
+          saves++
+          if (preflightFailure) throw new Error('draft failed')
+          stored = { ...draft }
+          return { draft, isCurrent: () => true }
+        },
+        protectComposePublishRequest: (saved, state) => { stored = { ...stored, ...state } },
         clearComposeDraft: () => { clears++ },
       },
       '../../services/store': {
+        listMomentsPage: async () => [],
+      },
+      './compose-store': {
         addMoment: async (payload, progress, onCreateState) => {
           publishes++
-          if (backgroundFailure) {
-            page.onHide()
-            await page.draftSaveQueue.catch(() => {})
+          if (hidden) page.onHide()
+          if (uncertain || (hidden && !publishFailure)) {
+            progress(98, '')
+            onCreateState('sending', receipt)
+            assert.equal(stored.pendingResult, true)
+            assert.equal(stored.pendingMediaReceipts[0], receipt)
           }
           if (switchIdentity) session = { ...identity, openid: 'other' }
-          if (uncertain || (backgroundFailure && !publishFailure)) {
-            progress(98, '')
-            onCreateState('sending')
-          }
           if (uncertain) onCreateState('uncertain')
           if (publishFailure) throw new Error('publish failed')
+          return { id: 'published-memory' }
         },
-        listMomentsPage: async () => [],
       },
       '../../services/moments-list-state': { markMomentsListStale: () => { stale++ } },
       '../../services/moments-feed-cache': { feedCacheKey: () => 'feed', prefetchMomentsFeed() {} },
@@ -898,15 +2406,16 @@ async function verifyComposeSubmitDraftRace() {
   }
 
   for (const switchIdentity of [false, true]) {
-    const result = await scenario({ backgroundFailure: true, switchIdentity })
-    assert.equal(result.saves, 2, 'The preflight and onHide saves must both run')
+    const result = await scenario({ hidden: true, switchIdentity })
+    assert.equal(result.saves, 1, 'Hiding during submission must not overwrite the preflight snapshot')
     assert.equal(result.publishes, 1)
     assert.equal(result.clears, switchIdentity ? 0 : 1, 'Only clear a draft for the original identity')
     assert.equal(result.stale, 1)
     assert.equal(result.page.data.pendingResult, false)
-    assert(result.toasts.some(toast => toast.title === '已保存' && toast.icon === 'success'))
-    assert(!result.toasts.some(toast => toast.title === 'draft failed'))
-    assert.equal(result.timers.length, 1, 'Confirmed publication navigates away')
+    assert.equal(result.page.data.saved, !switchIdentity)
+    assert.equal(result.page.data.savedPublishId, switchIdentity ? '' : 'published-memory')
+    assert(!result.toasts.some(toast => toast.title === '已保存'))
+    assert.equal(result.timers.length, 0, 'Confirmed publication does not navigate a hidden page')
   }
   const preflight = await scenario({ preflightFailure: true })
   assert.equal(preflight.publishes, 0, 'A failed preflight draft must block publication')
@@ -914,20 +2423,24 @@ async function verifyComposeSubmitDraftRace() {
   assert.equal(preflight.page.data.pendingResult, false)
   assert(preflight.toasts.some(toast => toast.title === 'draft failed'))
 
-  for (const uncertain of [false, true]) {
-    const result = await scenario({ backgroundFailure: true, publishFailure: true, uncertain })
-    assert.equal(result.clears, 0)
-    assert.equal(result.stale, 0)
-    assert.equal(result.page.data.pendingResult, uncertain)
-    assert(result.toasts.some(toast => toast.title === 'publish failed'))
-    assert(!result.toasts.some(toast => toast.title === '已保存'))
-    if (uncertain) assert.equal(result.saves, 3, 'Persist an unconfirmed result for retry')
+  for (const hidden of [false, true]) {
+    for (const uncertain of [false, true]) {
+      const result = await scenario({ hidden, publishFailure: true, uncertain })
+      assert.equal(result.clears, 0)
+      assert.equal(result.stale, 0)
+      assert.equal(result.page.data.pendingResult, uncertain)
+      assert.equal(result.page.data.uploadFailure, 'publish failed')
+      assert.equal(result.toasts.some(toast => toast.title === 'publish failed'), !hidden)
+      assert(!result.toasts.some(toast => toast.title === '已保存'))
+      assert.equal(result.saves, 1, 'Pending state and receipt are already durable before a result can be lost')
+    }
   }
   console.log('PASS: compose publication and background draft failure race, identity and unconfirmed results')
 }
 
 async function verifyRecording() {
   let definition, onStart, onStop, onError, startCount = 0, registrations = 0
+  const savedDrafts = []
   const recorder = {
     onStart(fn) { onStart = fn },
     onStop(fn) { registrations++; onStop = fn },
@@ -947,12 +2460,25 @@ async function verifyRecording() {
   loadTS('miniprogram/pages/compose/compose.ts', {
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     '../../services/store': { getIdentity: () => ({ role: 'A' }), getCouple: () => ({ startDate: '2020-01-01' }) },
-    '../../services/page-boot': { ensureCloudReady: async () => true },
-    '../../services/session': { getSession: () => ({ status: 'ready', coupleId: 'space', openid: 'user', role: 'A' }) },
+    '../../services/page-boot': { ensureCloudReadyState: async () => 'ready' },
+    '../../services/session': {
+      getSession: () => ({ status: 'ready', coupleId: 'space', openid: 'user', role: 'A' }),
+      captureCoupleWriteSession: () => ({ getCurrent: () => ({ coupleId: 'space', openid: 'user', role: 'A' }) }),
+    },
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
     '../../services/date': { todayKey: () => '2026-01-01' },
     '../../utils/moment-time': { formatMomentDateLabel: () => '今天' },
-    '../../services/compose-draft': { newPublishId: () => 'draft123', readComposeDraft: () => null, waitForComposeDraftSave: async () => {} },
+    '../../services/compose-draft': {
+      newPublishId: () => 'draft123', readComposeDraft: () => null, waitForComposeDraftSave: async () => {},
+      async saveComposeDraft(draft, editId, onlyIfCurrent, replaceRequest, { confirmVoiceCandidate } = {}) {
+        if (confirmVoiceCandidate) {
+          draft = { ...draft, voice: draft.voiceCandidate }
+          delete draft.voiceCandidate
+        }
+        savedDrafts.push(structuredClone(draft))
+        return { draft, missingMedia: false, temporaryMedia: false }
+      },
+    },
     '../../utils/tags': { MOMENT_TAG_POST: [] },
   }, { Page: value => { definition = value }, wx, setInterval, clearInterval })
   const makePage = () => ({
@@ -975,8 +2501,19 @@ async function verifyRecording() {
   onStart()
   page.recordStartedAt = Date.now() - 2000
   onStop({ tempFilePath: 'new.mp3' })
+  assert.equal(page.data.voice.path, 'old.mp3')
+  assert.equal(page.data.voiceCandidate.path, 'new.mp3')
+  await page.draftSaveQueue
+  assert.equal(savedDrafts.length, 1)
+  assert.equal(savedDrafts[0].voice.path, 'old.mp3', 'The original voice stays selected until confirmed')
+  assert.equal(savedDrafts[0].voiceCandidate.path, 'new.mp3', 'The unconfirmed recording is recoverable')
+  page.onConfirmVoiceCandidate()
+  await page.draftSaveQueue
   assert.equal(page.data.voice.path, 'new.mp3')
   assert.equal(page.data.voice.duration, 2)
+  assert.equal(savedDrafts.length, 2)
+  assert.equal(savedDrafts[1].voice.path, 'new.mp3')
+  assert.equal(savedDrafts[1].voiceCandidate, undefined)
   const nextPage = makePage()
   await nextPage.onLoad({})
   assert.equal(registrations, 1, 'Recorder listeners must not accumulate across compose pages')
@@ -1004,10 +2541,19 @@ async function verifyVoicePlayback() {
   loadTS('miniprogram/pages/moment-detail/moment-detail.ts', {
     '../../services/theme': { getThemeStyle: () => '' },
     '../../services/store': { resolveCloudUrl: () => lookup() },
-    '../../utils/cloud-url-cache': { invalidateCachedUrl: () => { invalidateCount++ } },
+    '../../utils/cloud-url-cache': {
+      peekCachedUrl: () => invalidateCount ? '' : 'https://example.invalid/voice.mp3',
+      invalidateCachedUrl: () => { invalidateCount++ },
+    },
   }, { Page: value => { definition = value }, wx })
+  const voiceFileID = 'cloud://bucket/voice.mp3'
   const page = {
-    ...definition, data: { ...definition.data, loading: false, item: { voiceFileID: 'cloud://bucket/voice.mp3' } },
+    ...definition,
+    data: {
+      ...definition.data,
+      loading: false,
+      item: { voiceFileID, voiceIndex: 0, voices: [{ fileID: voiceFileID, duration: 3 }] },
+    },
     setData(patch) {
       for (const [key, value] of Object.entries(patch)) {
         if (key.startsWith('item.')) this.data.item[key.slice(5)] = value
@@ -1044,14 +2590,31 @@ async function verifyAdminSafety() {
   assert.equal(typeof realApp.deleteFile, 'function')
   assert.equal(typeof realApp.database().collection, 'function')
   let deleted = [], space = { status: 'revoked', deletedAt: 1 }, failWrite = false
-  const db = { collection: () => ({ doc: id => ({
-    async get() { return { data: id === 'missing' ? [] : [space] } },
-    async update(value) {
-      if (failWrite) return { code: 'PERMISSION_DENIED', message: 'write denied' }
-      Object.assign(space, value)
-      return { updated: 1 }
-    },
-  }) }) }
+  const hash = value => require('node:crypto').createHash('sha256').update(value).digest('hex')
+  const purgeRecords = Object.fromEntries(['moments', 'moment_comments', 'anniversaries'].map(name => [name, [
+    { _id: `deleted-${name}`, deletedRequestScope: hash('space') },
+    { _id: `other-${name}`, deletedRequestScope: hash('other') },
+  ]]))
+  purgeRecords.moments.push({ _id: 'live-moment', coupleId: 'space' })
+  const db = { collection: name => ({
+    where: filter => ({ skip: offset => ({ limit: size => ({ async get() {
+      const rows = (purgeRecords[name] || []).filter(row => Object.entries(filter).every(([key, value]) => row[key] === value))
+      return { data: rows.slice(offset, offset + size) }
+    } }) }) }),
+    doc: id => ({
+      async get() { return { data: id === 'missing' ? [] : [space] } },
+      async update(value) {
+        if (failWrite) return { code: 'PERMISSION_DENIED', message: 'write denied' }
+        Object.assign(space, value)
+        return { updated: 1 }
+      },
+      async remove() {
+        if (purgeRecords[name]) purgeRecords[name] = purgeRecords[name].filter(row => row._id !== id)
+        return { deleted: 1 }
+      },
+    }),
+  }) }
+  db.runTransaction = run => run(db)
   const app = {
     database: () => db,
     async deleteFile({ fileList }) {
@@ -1060,7 +2623,7 @@ async function verifyAdminSafety() {
     },
   }
   const context = vm.createContext({
-    exports: {}, console, Date,
+    exports: {}, console, Date, process: { env: {} },
     require: id => id === '@cloudbase/node-sdk' ? { init: () => app } : require(id),
   })
   vm.runInContext(fs.readFileSync(path.join(root, 'cloudfunctions/admin-api/index.js'), 'utf8') + `
@@ -1071,10 +2634,15 @@ async function verifyAdminSafety() {
   assert.equal((await api.readDocument('couples', 'space'))._id, 'space')
   assert.equal(await api.readDocument('couples', 'missing'), null)
   await assert.rejects(() => api.resumeSpace({ coupleId: 'space' }), /无法恢复/)
-  space = { status: 'active', usageVersion: 2, usage: { momentCount: 3 }, startDate: '2020-01-01' }
+  space = { status: 'active', usageVersion: 2, usage: { momentCount: 3 }, startDate: '2020-01-01', wishes: [
+    { id: 'trip', title: '去看山', category: 'travel', fulfilled: true, note: '不进预览' },
+    { id: 'meal', title: '做顿饭', category: 'food', fulfilled: false },
+  ] }
   const detail = await api.getSpaceDetail({ coupleId: 'space' })
   assert.equal(detail.space.usage.momentCount, 3)
   assert.equal(detail.space.startDate, '2020-01-01')
+  assert.deepEqual(clone(detail.wishCounts), { total: 2, open: 1, done: 1 })
+  assert.deepEqual(clone(detail.wishes[0]), { id: 'trip', title: '去看山', category: 'travel', fulfilled: true })
   failWrite = true
   await assert.rejects(() => api.deleteSpace({ coupleId: 'space' }), /write denied/)
   assert.equal(space.status, 'active', 'Do not delete records after the pause write fails')
@@ -1082,15 +2650,30 @@ async function verifyAdminSafety() {
   failWrite = false
   const owned = 'cloud://bucket/moments/space/images/1.jpg'
   const other = 'cloud://bucket/moments/other/moments/space/file.jpg'
-  const files = api.collectSpaceFileIDs('space', { pendingDeleteFiles: [owned, other] }, [], [])
-  assert.deepEqual(clone(files), [owned])
+  const ownedPreview = 'cloud://bucket/moments/space/previews/1.jpg'
+  const files = api.collectSpaceFileIDs('space', { pendingDeleteFiles: [owned, other] },
+    [{ images: [owned], imagePreviews: [{ image: owned, fileID: ownedPreview }] }], [])
+  assert.deepEqual(clone(files), [owned, ownedPreview])
   const result = await api.deleteCloudFiles([owned, 'cloud://bucket/moments/space/images/2.jpg'])
   assert.equal(result.failed, 1, 'Missing per-file delete results must be retried')
   assert.equal(deleted.length, 2)
+  const purge = await api.deleteSpace({ coupleId: 'space' })
+  assert.equal(purge.deletedRecords, 1, 'Deletion markers are not counted as live records')
+  for (const name of ['moments', 'moment_comments', 'anniversaries']) {
+    assert.deepEqual(purgeRecords[name].map(row => row._id), [`other-${name}`], 'Only markers for the deleted space are removed')
+  }
   const codes = Array.from({ length: 5 }, (_, i) => ({ _id: String(i), createdAt: i, status: 'unused' }))
+  codes[4] = { ...codes[4], mood: 'sunny', unlockDate: '9999-12-31', content: 'sealed admin text', images: [owned] }
+  codes[3] = { ...codes[3], mood: 'rainy', unlockDate: '2020-01-01' }
+  let countCode
   const fallbackDb = { collection: () => ({
-    orderBy() { throw new Error('index unavailable') },
-    async count() { return { total: codes.length } },
+    where() { return this },
+    field() { return this },
+    orderBy() { return this },
+    skip() { return this },
+    limit() { return this },
+    async get() { return { code: 'MISSING_INDEX', message: 'index unavailable' } },
+    async count() { return countCode ? { code: countCode } : { total: codes.length } },
   }) }
   const fallbackContext = vm.createContext({
     exports: {}, console, Date, fixtures: codes,
@@ -1098,10 +2681,31 @@ async function verifyAdminSafety() {
   })
   vm.runInContext(fs.readFileSync(path.join(root, 'cloudfunctions/admin-api/index.js'), 'utf8') + `
     getAllCollectionDocs = async () => fixtures.slice();
-    globalThis.listAccessCodes = listAccessCodes;
+    getCollectionDocs = async (_name, scope) => scope.coupleId === 'space' ? fixtures.slice() : [];
+    hydrateSpaces = async docs => docs.map(doc => ({ id: doc._id }));
+    globalThis.lists = { listAccessCodes, listSpaces, listMoments };
+    globalThis.overview = overview;
+    globalThis.listRecords = listRecords;
   `, fallbackContext)
-  const fallbackPage = await fallbackContext.listAccessCodes({ skip: 1, limit: 2 })
-  assert.deepEqual(clone(fallbackPage.items.map(item => item.id)), ['3', '2'])
+  const page = { coupleId: 'space', skip: 1, limit: 2 }
+  for (const list of Object.values(fallbackContext.lists)) {
+    const fallbackPage = await list(page)
+    assert.deepEqual(clone(fallbackPage.items.map(item => item.id)), ['3', '2'])
+    assert.equal(fallbackPage.total, 5)
+    assert.equal(fallbackPage.hasMore, true)
+  }
+  const adminMoments = await fallbackContext.lists.listMoments({ coupleId: 'space', limit: 2 })
+  assert.deepEqual(clone(adminMoments.items.map(({ mood, unlockDate, capsuleLocked }) => [mood, unlockDate, capsuleLocked])),
+    [['sunny', '9999-12-31', true], ['rainy', '2020-01-01', false]])
+  assert.equal(adminMoments.items[0].content, '')
+  assert.deepEqual(clone(adminMoments.items[0].media.images), [])
+  const adminNotes = await fallbackContext.listRecords({ coupleId: 'space', collection: 'notes', limit: 2 })
+  assert.deepEqual(clone(adminNotes.map(note => note.id)), ['4', '3'])
+  countCode = 'COUNT_DENIED'
+  for (const read of [...Object.values(fallbackContext.lists), fallbackContext.overview]) {
+    await assert.rejects(() => read(page), { code: 'COUNT_DENIED' })
+  }
+  console.log('PASS: all admin lists recover from resolved index errors and all four count reads surface errors')
   console.log('PASS: partial space deletion cannot be resumed; file ownership and incomplete delete results are guarded')
 }
 
@@ -1131,19 +2735,30 @@ async function verifyBackup(directory) {
     assert.equal(result.missing, 0)
     assert.equal(JSON.parse(execFileSync('unzip', ['-p', target, 'records.json'])).moments[0].content, 'memory')
     assert(execFileSync('unzip', ['-p', target, 'media/photo.jpg']).equals(Buffer.from([1, 2, 3, 4])))
-    await assert.rejects(() => zipBackupPart(cloud, snapshot, 0, [{ fileID: 'missing', path: 'media/missing' }]), /媒体读取失败/)
-    await assert.rejects(() => zipBackupPart(cloud, snapshot, 0, [{ fileID: 'huge', path: 'media/huge' }]), /大小发生变化/)
-    console.log('PASS: byte-based parts, oversized media, legacy ZIP and safe download failure')
+    const partial = await zipBackupPart(cloud, snapshot, 0, [files[0], { fileID: 'missing', path: 'media/missing' }, { fileID: 'huge', path: 'media/huge' }])
+    const status = JSON.parse(execFileSync('unzip', ['-p', target, 'backup-status.json']))
+    assert.equal(partial.missing, 2)
+    assert.deepEqual(status.missing.map(entry => [entry.fileID, entry.reason]), [['missing', 'read_failed'], ['huge', 'size_changed']])
+    assert.equal(JSON.parse(execFileSync('unzip', ['-p', target, 'records.json'])).moments[0].content, 'memory')
+    assert(execFileSync('unzip', ['-p', target, 'media/photo.jpg']).equals(Buffer.from([1, 2, 3, 4])))
+    assert.equal(partial.bytes, fs.statSync(target).size)
+    assert.equal(partial.sha256, createHash('sha256').update(fs.readFileSync(target)).digest('hex'))
+    console.log('PASS: byte-based parts, legacy ZIP, missing-media manifest and archive digest')
   } finally { global.fetch = originalFetch }
 }
 
 async function main() {
+  if (process.argv.includes('--security-only')) return verifyServer(true)
+  if (process.argv.includes('--record-attachments-only') || process.argv.includes('--activation-recovery-only') || process.argv.includes('--compose-media-only') ||
+      process.argv.includes('--legacy-media-cleanup-only')) return verifyServer()
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ours-verify-'))
   try {
     await verifyServer()
+    await verifyServer(true)
     await verifyDraft(directory)
     await verifyBackup(directory)
     await verifyClient()
+    await verifyMomentsHandoffTimeout()
     await verifyFeedRace()
     await verifyUploadCancellation()
     await verifyComposeSubmitDraftRace()

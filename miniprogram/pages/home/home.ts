@@ -4,34 +4,236 @@ import {
   getCouple,
   getIdentity,
   daysBetween,
-  listMomentsRecent,
+  listHomeRecentMoments,
+  listRandomOldMoments,
+  type RecentMomentPreview,
   getNextAnniversary,
+  getAnniversaryScope,
+  getMoment,
+  getLatestNote,
+  listNotes,
+  sendNote,
+  markNoteRead,
+  getCapsuleSummary,
+  peekWishCounts,
 } from '../../services/store'
+import { msUntilNextBusinessDay, todayKey } from '../../services/date'
 import { handleInviteQuery } from '../../services/page-boot'
-import { pickMomentCover } from '../../utils/media-url'
-import { momentDisplayAt } from '../../utils/moment-time'
+import { truncateText } from '../../utils/truncate-text'
+import { lightHaptic } from '../../utils/haptics'
+import { toDisplayUrl } from '../../utils/media-url'
+import { invalidateCachedUrl, peekCachedUrl, resolveCloudUrls } from '../../utils/cloud-url-cache'
+import { momentDateOf, momentDisplayAt, UNKNOWN_MOMENT_DATE } from '../../utils/moment-time'
 import { getAppInstance } from '../../app'
 import { formatSlate } from '../../services/format'
-import { Moment } from '../../services/types'
 import { getThemeStyle, syncTheme } from '../../services/theme'
-import { captureCoupleWriteSession, getSession, syncSession } from '../../services/session'
+import { captureCoupleWriteSession, getSession, getVerifiedReadySession, isReadySessionFresh, syncSession } from '../../services/session'
+import { getHomeWriteRevision } from '../../services/cloud-api'
+import { openMomentsContext } from '../../services/moments-list-state'
+import type { CapsuleSummary, MomentTag, NoteItem } from '../../services/types'
+import { tagLabel } from '../../utils/tags'
+import { isComposeDraftSavePending, listAdditionalComposeDrafts, observeComposeDraftSession, readComposeDraft, readHomeComposeDraft, waitForAdditionalComposeDraftSaves, waitForComposeDraftSave } from '../../services/compose-draft'
 
 interface RecentVO {
   id: string
+  entryToken: number
   cover: string
+  coverSource: string
+  coverFileID?: string
+  coverOriginalSource?: string
+  coverUsingOriginal: boolean
+  coverToken: number
+  coverState: '' | 'loading' | 'error'
+  aspectClass: '' | 'portrait' | 'square' | 'landscape'
+  photoAlbum?: boolean
   mediaTag: string
+  photoBadge: string
   caption: string
+  capsuleLocked?: boolean
+  capsuleDaysLeft?: number
+  moodLabel?: string
+  tag?: MomentTag
+  tagLabel?: string
+  locationName?: string
+  locationKey?: string
   hasVideo: boolean
-  md: string
-  dow: string
+  hasVoice: boolean
+  dateLabel: string
+  date: string
+  canOpenDay: boolean
+  isBackfill: boolean
   role: 'A' | 'B'
+  isMe: boolean
   authorLabel: string
+}
+
+interface HomePostcard {
+  id: string
+  date: string
+  mine: boolean
+  authorLabel?: string
+  caption: string
+  cover: string
+  coverSource: string
+  ageLabel: string
+  moodLabel?: string
+  location?: string
+}
+
+const postcardMoodLabels = {
+  '': '', sunny: '晴', rainy: '小雨', snowy: '落雪', sunset: '晚霞',
+  cozy: '慵懒', tipsy: '微醺', heart: '心动', healing: '治愈',
+} satisfies Record<NonNullable<RecentMomentPreview['mood']>, string>
+
+type CapsuleReminder = CapsuleSummary['unlockedToday'][number]
+type DeskNote = NoteItem & { author: string; time: string }
+
+type AvatarField = 'youAvatar' | 'themAvatar'
+
+interface AvatarLink {
+  pending: boolean
+  retried?: boolean
+  needsRetry?: boolean
+  failedAt?: number
+  replacement?: string
+  failed: string[]
+}
+
+interface PartnerMemory {
+  id: string
+  at: number
+  snippet: string
+}
+
+function homeGreeting(hour: number, day: string): string {
+  const index = Math.floor(Date.parse(day) / 86400000) % 3
+  if (hour < 5 || hour >= 22) return ['晚安，今天也收好啦', '把今天轻轻合上', '留一点温柔给今晚'][index]
+  if (hour < 11) return ['早安，打开新的一页', '愿今天有一点惊喜', '早安，记下今天的风'][index]
+  if (hour < 14) return ['午安，慢慢吃顿饭', '在午间留一点空白', '愿你今天吃得开心'][index]
+  if (hour < 18) return ['午后有温柔的光', '给今天留一张照片', '偷一会儿闲，想想彼此'][index]
+  return ['傍晚，一起散散步', '把晚霞留在这一页', '今天的小事，慢慢说'][index]
+}
+
+function relationshipMilestone(startDate: string, days: number, day: string): string {
+  const [startYear, startMonth, startDay] = startDate.split('-').map(Number)
+  const [year, month, date] = day.split('-').map(Number)
+  if (year > startYear && month === startMonth &&
+      date === Math.min(startDay, new Date(Date.UTC(year, startMonth, 0)).getUTCDate())) {
+    return `✦ 相伴 ${year - startYear} 周年 · 留一张纪念卡吧`
+  }
+  return days === 520 || (days > 0 && days % 100 === 0)
+    ? `✦ 相伴第 ${days} 天 · 留一张纪念卡吧` : ''
+}
+
+function postcardAge(date: string, day: string): string {
+  const elapsed = daysBetween(date, day) - 1
+  if (elapsed === 1) return '昨天'
+  const years = Number(day.slice(0, 4)) - Number(date.slice(0, 4)) - (day.slice(4) < date.slice(4) ? 1 : 0)
+  if (years > 0) {
+    const label = years === 1 ? '一年' : `${years} 年`
+    return `${label}${day.slice(4) === date.slice(4) ? '' : '多'}前`
+  }
+  return `${elapsed} 天前`
+}
+
+function postcardMedia(source: string): string {
+  return source.startsWith('cloud://') ? peekCachedUrl(source) || '' : source
+}
+
+function canReadPostcardOnline(): Promise<boolean> {
+  return new Promise(resolve => wx.getNetworkType({
+    success: ({ networkType }) => resolve(networkType !== 'none'),
+    fail: () => resolve(false),
+  }))
+}
+
+interface RecentPhoto {
+  id: string
+  coverToken: number
+  phase: 'opening' | 'error' | 'missing' | 'partial'
+  missingCount?: number
+}
+
+function matchesRecentPhoto(item: RecentVO, photo: RecentPhoto): boolean {
+  return item.id === photo.id && item.coverToken === photo.coverToken && !!item.photoAlbum
+}
+
+function getMemberName(couple: ReturnType<typeof getCouple>, role: RecentVO['role'], myRole: RecentVO['role']): string {
+  const member = role === 'A' ? couple?.memberA : couple?.memberB
+  return member?.nickname?.trim() || (role === myRole ? '我' : 'TA')
+}
+
+function recapMonthOf(date: string) {
+  const [year, month] = date.split('-').map(Number)
+  return { year, month }
+}
+
+type RecentRecapTarget = ReturnType<typeof recapMonthOf> & { id: string }
+
+function recentRecapTarget(recent: RecentVO[], occurrence?: { id: string; momentDate: string }): RecentRecapTarget | null {
+  const today = todayKey()
+  const valid = (date: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < '1970-01-01' || date > today) return false
+    const parsed = new Date(`${date}T00:00:00Z`)
+    return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date
+  }
+  if (occurrence && valid(occurrence.momentDate)) return { id: occurrence.id, ...recapMonthOf(occurrence.momentDate) }
+  // Older replies and unavailable projections use the latest valid date among the visible cards.
+  let latest: RecentVO | undefined
+  for (const item of recent) {
+    if ((!latest || item.date > latest.date) && valid(item.date)) latest = item
+  }
+  return latest ? { id: latest.id, ...recapMonthOf(latest.date) } : null
+}
+
+function recentCardsPatch(recent: RecentVO[], myRole: RecentVO['role'] | undefined) {
+  const recentOwnCount = recent.filter(item => item.role === myRole).length
+  return {
+    recent, hasRecent: recent.length > 0, recentOwnCount,
+    ...(recent.length < 2 ? { recentScroll: 'start' as const } : {}),
+  }
+}
+
+function preciseRecentPlaceKey(key: unknown): string {
+  if (typeof key !== 'string' || !/^-?\d{1,2}\.\d{4},-?\d{1,3}\.\d{4}$/.test(key)) return ''
+  const [latitude, longitude] = key.split(',').map(Number)
+  return Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180 ? key : ''
+}
+
+function sameRecentRows(current: RecentVO[], next: RecentVO[]): boolean {
+  return current.length === next.length && next.every((item, index) => {
+    const old = current[index]
+    return old.id === item.id && old.entryToken === item.entryToken && old.cover === item.cover && old.coverSource === item.coverSource &&
+      old.coverFileID === item.coverFileID && old.coverOriginalSource === item.coverOriginalSource &&
+      old.coverUsingOriginal === item.coverUsingOriginal && old.coverToken === item.coverToken &&
+      old.coverState === item.coverState && old.aspectClass === item.aspectClass && old.photoAlbum === item.photoAlbum &&
+      old.mediaTag === item.mediaTag && old.photoBadge === item.photoBadge && old.caption === item.caption && old.tag === item.tag &&
+      old.hasVideo === item.hasVideo && old.hasVoice === item.hasVoice && old.dateLabel === item.dateLabel && old.date === item.date &&
+      old.isBackfill === item.isBackfill && old.role === item.role && old.isMe === item.isMe && old.authorLabel === item.authorLabel &&
+      old.locationName === item.locationName && old.locationKey === item.locationKey && old.moodLabel === item.moodLabel &&
+      old.capsuleLocked === item.capsuleLocked && old.capsuleDaysLeft === item.capsuleDaysLeft
+  })
+}
+
+function invalidateFailedCover(fileID: string, cover: string) {
+  if (fileID.startsWith('cloud://') && peekCachedUrl(fileID) === cover) invalidateCachedUrl(fileID)
 }
 
 interface HomeRequest {
   revision: number
   scope: string
   session: ReturnType<typeof captureCoupleWriteSession> | null
+}
+
+interface AnniversaryRead {
+  day: string
+  scope: string
+}
+
+interface HomeNavigation {
+  isCurrent: () => boolean
+  cancel?: ReturnType<typeof openMomentsContext>
+  stopWaiting?: () => void
 }
 
 interface FabPosition {
@@ -45,62 +247,108 @@ interface FabDragState extends FabPosition {
   originLeft: number
   originTop: number
   moved: boolean
+  touchId: number
+  viewport: FabViewport
+  frame?: ReturnType<typeof setTimeout>
 }
 
+const HOME_READ_TTL_MS = 15_000
+const ANN_NAVIGATION_TIMEOUT_MS = 5_000
 const FAB_POSITION_KEY = 'OURS_HOME_FAB_POSITION_V1'
 const FAB_SIZE_RPX = 108
 const FAB_EDGE_RPX = 36
 const FAB_BOTTOM_RPX = 48
 const FAB_DRAG_THRESHOLD_PX = 6
+const FAB_FRAME_MS = 16
+const FAB_DRAG_TAP_WINDOW_MS = 350
 const fabDragStates = new WeakMap<object, FabDragState>()
+const fabDragEndedAt = new WeakMap<object, number>()
+const lastKnownFabPositions = new WeakMap<object, FabPosition | null>()
 
-function fabTouchPoint(e: WechatMiniprogram.TouchEvent): { x: number; y: number } | null {
-  const touch = e.touches[0] ?? e.changedTouches[0]
-  if (!touch) return null
-  return { x: touch.clientX, y: touch.clientY }
+type FabWindowSize = WechatMiniprogram.Page.IResizeOption['size']
+interface FabViewport extends FabWindowSize {
+  minLeft: number
+  minTop: number
+  maxLeft: number
+  maxTop: number
+}
+const lastKnownFabViewports = new WeakMap<object, FabViewport>()
+const pendingFabWindowSizes = new WeakMap<object, FabWindowSize>()
+
+function sameFabWindowSize(a: FabWindowSize, b: FabWindowSize): boolean {
+  return a.windowWidth === b.windowWidth && a.windowHeight === b.windowHeight
 }
 
-function fabViewport() {
-  const info = wx.getSystemInfoSync()
-  const rpx = info.windowWidth / 750
-  const safeBottom = Math.max(0, info.windowHeight - (info.safeArea?.bottom ?? info.windowHeight))
+function fabViewport(
+  info?: FabWindowSize & { safeArea?: { top: number; bottom: number } },
+  screenTop = 0,
+): FabViewport | undefined {
+  if (!info) return undefined
+  const { windowWidth, windowHeight, safeArea } = info
+  if (!Number.isFinite(windowWidth) || windowWidth <= 0 ||
+      !Number.isFinite(windowHeight) || windowHeight <= 0) return undefined
+  const rpx = windowWidth / 750
+  const size = FAB_SIZE_RPX * rpx
+  const edge = FAB_EDGE_RPX * rpx
+  const offset = Number.isFinite(screenTop) ? screenTop : 0
+  const safeTop = safeArea && Number.isFinite(safeArea.top) ? Math.max(0, safeArea.top - offset) : 0
+  const safeBottom = safeArea && Number.isFinite(safeArea.bottom)
+    ? Math.min(windowHeight, safeArea.bottom - offset) : windowHeight
+  const minLeft = Math.min(edge, Math.max(0, windowWidth - size))
+  const minTop = Math.min(safeTop + edge, Math.max(0, safeBottom - size))
   return {
-    width: info.windowWidth,
-    height: info.windowHeight,
-    size: FAB_SIZE_RPX * rpx,
-    edge: FAB_EDGE_RPX * rpx,
-    bottom: FAB_BOTTOM_RPX * rpx + safeBottom,
+    windowWidth,
+    windowHeight,
+    minLeft,
+    minTop,
+    maxLeft: Math.max(minLeft, windowWidth - size - edge),
+    maxTop: Math.max(minTop, safeBottom - size - FAB_BOTTOM_RPX * rpx),
   }
 }
 
-function clampFabPosition(position: FabPosition): FabPosition {
-  const viewport = fabViewport()
-  const maxLeft = Math.max(viewport.edge, viewport.width - viewport.size - viewport.edge)
-  const maxTop = Math.max(viewport.edge, viewport.height - viewport.size - viewport.bottom)
-  return {
-    left: Math.min(Math.max(position.left, viewport.edge), maxLeft),
-    top: Math.min(Math.max(position.top, viewport.edge), maxTop),
+function readFabViewport(page: object): FabViewport | undefined {
+  const expected = pendingFabWindowSizes.get(page)
+  let modern: FabViewport | undefined
+  try {
+    const info = wx.getWindowInfo?.()
+    modern = fabViewport(info, info?.screenTop ?? info?.statusBarHeight)
+    if (modern && (!expected || sameFabWindowSize(modern, expected))) {
+      pendingFabWindowSizes.delete(page)
+      return modern
+    }
+  } catch {
+    // The legacy API may still have the current window metrics.
+  }
+  try {
+    const info = wx.getSystemInfoSync?.()
+    const legacy = fabViewport(info, info?.statusBarHeight)
+    if (legacy && (!expected || sameFabWindowSize(legacy, expected))) {
+      // A usable but stale modern reading still needs to catch up.
+      if (!modern) pendingFabWindowSizes.delete(page)
+      return legacy
+    }
+  } catch {
+    return undefined
   }
 }
 
-function readFabPosition(): FabPosition | null {
+function clampFabPosition(position: FabPosition, viewport: FabViewport): FabPosition {
+  return {
+    left: Math.min(Math.max(position.left, viewport.minLeft), viewport.maxLeft),
+    top: Math.min(Math.max(position.top, viewport.minTop), viewport.maxTop),
+  }
+}
+
+function readFabPosition(): FabPosition | null | undefined {
   try {
     const stored = wx.getStorageSync(FAB_POSITION_KEY) as Partial<FabPosition> | null
     if (stored && Number.isFinite(stored.left) && Number.isFinite(stored.top)) {
-      return clampFabPosition({ left: Number(stored.left), top: Number(stored.top) })
+      return { left: Number(stored.left), top: Number(stored.top) }
     }
   } catch {
-    /* use the default position */
+    return undefined
   }
   return null
-}
-
-function initialFabPosition(): FabPosition {
-  const viewport = fabViewport()
-  return clampFabPosition({
-    left: viewport.width - viewport.size - viewport.edge,
-    top: viewport.height - viewport.size - viewport.bottom,
-  })
 }
 
 const emptyHomeContent = {
@@ -108,12 +356,51 @@ const emptyHomeContent = {
   bound: false,
   days: 0,
   startDate: '',
+  mastheadDate: '',
+  relationshipMilestone: '',
+  partnerNote: null as (PartnerMemory & { count: number }) | null,
+  youAvatar: '',
+  themAvatar: '',
+  youName: '我',
+  themName: 'TA',
+  youInitial: '我',
+  themInitial: 'TA',
   recent: [] as RecentVO[],
   hasRecent: false,
+  recentOwnCount: 0,
+  recentAuthorToken: 0,
+  recentRecapMonth: null as RecentRecapTarget | null,
+  recentAuthorLatestEntry: null as { id: string; author: 'me' | 'partner'; token: number } | null,
+  recentScroll: 'start' as 'start' | 'away' | 'returning',
+  recentScrollTarget: '',
   recentLoaded: false,
+  recentOrder: 'occurred' as 'published' | 'occurred',
   recentError: '',
-  nextAnn: null as { title: string; label: string } | null,
+  recentLoading: false,
+  recentPhoto: null as RecentPhoto | null,
+  postcard: null as HomePostcard | null,
+  postcardLoading: false,
+  postcardFade: 0,
+  postcardExport: null as HomePostcard | null,
+  deskUnread: null as DeskNote | null,
+  unreadCount: 0,
+  deskLatest: null as DeskNote | null,
+  deskOpen: false,
+  deskRows: [] as DeskNote[],
+  deskInput: '',
+  deskBusy: false,
+  deskLoading: false,
+  deskError: '',
+  deskStamped: false,
+  capsuleTodayCount: 0,
+  wishProgress: '',
+  capsuleToday: null as CapsuleSummary['unlockedToday'][number] | null,
+  nextLockedCapsule: null as CapsuleSummary['nextLocked'],
+  nextAnn: null as { id: string; title: string; label: string; occurrenceDate: string; isToday: boolean; anniversaryYear: number } | null,
+  annEntryToken: 0,
   annError: false,
+  annRetryToken: 0,
+  annLoading: false,
 }
 
 function getHomeScope(): string {
@@ -122,57 +409,425 @@ function getHomeScope(): string {
   return JSON.stringify([session.openid, session.coupleId, session.role])
 }
 
+function canContinueNewDraft(draft: ReturnType<typeof readComposeDraft>, includeMissingOnly = false): draft is NonNullable<ReturnType<typeof readComposeDraft>> {
+  if (!draft || typeof draft.requestId !== 'string' || !/^[\w.-]+$/.test(draft.requestId) ||
+      typeof draft.content !== 'string' || typeof draft.momentDate !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(draft.momentDate)) return false
+  if (draft.pendingResult || draft.publishCorrection || draft.publishDeleted || draft.existingMomentId) return true
+  // Legacy drafts used 'daily' even when the user had not chosen a tag.
+  const hasExplicitTag = Boolean(draft.tagSelected) && (draft.tagExplicit ?? draft.tagSelected !== 'daily')
+  return includeMissingOnly || !draft.missingMedia || !!(draft.content.trim() || draft.images.length || draft.video ||
+    draft.livePhotos.length || draft.voice || draft.voiceCandidate || draft.locationFull || hasExplicitTag)
+}
+
+function draftAttachmentLabel(draft: NonNullable<ReturnType<typeof readComposeDraft>>): string {
+  // The scoped reader also accepts ownerless legacy drafts. Only show types, counts and availability.
+  const labels: string[] = []
+  const photoCount = draft.images.length
+  if (photoCount > 0) labels.push(photoCount === 1 ? '照片' : `${photoCount} 张照片`)
+  if (draft.livePhotos.length) labels.push('实况')
+  if (draft.video) labels.push('视频')
+  if (draft.voice || draft.voiceCandidate) labels.push('语音')
+  if (draft.missingMedia) labels.push('有附件已失效')
+  return labels.join(' · ')
+}
+
+type HomeDraft = NonNullable<ReturnType<typeof readComposeDraft>>
+
+function canPreviewDraft(draft: HomeDraft): boolean {
+  return !draft.pendingResult && !draft.publishCorrection && !draft.publishDeleted && !draft.existingMomentId
+}
+
+function draftContentPreview(draft: HomeDraft): string {
+  if (!canPreviewDraft(draft)) return ''
+  return truncateText(draft.content.trim().replace(/\s+/g, ' '), 28, '…')
+}
+
+function draftPlace(draft: HomeDraft) {
+  if (!canPreviewDraft(draft)) return
+  const clean = (value: unknown) => typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : ''
+  const name = clean(draft.locationFull?.name) || clean(draft.location)
+  const address = clean(draft.locationFull?.address)
+  if (name || address) return { name: name || address, address: name && address !== name ? address : '' }
+}
+
 Page({
   data: {
     themeStyle: getThemeStyle(),
+    greeting: '',
+    currentRecapMonth: null as ReturnType<typeof recapMonthOf> | null,
     ...emptyHomeContent,
-    recentLoading: false,
-    fabLeft: 0,
-    fabTop: 0,
+    sessionLoading: true,
+    sessionError: false,
+    fabLeft: null as number | null,
+    fabTop: null as number | null,
     fabDragging: false,
+    navigating: false,
+    openingAnniversary: false,
+    canContinueDraft: false,
+    draftMomentDate: '',
+    draftAttachment: '',
+    draftPreview: '',
+    draftLocation: '',
+    draftConfirmRequest: '',
+    draftEntryToken: 0,
+    additionalDrafts: [] as { draftId: string; requestId: string; date: string; attachment: string; preview: string; location: string; confirmRequest: string; ordinaryIndex: number }[],
+    ordinaryDraftCount: 0,
+    draftsExpanded: false,
+    coverRetryRevision: 0,
+    recentPhotoRevision: 0,
+    recentRetryToken: 0,
   },
 
+  primaryDraftRequest: '',
   bootTask: null as Promise<void> | null,
   refreshTask: null as Promise<void> | null,
   refreshRevision: 0,
+  sessionTask: null as Promise<HomeRequest | null> | null,
+  recentTask: null as Promise<void> | null,
+  annTask: null as Promise<void> | null,
+  annRequest: null as { day: string; revision: number } | null,
+  annReadsInFlight: new Set<AnniversaryRead>(),
+  annTokenSequence: 0,
+  recentEntrySequence: 0,
+  coverSequence: 0,
+  recentAuthorLatestSequence: 0,
+  failedRecentPreviews: new Map<string, { fileID: string; url: string }>(),
+  avatarSources: { youAvatar: '', themAvatar: '' },
+  avatarLinks: new Map<string, AvatarLink>(),
+  postcardWriteRevision: -1 as ReturnType<typeof getHomeWriteRevision>,
+  postcardDrawRevision: 0,
+  postcardDrawnIds: new Set<string>(),
+  partnerMemories: [] as PartnerMemory[],
+  lastSeenPartnerAt: undefined as number | undefined,
+  seenPartnerIds: new Set<string>(),
+  postcardPreviews: null as { day: string; writes: number | undefined; at: number; mayHaveMore: boolean; items: RecentMomentPreview[] } | null,
+  recentRetrySequence: 0,
+  recentNativeReceipt: '' as '' | 'pending' | 'failed' | number,
+  recentRenderRevision: 0,
+  recentReturnId: '',
+  deletedRecentIds: new Set<string>(),
+  recentDeletionNeedsRead: false,
+  unloaded: false,
   pullRefreshTask: null as Promise<void> | null,
   accountScope: '',
+  draftForeground: undefined as number | undefined,
   hasShown: false,
+  recentAuthorSequence: 0,
+  displayedRecentAuthorIdentity: '',
+  homeCache: null as { scope: string; day: string; foreground: number; writes: number; at: number } | null,
+  hidden: false,
+  midnightTimer: 0 as ReturnType<typeof setTimeout>,
   readSession: null as HomeRequest['session'],
+  navigation: null as HomeNavigation | null,
+
+  releaseBootTabBar: null as (() => void) | null,
+  ritualRead: null as { day: string; at: number } | null,
+  deskRevision: 0,
+  capsuleDue: [] as CapsuleSummary['unlockedToday'],
+  deskStampTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  deskSendRequest: null as { content: string; id: string } | null,
+  postcardTouch: null as { id: number; x: number; y: number; card: string } | null,
+  postcardGestureAt: -Infinity,
+
+  syncHomeTheme() {
+    syncTheme(this)
+  },
+
+  syncBootTabBar() {
+    if (this.hidden || this.data.ready) {
+      this.releaseBootTabBar?.()
+      this.releaseBootTabBar = null
+    } else if (!this.releaseBootTabBar) {
+      const tabBar = this.getTabBar?.() as { setHidden?: (value: boolean) => void } | undefined
+      const setHidden = tabBar?.setHidden?.bind(tabBar)
+      if (setHidden) {
+        setHidden(true)
+        this.releaseBootTabBar = () => setHidden(false)
+      }
+    }
+  },
+
+  onShareAppMessage() {
+    return { title: '打开我们的「Ours」', path: '/pages/home/home', imageUrl: '/assets/share-cover.png' }
+  },
 
   onLoad(options: Record<string, string | undefined>) {
-    syncTheme(this)
+    this.syncHomeTheme()
     this.syncFabPosition()
-    this.bootTask = getAppInstance().waitBoot()
-      .then(() => handleInviteQuery(options))
+    this.bootTask = (options?.inviteToken ? handleInviteQuery(options) : getAppInstance().waitBoot())
       .finally(() => { this.bootTask = null })
     return this.bootTask
   },
 
   onShow() {
-    syncTheme(this)
-    this.syncFabPosition()
+    (this.getTabBar?.() as { syncTab?: (index: number) => void } | undefined)?.syncTab?.(0)
+    if (this.hidden) {
+      if (this.data.recent.some(item => item.coverState === 'error')) {
+        // 返页保留封面加载回执，重试按钮使用本次显示的版本。
+        this.setData({ coverRetryRevision: this.data.coverRetryRevision + 1 })
+      }
+      const photo = this.data.recentPhoto
+      if (photo?.phase === 'opening') {
+        const receipt = this.recentNativeReceipt
+        if (receipt === 'failed') this.setRecentPhoto({ ...photo, phase: 'error' })
+        else if (typeof receipt === 'number' && receipt > 0) this.setRecentPhoto({ ...photo, phase: 'partial', missingCount: receipt })
+        else this.setRecentPhoto(null)
+      } else if (photo || this.recentNativeReceipt) this.setRecentPhoto(photo)
+      this.recentNativeReceipt = ''
+      if (this.data.recentError) this.setData({ recentRetryToken: ++this.recentRetrySequence })
+    }
+    this.hidden = false
+    this.syncBootTabBar()
+    this.resetHomeAvatarRetries(Date.now() - 30_000)
+    // 隐藏期间目标页仍可接收切页交接，返回首页时再清理待决请求。
+    this.navigation?.cancel?.({ discardStale: true })
+    this.clearHomeNavigation()
+    this.syncHomeTheme()
+    this.syncFabPosition(undefined, true)
     const forceSession = this.hasShown
     this.hasShown = true
-    return this.refresh(forceSession)
+    const day = todayKey()
+    this.updateCurrentRecapMonth(day)
+    this.updatePostcardAge(day)
+    this.clearExpiredAnniversary(day)
+    this.syncCapsuleReminder(day)
+    this.syncWishProgress()
+    this.scheduleMidnightUpdate()
+    observeComposeDraftSession?.(getSession?.())
+    return this.refresh(false, forceSession)
   },
 
   onHide() {
+    this.hidden = true
+    this.syncBootTabBar()
+    this.navigation?.stopWaiting?.()
+    clearTimeout(this.midnightTimer)
+    this.onFabTouchCancel()
+    fabDragEndedAt.delete(this)
+    this.clearDraftAttachment()
     this.invalidateRefresh()
   },
 
   onUnload() {
+    clearTimeout(this.deskStampTimer)
+    this.unloaded = true
+    this.hidden = true
+    this.syncBootTabBar()
+    clearTimeout(this.midnightTimer)
+    const drag = fabDragStates.get(this)
+    if (drag?.frame !== undefined) clearTimeout(drag.frame)
+    fabDragStates.delete(this)
+    fabDragEndedAt.delete(this)
+    this.reconcileHomeNavigation()
+    this.clearHomeNavigation()
     this.invalidateRefresh()
+  },
+
+  clearDraftAttachment() {
+    if (this.data.draftAttachment || this.data.draftPreview || this.data.draftLocation || this.data.additionalDrafts.length) {
+      this.setData({ draftAttachment: '', draftPreview: '', draftLocation: '', additionalDrafts: [], ordinaryDraftCount: 0, draftsExpanded: false })
+    }
+  },
+
+  updateDraftEntry(canContinueDraft: boolean, draftMomentDate = '', draftAttachment = '', draftConfirmRequest = '', draftPreview = '', draftLocation = '', draftRequest = '') {
+    const changedDraft = this.primaryDraftRequest !== draftRequest || this.data.draftConfirmRequest !== draftConfirmRequest
+    this.primaryDraftRequest = draftRequest
+    if (changedDraft || this.data.canContinueDraft !== canContinueDraft || this.data.draftMomentDate !== draftMomentDate) {
+      const draftEntryToken = this.data.draftEntryToken + Number(changedDraft)
+      this.setData({ canContinueDraft, draftMomentDate, draftAttachment, draftConfirmRequest, draftPreview, draftLocation, draftEntryToken })
+    } else {
+      if (this.data.draftAttachment !== draftAttachment || this.data.draftPreview !== draftPreview) {
+        this.setData({ draftAttachment, draftPreview })
+      }
+      if (this.data.draftLocation !== draftLocation) this.setData({ draftLocation })
+    }
+  },
+
+  draftReadRevision: 0,
+
+  async refreshDraftEntry({ revision, scope, session }: HomeRequest) {
+    const readRevision = ++this.draftReadRevision
+    const foreground = getAppInstance()?.foregroundRevision?.()
+    const isCurrent = () => readRevision === this.draftReadRevision && !this.hidden && !this.unloaded && !this.sessionTask &&
+      revision === this.refreshRevision && foreground === getAppInstance()?.foregroundRevision?.() &&
+      scope === this.accountScope && scope === getHomeScope() && session === this.readSession && !!session?.getCurrent()
+    if (!isCurrent()) return
+    let canContinue = false
+    let date = ''
+    let attachment = ''
+    let preview = ''
+    let location = ''
+    let confirmRequest = ''
+    let draftRequest = ''
+    let additionalDrafts: typeof this.data.additionalDrafts = []
+    let ordinaryDraftCount = 0
+    try {
+      const savingDraft = isComposeDraftSavePending?.()
+      if (savingDraft) {
+        this.updateDraftEntry(false)
+        await waitForComposeDraftSave()
+        if (!isCurrent()) return
+      }
+      const verified = getVerifiedReadySession?.()
+      const canShowDraftMetadata = !this.data.sessionError && !!verified && verified === session?.getCurrent() &&
+        foreground === getAppInstance()?.foregroundRevision?.()
+      const { draft, owned } = readHomeComposeDraft?.() ?? { draft: readComposeDraft(), owned: false }
+      if (canContinueNewDraft(draft)) {
+        canContinue = true
+        draftRequest = draft.requestId
+        if (draft.pendingResult) confirmRequest = draft.requestId
+        const parsed = new Date(`${draft.momentDate}T00:00:00Z`)
+        if (draft.momentDate[0] !== '0' && Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === draft.momentDate) {
+          date = draft.momentDate
+        }
+        if (canShowDraftMetadata) {
+          attachment = draftAttachmentLabel(draft)
+          if (owned) preview = draftContentPreview(draft)
+        }
+      }
+      const primaryPlace = canShowDraftMetadata && owned && canContinueNewDraft(draft) ? draftPlace(draft) : undefined
+      location = primaryPlace?.name ?? ''
+      if (savingDraft) {
+        // The saved primary draft can be resumed while another slot is still saving.
+        this.draftForeground = foreground
+        this.updateDraftEntry(canContinue, date, attachment, confirmRequest, preview, location, draftRequest)
+        await waitForAdditionalComposeDraftSaves?.()
+        if (!isCurrent() || foreground !== getAppInstance()?.foregroundRevision?.()) return
+      }
+      // The additional-draft reader already checks each record's owner against the verified session.
+      const deferred: { index: number; check: () => Promise<HomeDraft | null> }[] = []
+      let visibleOrdinary = Number(canContinue && !!draft && canPreviewDraft(draft) && !draft.missingMedia)
+      const extras = (listAdditionalComposeDrafts?.(true) || []).filter(({ draft }) => canContinueNewDraft(draft, true))
+        .map((row, index) => {
+          const ordinary = canPreviewDraft(row.draft) && !row.draft.missingMedia
+          if (ordinary && visibleOrdinary >= 2 && !this.data.draftsExpanded) {
+            deferred.push({ index, check: row.checkAsync })
+          } else {
+            row.draft = row.check()
+            if (canPreviewDraft(row.draft) && !row.draft.missingMedia) visibleOrdinary++
+          }
+          return { ...row, place: canShowDraftMetadata ? draftPlace(row.draft) : undefined }
+        })
+      const placeCounts = new Map<string, number>()
+      for (const place of [primaryPlace, ...extras.map(row => row.place)]) {
+        if (place) placeCounts.set(place.name, (placeCounts.get(place.name) || 0) + 1)
+      }
+      const locationLabel = (place: ReturnType<typeof draftPlace>) => {
+        if (!place) return ''
+        return place.address && (placeCounts.get(place.name) || 0) > 1 ? `${place.name} · ${place.address}` : place.name
+      }
+      location = locationLabel(primaryPlace)
+      const renderExtras = () => {
+        ordinaryDraftCount = Number(canContinue && !!draft && canPreviewDraft(draft) && !draft.missingMedia)
+        additionalDrafts = extras.map(({ draftId, draft, place }) => ({ draftId, requestId: draft.requestId, date: draft.momentDate,
+          attachment: draftAttachmentLabel(draft), location: locationLabel(place),
+          preview: canShowDraftMetadata ? draftContentPreview(draft) : '', confirmRequest: draft.pendingResult ? draft.requestId : '',
+          ordinaryIndex: canPreviewDraft(draft) && !draft.missingMedia ? ++ordinaryDraftCount : 0 }))
+          .sort((a, b) => a.ordinaryIndex - b.ordinaryIndex)
+        this.updateAdditionalDraftEntries(additionalDrafts, ordinaryDraftCount)
+      }
+      this.draftForeground = foreground
+      this.updateDraftEntry(canContinue, date, attachment, confirmRequest, preview, location, draftRequest)
+      renderExtras()
+      for (let i = 0; i < deferred.length; i += 3) {
+        await new Promise<void>(resolve => {
+          if (wx.nextTick) wx.nextTick(resolve)
+          else setTimeout(resolve, 0)
+        })
+        if (!isCurrent()) return
+        const batch = deferred.slice(i, i + 3)
+        const drafts = await Promise.all(batch.map(row => row.check()))
+        if (!isCurrent()) return
+        let changed = false
+        drafts.forEach((draft, index) => {
+          if (draft?.missingMedia) {
+            extras[batch[index].index].draft = draft
+            changed = true
+          }
+        })
+        if (changed) renderExtras()
+      }
+      return
+    } catch { /* Opening compose still lets that page handle draft recovery. */ }
+    if (isCurrent()) {
+      this.draftForeground = foreground
+      this.updateDraftEntry(canContinue, date, attachment, confirmRequest, preview, location, draftRequest)
+      this.updateAdditionalDraftEntries(additionalDrafts, ordinaryDraftCount)
+    }
+  },
+
+  updateAdditionalDraftEntries(additionalDrafts: typeof this.data.additionalDrafts, ordinaryDraftCount: number) {
+    if (ordinaryDraftCount !== this.data.ordinaryDraftCount || JSON.stringify(additionalDrafts) !== JSON.stringify(this.data.additionalDrafts)) {
+      this.setData({ additionalDrafts, ordinaryDraftCount, ...(additionalDrafts.length <= (this.data.canContinueDraft ? 0 : 1) ? { draftsExpanded: false } : {}) })
+    }
+  },
+
+  updateCurrentRecapMonth(day: string) {
+    const { year, month } = recapMonthOf(day)
+    const current = this.data.currentRecapMonth
+    if (year !== current?.year || month !== current.month) this.setData({ currentRecapMonth: { year, month } })
+  },
+
+  updatePostcardAge(day: string) {
+    const { postcard } = this.data
+    if (!postcard) return
+    const ageLabel = postcardAge(postcard.date, day)
+    if (ageLabel !== postcard.ageLabel) this.setData({ postcard: { ...postcard, ageLabel } })
+  },
+
+  scheduleMidnightUpdate() {
+    clearTimeout(this.midnightTimer)
+    const now = new Date()
+    const scheduledDay = todayKey(now)
+    const untilMidnight = msUntilNextBusinessDay(now)
+    const hourMs = 3600000
+    const elapsedToday = 24 * hourMs - untilMidnight
+    const greeting = homeGreeting(Math.floor(elapsedToday / hourMs), scheduledDay)
+    if (greeting !== this.data.greeting) this.setData({ greeting })
+    const nextHour = [5, 11, 14, 18, 22, 24].find(hour => hour * hourMs > elapsedToday) ?? 24
+    this.midnightTimer = setTimeout(() => {
+      const day = todayKey()
+      if (day !== scheduledDay) {
+        this.updateCurrentRecapMonth(day)
+        this.updatePostcardAge(day)
+        const { ready, startDate, days } = this.data
+        if (ready && startDate) {
+          const updatedDays = daysBetween(startDate, day)
+          if (updatedDays !== days) this.setData({
+            days: updatedDays,
+            relationshipMilestone: this.data.bound ? relationshipMilestone(startDate, updatedDays, day) : '',
+          })
+        }
+        this.clearExpiredAnniversary(day)
+        this.syncCapsuleReminder(day)
+        if (!this.sessionTask) this.loadHomeRituals(this.currentHomeRequest())
+        // A pending session refresh will load the summary once it has confirmed the scope.
+        if (ready && !this.sessionTask && this.annRequest?.revision === this.refreshRevision &&
+            this.annRequest.day !== day) {
+          const request = this.currentHomeRequest()
+          if (this.acceptHomeResult(request)) void this.refreshAnniversary(request)
+        }
+      }
+      this.scheduleMidnightUpdate()
+    }, nextHour * hourMs - elapsedToday)
   },
 
   invalidateRefresh() {
     this.refreshRevision++
     this.refreshTask = null
-    this.readSession = null
+    this.sessionTask = null
+    this.recentTask = null
+    this.annTask = null
+    if (this.data.postcardLoading || this.data.recentLoading || this.data.annLoading) {
+      this.setData({ postcardLoading: false, recentLoading: false, annLoading: false })
+    }
     this.finishPullRefresh()
   },
 
   onPullDownRefresh() {
+    this.resetHomeAvatarRetries()
+    if (!this.pullRefreshTask && this.refreshTask && this.homeCache) this.invalidateRefresh()
     const pending = this.refresh(true)
     if (this.pullRefreshTask === pending) return pending
     this.pullRefreshTask = pending
@@ -187,238 +842,1716 @@ Page({
     wx.stopPullDownRefresh()
   },
 
-  /** 冷启动用本地持久化的会话即时出图，避免白屏；随后 refresh 拉最新覆盖 */
+  /** 用缓存会话即时计算在一起的天数，云端返回后再校准。 */
   renderOptimistic() {
-    if (this.data.ready || !this.accountScope) return
+    if (!this.accountScope) return
     const couple = getCouple()
     if (!couple) return
-    this.setData({
-      ready: true,
-      bound: !!couple.memberB,
-      days: daysBetween(couple.startDate),
-      startDate: couple.startDate,
+    this.renderRelationship(couple, this.data.sessionError, undefined, false)
+  },
+
+  verifiedRecentAuthorIdentity() {
+    const verified = getVerifiedReadySession()
+    if (!verified?.couple?.memberB || verified !== this.readSession?.getCurrent()) return ''
+    return JSON.stringify([this.accountScope, verified.couple.memberA.openid, verified.couple.memberB.openid])
+  },
+
+  recentAuthorPatch(recent: RecentVO[], renew = true) {
+    const identity = recent.length > 1 ? this.verifiedRecentAuthorIdentity() : ''
+    if ((!renew || !identity) && identity === this.displayedRecentAuthorIdentity) return {}
+    this.displayedRecentAuthorIdentity = identity
+    return { recentAuthorToken: identity ? ++this.recentAuthorSequence : 0 }
+  },
+
+  recentAuthorLatestPatch(recent: RecentVO[], bound?: boolean, sessionError?: boolean,
+    order?: typeof emptyHomeContent.recentOrder) {
+    const role = getVerifiedReadySession()?.role
+    const first = recent[0]
+    const author = first?.role === role ? 'partner' : 'me'
+    const canOpen = (bound ?? this.data.bound) && !(sessionError ?? this.data.sessionError)
+    const target = canOpen && role && first && (author === 'partner' || (order ?? this.data.recentOrder) === 'published')
+      ? recent.find(item => item.role !== first.role) : undefined
+    const current = this.data.recentAuthorLatestEntry
+    if (target ? target.id === current?.id && author === current.author : !current) return {}
+    return { recentAuthorLatestEntry: target ? { id: target.id, author, token: ++this.recentAuthorLatestSequence } : null }
+  },
+
+  renderRelationship(couple: NonNullable<ReturnType<typeof getCouple>>, sessionError: boolean,
+    confirmedRole?: RecentVO['role'], allowAvatarSigning = true) {
+    const { startDate } = couple
+    const bound = !!couple.memberB
+    if (!bound) this.clearPartnerMemories()
+    const days = daysBetween(startDate)
+    const current = this.data
+    const patch: Record<string, string | number | boolean | HomePostcard> = {}
+    if (!current.ready || current.bound !== bound || current.days !== days || current.startDate !== startDate) {
+      Object.assign(patch, { ready: true, bound, days, startDate, mastheadDate: startDate.replace(/-/g, '.') })
+    }
+    const role = confirmedRole ?? getIdentity().role
+    const me = role === 'B' && couple.memberB ? couple.memberB : couple.memberA
+    const partner = role === 'B' && couple.memberB ? couple.memberA : couple.memberB
+    const youName = getMemberName(couple, role, role)
+    const themName = getMemberName(couple, role === 'A' ? 'B' : 'A', role)
+    const milestone = bound ? relationshipMilestone(startDate, days, todayKey()) : ''
+    if (current.relationshipMilestone !== milestone) patch.relationshipMilestone = milestone
+    this.avatarSources = { youAvatar: me?.avatarUrl || '', themAvatar: partner?.avatarUrl || '' }
+    const members = {
+      youAvatar: this.cachedAvatar(this.avatarSources.youAvatar),
+      themAvatar: this.cachedAvatar(this.avatarSources.themAvatar),
+      youInitial: Array.from(me?.nickname?.trim() || '')[0] || '我',
+      themInitial: Array.from(partner?.nickname?.trim() || '')[0] || 'TA',
+      youName,
+      themName,
+    }
+    for (const key of Object.keys(members) as (keyof typeof members)[]) {
+      if (current[key] !== members[key]) patch[key] = members[key]
+    }
+    if (current.sessionError !== sessionError) {
+      patch.sessionError = sessionError
+      if (sessionError) Object.assign(patch, this.sessionLoadingPatch())
+    }
+    if (confirmedRole || sessionError || !bound) {
+      Object.assign(patch, this.recentAuthorLatestPatch(current.recent, bound, sessionError),
+        this.recentAuthorPatch(bound && !sessionError ? current.recent : [], false))
+    }
+    current.recent.forEach((item, index) => {
+      const isMe = item.role === role
+      const authorLabel = getMemberName(couple, item.role, role)
+      if (item.isMe !== isMe) patch[`recent[${index}].isMe`] = isMe
+      if (item.authorLabel !== authorLabel) patch[`recent[${index}].authorLabel`] = authorLabel
+    })
+    if (current.postcard) {
+      const authorLabel = current.postcard.mine ? youName : themName
+      if (current.postcard.authorLabel !== authorLabel) patch.postcard = { ...current.postcard, authorLabel }
+    }
+    if (Object.keys(patch).length) this.setData(patch)
+    if (patch.ready) this.syncBootTabBar()
+    if (allowAvatarSigning) {
+      this.resolveHomeAvatars(Object.values(this.avatarSources).filter(source => !this.cachedAvatar(source)))
+    }
+  },
+
+  cachedAvatar(source: string) {
+    const url = peekCachedUrl(source) || ''
+    return this.avatarLinks.get(source)?.failed.includes(url) ? '' : url
+  },
+
+  resetHomeAvatarRetries(failedBefore = Infinity) {
+    for (const link of this.avatarLinks.values()) {
+      if (!link.retried || (link.failedAt ?? Infinity) >= failedBefore) continue
+      link.retried = false
+      link.replacement = undefined
+      link.failed = []
+    }
+  },
+
+  resolveHomeAvatars(sources: string[], followUp = false) {
+    const links = this.avatarLinks
+    const scope = getHomeScope()
+    const session = this.readSession
+    const pending = [...new Set(sources)].filter(source => {
+      if (!source.startsWith('cloud://')) return false
+      const link = links.get(source) ?? { pending: false, failed: [] }
+      if (link.pending || (link.retried && !followUp)) return false
+      if (link.failed.length && link.failed.includes(peekCachedUrl(source) || '')) invalidateCachedUrl(source)
+      link.pending = true
+      links.set(source, link)
+      return true
+    })
+    if (!pending.length) return
+    void resolveCloudUrls(pending).then(urls => {
+      if (this.unloaded || this.avatarLinks !== links || scope !== getHomeScope() ||
+          (session && !session.getCurrent())) return
+      const patch: Partial<Record<AvatarField, string>> = {}
+      for (const field of ['youAvatar', 'themAvatar'] as const) {
+        const source = this.avatarSources[field]
+        const url = pending.includes(source) && urls[source]
+        const link = links.get(source)
+        if (!url || !link || link.failed.includes(url) || this.data[field] === url) continue
+        if (link.failed.length) link.replacement = url
+        patch[field] = url
+      }
+      if (Object.keys(patch).length) this.setData(patch)
+    }).catch(() => {
+      // Keep initials visible if the file cannot be signed.
+    }).finally(() => {
+      const retry: string[] = []
+      for (const source of pending) {
+        const link = links.get(source)
+        if (!link) continue
+        link.pending = false
+        if (link.needsRetry) retry.push(source)
+        link.needsRetry = false
+      }
+      if (!followUp && !this.unloaded && this.avatarLinks === links && scope === getHomeScope() &&
+          (!session || session.getCurrent()) && retry.length) this.resolveHomeAvatars(retry, true)
     })
   },
 
-  setHomeScope(scope: string) {
-    if (scope === this.accountScope) return
-    const resetContent = this.accountScope || this.data.recentError
+  onHomeAvatarError(field: AvatarField, event: WechatMiniprogram.BaseEvent) {
+    const url = this.data[field]
+    const source = this.avatarSources[field]
+    if (!source || !url || event.currentTarget.dataset.src !== url || this.unloaded ||
+        (this.readSession && !this.readSession.getCurrent())) return
+    const link = this.avatarLinks.get(source) ?? { pending: false, failed: [] }
+    if (link.failed.includes(url)) return
+    if (source.startsWith('cloud://')) invalidateCachedUrl(source)
+    link.failed.push(url)
+    link.failedAt = Date.now()
+    if (link.pending) link.needsRetry = true
+    if (link.replacement === url) link.retried = true
+    this.avatarLinks.set(source, link)
+    const patch: Partial<Record<AvatarField, string>> = {}
+    for (const avatar of ['youAvatar', 'themAvatar'] as const) {
+      if (this.avatarSources[avatar] === source && this.data[avatar] === url) patch[avatar] = ''
+    }
+    this.setData(patch)
+    this.resolveHomeAvatars([source])
+  },
+
+  onYouAvatarError(event: WechatMiniprogram.BaseEvent) {
+    this.onHomeAvatarError('youAvatar', event)
+  },
+
+  onThemAvatarError(event: WechatMiniprogram.BaseEvent) {
+    this.onHomeAvatarError('themAvatar', event)
+  },
+
+  setHomeScope(scope: string, reset = false, sessionPending?: boolean) {
+    this.reconcileHomeNavigation()
+    if (scope === this.accountScope && !reset) return
+    this.primaryDraftRequest = ''
+    if (this.accountScope) this.setData({
+      ...emptyHomeContent, annEntryToken: ++this.annTokenSequence,
+      ...(this.data.canContinueDraft ? { canContinueDraft: false, draftMomentDate: '', draftAttachment: '', draftPreview: '', draftLocation: '', draftConfirmRequest: '', draftEntryToken: this.data.draftEntryToken + 1 } : {}),
+      ...(this.data.additionalDrafts.length ? { additionalDrafts: [], ordinaryDraftCount: 0, draftsExpanded: false } : {}),
+      ...this.sessionLoadingPatch(sessionPending),
+    })
     this.accountScope = scope
-    if (resetContent) this.setData(emptyHomeContent)
+    this.capsuleDue = []
+    this.ritualRead = null
+    this.deskRevision++
+    this.deskSendRequest = null
+    clearTimeout(this.deskStampTimer)
+    this.postcardTouch = null
+    this.displayedRecentAuthorIdentity = ''
+    this.homeCache = null
+    this.deletedRecentIds.clear()
+    this.recentReturnId = ''
+    this.failedRecentPreviews.clear()
+    this.avatarSources = { youAvatar: '', themAvatar: '' }
+    this.avatarLinks = new Map<string, AvatarLink>()
+    this.partnerMemories = []
+    this.lastSeenPartnerAt = undefined
+    this.seenPartnerIds = new Set<string>()
+    this.postcardPreviews = null
+    this.postcardDrawnIds.clear()
+    this.recentNativeReceipt = ''
+    this.recentDeletionNeedsRead = false
+    this.readSession = null
+    this.recentTask = null
+    this.annTask = null
+    this.annRequest = null
+  },
+
+  reconcileHomeScope() {
+    const scope = getHomeScope()
+    if (scope !== this.accountScope || (this.readSession && !this.readSession.getCurrent())) {
+      const sessionPending = !!this.sessionTask
+      this.invalidateRefresh()
+      this.setHomeScope(scope, true, sessionPending)
+      this.setData({ sessionError: false })
+    }
   },
 
   acceptHomeResult({ revision, scope, session }: HomeRequest) {
-    if (revision !== this.refreshRevision) return false
-    const currentScope = getHomeScope()
-    if (scope === currentScope && (!session || session.getCurrent())) return true
-    this.invalidateRefresh()
-    this.setHomeScope(currentScope)
-    if (this.data.recentLoading) this.setData({ recentLoading: false })
-    return false
+    if (revision !== this.refreshRevision || scope !== this.accountScope) return false
+    this.reconcileHomeScope()
+    return revision === this.refreshRevision && (!session || !!session.getCurrent())
   },
 
-  refresh(forceSession = false) {
-    const scope = getHomeScope()
-    if (scope !== this.accountScope || (this.readSession && !this.readSession.getCurrent())) {
-      this.invalidateRefresh()
-      this.setHomeScope(scope)
-    }
-    if (!this.refreshTask) {
-      this.renderOptimistic()
-      this.readSession = null
-      this.refreshTask = this.loadHome(++this.refreshRevision, forceSession)
-    }
-    return this.refreshTask
+  currentHomeRequest(): HomeRequest {
+    return { revision: this.refreshRevision, scope: this.accountScope, session: this.readSession }
   },
 
-  async loadHome(revision: number, forceSession: boolean) {
-    this.setData({ recentLoading: true })
+  homeCacheKey() {
+    const foreground = getAppInstance()?.foregroundRevision?.()
+    if (foreground === undefined) return null
+    const writes = getHomeWriteRevision()
+    if (writes === undefined) return null
+    return { day: todayKey(), foreground, writes }
+  },
+
+  canReuseHome() {
+    if (!this.data.bound) return false
+    const cache = this.homeCache
+    const key = this.homeCacheKey()
+    const now = Date.now()
+    return !!(cache && key && now >= cache.at && now - cache.at < HOME_READ_TTL_MS &&
+      cache.scope === this.accountScope && cache.scope === getHomeScope() && this.readSession?.getCurrent() &&
+      isReadySessionFresh() && cache.day === key.day && cache.foreground === key.foreground &&
+      cache.writes === key.writes && !this.data.sessionError && !this.data.recentError && !this.data.annError &&
+      this.data.recent.every(item => item.coverState !== 'error' && (!item.coverSource || Boolean(item.cover))))
+  },
+
+  refresh(forceSession = false, revisiting = false) {
+    if (this.data.postcard && getHomeWriteRevision() !== this.postcardWriteRevision) {
+      this.setData({ postcard: null, postcardLoading: false })
+    }
+    this.reconcileHomeScope()
+    if (this.refreshTask) return this.refreshTask
+    const revision = this.refreshRevision
+    let waitingForSession = false
+    const load = async () => {
+      if (!forceSession && this.canReuseHome()) {
+        const app = getAppInstance()
+        await app.waitBoot()
+        if (revision !== this.refreshRevision) return
+        const invite = await app.resolvePendingInvite(false)
+        if (revision !== this.refreshRevision) return
+        if (invite === 'none' && this.canReuseHome()) {
+          this.renderOptimistic()
+          this.annRequest = { day: todayKey(), revision }
+          const request = this.currentHomeRequest()
+          void this.refreshDraftEntry(request)
+          return
+        }
+      }
+      this.homeCache = null
+      const key = this.homeCacheKey()
+      const { nextAnn, annError, annLoading } = this.data
+      waitingForSession = !!(nextAnn && !annError && !annLoading && this.annRequest?.day === todayKey())
+      if (waitingForSession) this.setData({ annLoading: true })
+      const request = await this.refreshSession(forceSession || revisiting, () => true)
+      if (!request || !this.acceptHomeResult(request) || (this.data.sessionError && !this.data.recentLoaded)) return
+      await Promise.all([this.refreshRecent(request), this.refreshAnniversary(request)])
+      if (this.acceptHomeResult(request)) {
+        this.syncWishProgress()
+        this.loadHomeRituals(request)
+      }
+      const current = this.homeCacheKey()
+      if (key && current && key.day === current.day && key.foreground === current.foreground && key.writes === current.writes &&
+          this.acceptHomeResult(request) && isReadySessionFresh() &&
+          !this.recentDeletionNeedsRead && !this.recentTask &&
+          !this.data.sessionError && !this.data.recentError && !this.data.annError) {
+        this.homeCache = { ...key, scope: request.scope, at: Date.now() }
+      }
+    }
+    const pending = load().finally(() => {
+      if (this.refreshTask !== pending) return
+      this.refreshTask = null
+      if (waitingForSession && !this.annTask && this.data.annLoading) this.setData({ annLoading: false })
+    })
+    this.refreshTask = pending
+    return pending
+  },
+
+  refreshSession(forceSession: boolean, willReadRecent: (request: HomeRequest) => boolean): Promise<HomeRequest | null> {
+    if (this.sessionTask) return this.sessionTask
+    this.clearDraftAttachment()
+    this.renderOptimistic()
+    let request: HomeRequest | null = null
+    const pending = this.loadSessionSummary(this.refreshRevision, forceSession).then((result: HomeRequest | null) => {
+      request = result
+    }).finally(() => {
+      if (this.sessionTask !== pending) return
+      this.sessionTask = null
+      const { sessionLoading, recentLoaded, recentError, sessionError } = this.data
+      if (sessionLoading) {
+        const handoff = request && !recentLoaded && !recentError && !sessionError && willReadRecent(request)
+        this.setData({ sessionLoading: false, ...(handoff ? { recentLoading: true } : {}) })
+      }
+    }).then(() => {
+      if (request) void this.refreshDraftEntry(request)
+      return request
+    })
+    this.sessionTask = pending
+    return pending
+  },
+
+  sessionLoadingPatch(sessionPending?: boolean) {
+    const pending = sessionPending ?? !!this.sessionTask
+    return pending && !this.data.sessionLoading ? { sessionLoading: true } : {}
+  },
+
+  async loadSessionSummary(revision: number, forceSession: boolean): Promise<HomeRequest | null> {
+    // 健康的非空首页由 sessionTask 跟踪校验，模板仅在需要反馈时接收加载标志。
+    const { ready, hasRecent, sessionLoading, sessionError, recentError, annError } = this.data
+    if (!sessionLoading && (!ready || !hasRecent || sessionError || recentError || annError)) {
+      this.setData({ sessionLoading: true })
+    }
     try {
       await this.bootTask
-      await getAppInstance()?.waitBoot()
-      if (revision !== this.refreshRevision) return
+      const app = getAppInstance()
+      await app?.waitBoot()
+      if (revision !== this.refreshRevision) return null
+      const invite = await app?.resolvePendingInvite(forceSession)
+      if (revision !== this.refreshRevision) return null
+      if (invite === 'pending') {
+        this.setData({ sessionError: true, ...this.recentAuthorLatestPatch([], false), ...this.recentAuthorPatch([]), ...this.sessionLoadingPatch() })
+        return null
+      }
       this.setHomeScope(getHomeScope())
       let sessionFailed = false
-      const session = await syncSession(forceSession).catch(() => {
+      // App 的启动校验已确认且仍鲜活时，首屏可直接读取。
+      const bootSession = !forceSession && isReadySessionFresh()
+        ? getVerifiedReadySession() : null
+      const session = bootSession ?? await syncSession(forceSession && invite !== 'resolved').catch(() => {
         sessionFailed = true
-        return getSession()
+        return typeof getSession === 'function' ? getSession() : null
       })
-      if (revision !== this.refreshRevision) return
+      if (revision !== this.refreshRevision) return null
       const scope = getHomeScope()
-      this.setHomeScope(scope)
-      const inactive = session && !scope
-      if (inactive && !sessionFailed) {
-        this.setData({ ready: false, recentError: '' })
-        wx.reLaunch({ url: '/pages/setup/setup' })
-        return
+      this.setHomeScope(scope, !!this.readSession && !this.readSession.getCurrent())
+      if (session && !scope && !sessionFailed) {
+        this.setData({ ready: false, sessionError: false, ...this.sessionLoadingPatch() })
+        this.syncBootTabBar()
+        app.redirectToSetup()
+        await app.waitEntryNavigation?.()
+        return null
       }
       const couple = getCouple()
-      if (!couple || inactive) {
-        this.setData({ ready: false, recentError: '连接失败，请重试' })
-        return
+      if (!couple || (session && !scope)) {
+        this.setData({ ready: false, sessionError: true, ...this.recentAuthorLatestPatch([], false), ...this.recentAuthorPatch([]), ...this.sessionLoadingPatch() })
+        this.syncBootTabBar()
+        return null
       }
-
-      this.setData({
-        ready: true,
-        bound: !!couple.memberB,
-        days: daysBetween(couple.startDate),
-        startDate: couple.startDate,
-      })
       this.readSession = scope ? captureCoupleWriteSession() : null
-      const request = { revision, scope, session: this.readSession }
-      await Promise.all([this.loadRecent(request), this.loadNextAnniversary(request)])
+      this.renderRelationship(couple, sessionFailed, sessionFailed ? undefined : this.readSession?.role,
+        !sessionFailed || this.data.recentLoaded)
+      return this.currentHomeRequest()
     } catch {
       if (revision === this.refreshRevision) {
         this.setHomeScope(getHomeScope())
-        this.setData({ recentError: '连接失败，请重试' })
+        this.setData({ sessionError: true, ...this.recentAuthorLatestPatch([], false), ...this.recentAuthorPatch([]), ...this.sessionLoadingPatch() })
       }
-    } finally {
-      if (revision === this.refreshRevision) {
+      return null
+    }
+  },
+
+  onEntryNavigationFailed() {
+    if (!this.hidden) this.setData({ sessionError: true, ...this.recentAuthorLatestPatch([], false), ...this.recentAuthorPatch([]), ...this.sessionLoadingPatch() })
+  },
+
+  onActivationReconnect() {
+    // App.onShow advances the foreground revision before processing a launch invite.
+    if (this.draftForeground !== getAppInstance()?.foregroundRevision?.()) this.clearDraftAttachment()
+    return false
+  },
+
+  onSessionRecovered() {
+    if ((this.data.draftAttachment || this.data.draftPreview || this.data.draftLocation || this.data.additionalDrafts.length) &&
+        (getHomeScope() !== this.accountScope || !this.readSession?.getCurrent())) {
+      this.clearDraftAttachment()
+    }
+    if (!this.hidden && this.data.sessionError && !this.sessionTask && getSession?.()?.status === 'ready') {
+      void this.refresh()
+    }
+  },
+
+  onRetrySession() {
+    this.reconcileHomeScope()
+    this.resetHomeAvatarRetries()
+    if (!this.data.ready) return this.refresh(true)
+    const previous = this.currentHomeRequest()
+    const previousRefresh = this.sessionTask ? null : this.refreshTask
+    const willReadRecent = (request: HomeRequest) => request.scope !== previous.scope || !previous.session?.getCurrent() ||
+      (!this.data.recentLoaded && !this.recentTask && !this.data.recentError)
+    return this.refreshSession(true, willReadRecent).then(async (request: HomeRequest | null) => {
+      if (!request || !this.acceptHomeResult(request) || (this.data.sessionError && !this.data.recentLoaded)) return
+      if (!willReadRecent(request)) {
+        if (this.annRequest?.day !== todayKey()) await this.refreshAnniversary(request)
+        return
+      }
+      if (previousRefresh && this.refreshTask === previousRefresh) {
         this.refreshTask = null
-        this.setData({ recentLoading: false })
+        this.finishPullRefresh()
+      }
+      await Promise.all([this.refreshRecent(request), this.refreshAnniversary(request)])
+    })
+  },
+
+  clearExpiredAnniversary(day: string) {
+    const { nextAnn, annError, annLoading } = this.data
+    if (this.annRequest && this.annRequest.day !== day && (nextAnn || annError || annLoading)) {
+      this.setData({ nextAnn: null, annEntryToken: ++this.annTokenSequence, annError: false, annLoading: false })
+    }
+  },
+
+  refreshAnniversary(request: HomeRequest) {
+    const day = todayKey()
+    if (this.annTask && this.annRequest?.day === day) return this.annTask
+    this.clearExpiredAnniversary(day)
+    this.annRequest = { day, revision: request.revision }
+    if (!this.data.annLoading) this.setData({ annLoading: true })
+    // The service can still merge with a previous day's read after a page hide or a failed fresh read.
+    const reads: Set<AnniversaryRead> = this.annReadsInFlight
+    const fresh = Array.from(reads).some(read => read.scope === request.scope && read.day !== day)
+    const read = { day, scope: request.scope }
+    reads.add(read)
+    const pending = this.loadNextAnniversary(request, day, fresh).finally(() => {
+      reads.delete(read)
+      if (this.annTask !== pending) return
+      this.annTask = null
+      this.setData({ annLoading: false })
+    })
+    this.annTask = pending
+    return pending
+  },
+
+  async loadNextAnniversary(request: HomeRequest, day: string, fresh: boolean) {
+    try {
+      const nextAnn = await getNextAnniversary({ fresh })
+      if (day !== todayKey() || !this.acceptHomeResult(request)) return
+      const current = this.data.nextAnn
+      const id = typeof nextAnn?.id === 'string' && nextAnn.id.trim() ? nextAnn.id : ''
+      // The server counts from the Beijing business date, including for yearly anniversaries.
+      const occurrence = new Date(Date.parse(`${day}T00:00:00Z`) + (nextAnn?.daysLeft ?? NaN) * 86400000)
+      const occurrenceDate = Number.isFinite(occurrence.getTime()) ? occurrence.toISOString().slice(0, 10) : ''
+      const isToday = !!nextAnn && (occurrenceDate === day || nextAnn.label === '今天' || !!nextAnn.label?.includes('就是今天'))
+      const label = nextAnn?.daysLeft === 1 ? '就是明天' : nextAnn?.label
+      // A future one-off anniversary has the same date as its occurrence.
+      const anniversaryYear = nextAnn?.date && occurrenceDate
+        ? Math.max(0, Number(occurrenceDate.slice(0, 4)) - Number(nextAnn.date.slice(0, 4))) : 0
+      if (nextAnn ? !current || current.id !== id || current.title !== nextAnn.title ||
+          current.label !== label || current.occurrenceDate !== occurrenceDate || current.isToday !== isToday ||
+          current.anniversaryYear !== anniversaryYear : current) {
+        this.setData({
+          nextAnn: nextAnn ? { id, title: nextAnn.title, label: label ?? '', occurrenceDate, isToday, anniversaryYear } : null,
+          annEntryToken: ++this.annTokenSequence,
+          annError: false,
+        })
+      } else if (this.data.annError) {
+        this.setData({ annError: false })
+      }
+    } catch {
+      if (day === todayKey() && this.acceptHomeResult(request)) {
+        this.setData({ annError: true, annRetryToken: ++this.annTokenSequence, ...this.sessionLoadingPatch() })
       }
     }
   },
 
-  async loadNextAnniversary(request: HomeRequest) {
-    try {
-      const nextAnn = await getNextAnniversary()
-      if (!this.acceptHomeResult(request)) return
-      this.setData({ nextAnn: nextAnn ? { title: nextAnn.title, label: nextAnn.label } : null, annError: false })
-    } catch {
-      if (this.acceptHomeResult(request)) this.setData({ annError: true })
+  refreshRecent(request: HomeRequest) {
+    if (this.recentTask) return this.recentTask
+    this.recentDeletionNeedsRead = false
+    if (!this.data.recentLoading) this.setData({ recentLoading: true })
+    const pending = this.loadRecent(request).finally(() => {
+      if (this.recentTask !== pending) return
+      this.recentTask = null
+      this.setData({ recentLoading: false })
+    })
+    this.recentTask = pending
+    return pending
+  },
+
+  partnerWatermarkKey() {
+    return `OURS_HOME_PARTNER_SEEN_V1:${this.accountScope}`
+  },
+
+  partnerSeenIdsKey() {
+    return `OURS_HOME_PARTNER_SEEN_IDS_V1:${this.accountScope}`
+  },
+
+  clearPartnerMemories() {
+    this.partnerMemories = []
+    if (this.data.partnerNote) this.setData({ partnerNote: null })
+  },
+
+  rememberPartnerMemories(moments: RecentMomentPreview[], request: HomeRequest) {
+    const session = request.session?.getCurrent()
+    if (!request.scope || !session?.couple?.memberB) {
+      this.clearPartnerMemories()
+      return
     }
+    this.partnerMemories = moments
+      .filter(item => item.authorRole !== session.role && Number.isFinite(item.createdAt) && item.createdAt > 0)
+      .map(item => ({ id: item.id, at: item.createdAt, snippet: item.capsuleLocked ? '寄来一封时光胶囊' : truncateText(item.content.trim().replace(/\s+/g, ' '), 24) || '那一刻' }))
+      .sort((a, b) => b.at - a.at)
+    if (this.lastSeenPartnerAt === undefined) {
+      let stored: unknown
+      try { stored = wx.getStorageSync(this.partnerWatermarkKey()) } catch { /* local storage unavailable */ }
+      try {
+        const ids = wx.getStorageSync(this.partnerSeenIdsKey())
+        if (Array.isArray(ids)) this.seenPartnerIds = new Set(ids.filter(id => typeof id === 'string' && id).slice(-50))
+      } catch { /* local storage unavailable */ }
+      if (typeof stored === 'number' && Number.isFinite(stored) && stored >= 0) this.lastSeenPartnerAt = stored
+      else this.advancePartnerWatermark(this.partnerMemories[0]?.at ?? 0)
+    }
+    this.updatePartnerNote()
+  },
+
+  advancePartnerWatermark(at: number) {
+    if (this.lastSeenPartnerAt !== undefined && at <= this.lastSeenPartnerAt) return
+    this.lastSeenPartnerAt = at
+    try { wx.setStorageSync(this.partnerWatermarkKey(), at) } catch { /* retain the in-page watermark */ }
+    this.seenPartnerIds.clear()
+    try { wx.removeStorageSync(this.partnerSeenIdsKey()) } catch { /* retain the in-page state */ }
+  },
+
+  updatePartnerNote() {
+    const unread = this.partnerMemories.filter((item: PartnerMemory) => item.at > (this.lastSeenPartnerAt ?? 0) &&
+      !this.seenPartnerIds.has(item.id) && !this.deletedRecentIds.has(item.id))
+    const [latest] = unread
+    const current = this.data.partnerNote
+    if (latest ? !current || latest.id !== current.id || latest.at !== current.at || latest.snippet !== current.snippet || unread.length !== current.count : current) {
+      this.setData({ partnerNote: latest ? { ...latest, count: unread.length } : null })
+    }
+  },
+
+  markPartnerMemorySeen(id: string) {
+    if (!this.accountScope || this.accountScope !== getHomeScope() || !this.readSession?.getCurrent()) return
+    const memory = this.partnerMemories.find((item: PartnerMemory) => item.id === id)
+    if (!memory || memory.at <= (this.lastSeenPartnerAt ?? 0) || this.seenPartnerIds.has(id)) return
+    const ids = [...this.seenPartnerIds, id].slice(-50)
+    this.seenPartnerIds = new Set(ids)
+    try { wx.setStorageSync(this.partnerSeenIdsKey(), ids) } catch { /* retain the in-page IDs */ }
+    this.updatePartnerNote()
+    if (!this.data.partnerNote && this.partnerMemories.length > 0) {
+      this.advancePartnerWatermark(this.partnerMemories[0].at)
+    }
+  },
+
+  onTapPartnerNote(event: WechatMiniprogram.BaseEvent) {
+    const note = this.data.partnerNote
+    if (this.hidden || this.unloaded || this.navigation || !note || event.currentTarget.dataset.id !== note.id ||
+        !this.readSession?.getCurrent()) return
+    this.openRecentMoment(note.id, true, false, note.count > 1 ? 'partner' : undefined)
+  },
+
+  onDismissPartnerNote(event: WechatMiniprogram.BaseEvent) {
+    const note = this.data.partnerNote
+    if (this.hidden || this.unloaded || !note || event.currentTarget.dataset.id !== note.id ||
+        !this.accountScope || this.accountScope !== getHomeScope() || !this.readSession?.getCurrent()) return
+    this.advancePartnerWatermark(this.partnerMemories[0]?.at ?? note.at)
+    this.updatePartnerNote()
   },
 
   async loadRecent(request: HomeRequest) {
     try {
-      const moments = await listMomentsRecent(5)
+      const { items: moments, order, latestOccurrence } = await listHomeRecentMoments(5)
       if (!this.acceptHomeResult(request)) return
+      this.rememberPartnerMemories(moments, request)
       const myRole = getIdentity().role
-      const recent: RecentVO[] = moments.map(m => {
-        const slate = formatSlate(momentDisplayAt(m))
+      const couple = getCouple()
+      const renderRevision = ++this.recentRenderRevision
+      const previous = new Map(this.data.recent.map(item => [item.id, item]))
+      const pendingCovers: { source: string; token: number; retainedCover: string }[] = []
+      const recent: RecentVO[] = moments.filter(m => !this.deletedRecentIds.has(m.id)).map(item => {
+        const m = item.capsuleLocked ? { ...item, content: '', coverSource: '', coverFileID: undefined, coverOriginalSource: undefined,
+          locationName: '', locationKey: '', tag: undefined, mood: undefined, imageCount: 0, livePhotoCount: 0, hasVideo: false, hasVoice: false } : item
+        const date = momentDateOf(m)
+        const { dow } = formatSlate(momentDisplayAt(m))
+        const dateLabel = date === UNKNOWN_MOMENT_DATE || !dow ? '日期未知' : `${date.replace(/-/g, '.')} · ${dow}`
+        const calendarDate = new Date(`${date}T00:00:00Z`)
+        const canOpenDay = date >= '1000-01-01' && Number.isFinite(calendarDate.getTime()) && calendarDate.toISOString().slice(0, 10) === date
         const tags: string[] = []
-        if (m.images.length) tags.push(`${m.images.length}图`)
-        if (m.livePhotos?.length) tags.push(`${m.livePhotos.length}实况`)
-        if (m.videos?.length) tags.push('视频')
-        if (m.voices?.length) tags.push('语音')
+        if (m.imageCount) tags.push(`${m.imageCount}图`)
+        if (m.livePhotoCount) tags.push(`${m.livePhotoCount}实况`)
+        if (m.hasVideo) tags.push('视频')
+        if (m.hasVoice) tags.push('语音')
+        const { coverSource, coverFileID, coverOriginalSource, tag } = m
+        const topicLabel = tag && tagLabel(tag)
+        const old = previous.get(m.id)
+        const sameCover = old && (old.coverFileID || old.coverSource) === (coverFileID || coverSource) &&
+          old.coverOriginalSource === coverOriginalSource
+        const retainedCover = sameCover ? old.cover : ''
+        const coverUsingOriginal = sameCover ? old.coverUsingOriginal : false
+        // 图片加载失败后，即使列表还带旧签名，也用文件 ID 查找或续签。
+        const useFileID = old?.coverSource === coverSource && old.coverFileID === coverFileID &&
+          (old.cover ? old.cover !== coverSource : !!old.coverState)
+        const source = (coverUsingOriginal && coverOriginalSource) || (useFileID && coverFileID) || coverSource
+        const cachedCover = source?.startsWith('cloud://') ? peekCachedUrl(source) : source
+        const keepCover = retainedCover && (old?.coverState === '' || coverUsingOriginal)
+        const cover = keepCover ? retainedCover : cachedCover || retainedCover
+        const unchangedCover = !!retainedCover && retainedCover === cover
+        const coverToken = sameCover && (unchangedCover || (!coverSource && !old.coverState))
+          ? old.coverToken : ++this.coverSequence
+        if (source?.startsWith('cloud://') && !cachedCover && !keepCover) {
+          pendingCovers.push({ source, token: coverToken, retainedCover })
+        }
         return {
           id: m.id,
-          cover: '',
+          entryToken: old?.entryToken ?? ++this.recentEntrySequence,
+          cover,
+          coverSource,
+          coverFileID,
+          coverOriginalSource,
+          coverUsingOriginal,
+          coverToken,
+          coverState: sameCover && unchangedCover ? old.coverState : coverSource ? 'loading' : '',
+          aspectClass: sameCover && unchangedCover ? old.aspectClass : '',
+          ...(m.imageCount > 0 ? { photoAlbum: true } : {}),
           mediaTag: tags.join('·'),
-          caption: (m.content || '').slice(0, 40) || tags.join(' · '),
-          hasVideo: (m.videos?.length ?? 0) > 0,
-          md: slate.md,
-          dow: slate.dow,
+          photoBadge: m.livePhotoCount ? `${m.livePhotoCount}实况` : m.imageCount > 1 ? `${m.imageCount}图` : '',
+          caption: m.content,
+          ...(m.capsuleLocked ? { capsuleLocked: true, capsuleDaysLeft: m.capsuleDaysLeft ?? Math.max(0, m.unlockDate ? daysBetween(todayKey(), m.unlockDate) : 0) } : {}),
+          ...(m.mood ? { moodLabel: postcardMoodLabels[m.mood] } : {}),
+          ...(tag && topicLabel ? { tag, tagLabel: topicLabel } : {}),
+          locationName: typeof m.locationName === 'string' ? m.locationName.trim() : '',
+          locationKey: preciseRecentPlaceKey(m.locationKey),
+          hasVideo: m.hasVideo,
+          hasVoice: m.hasVoice,
+          dateLabel,
+          date,
+          canOpenDay,
+          isBackfill: m.homeBackfill === true,
           role: m.authorRole,
-          authorLabel: m.authorRole === myRole ? '我' : 'TA',
+          isMe: m.authorRole === myRole,
+          authorLabel: getMemberName(couple, m.authorRole, myRole),
         }
       })
-      this.setData({
-        recent,
-        hasRecent: recent.length > 0,
-        recentLoaded: true,
-        recentError: '',
-      })
-      for (const moment of moments) void this.loadRecentCover(moment, request)
+      const current = this.data
+      if (this.failedRecentPreviews.size) {
+        for (const id of this.failedRecentPreviews.keys()) {
+          const row = recent.find(item => item.id === id)
+          if (!row || !row.photoAlbum || row.coverToken !== previous.get(id)?.coverToken) this.failedRecentPreviews.delete(id)
+        }
+      }
+      const activePhoto = current.recentPhoto
+      if (activePhoto && !recent.some(item => matchesRecentPhoto(item, activePhoto))) this.setRecentPhoto(null)
+      const occurrence = latestOccurrence && !this.deletedRecentIds.has(latestOccurrence.id) ? latestOccurrence : undefined
+      const recap = recentRecapTarget(recent, occurrence)
+      const previousRecap = current.recentRecapMonth
+      const recapChanged = recap?.id !== previousRecap?.id || recap?.year !== previousRecap?.year || recap?.month !== previousRecap?.month
+      const scrollPatch = this.recentReturnPatch(recent)
+      if (!current.navigating) this.recentReturnId = ''
+      const latestPatch = this.recentAuthorLatestPatch(recent, current.bound, current.sessionError, order)
+      if (!sameRecentRows(current.recent, recent)) {
+        this.setData({ ...recentCardsPatch(recent, myRole), ...latestPatch,
+          ...this.recentAuthorPatch(this.data.sessionError ? [] : recent), ...scrollPatch,
+          recentRecapMonth: recap, recentLoaded: true, recentOrder: order, recentError: '' })
+      } else if (recapChanged || !current.recentLoaded || current.recentError || current.recentOrder !== order) {
+        this.setData({ ...latestPatch, recentRecapMonth: recap, recentLoaded: true, recentOrder: order, recentError: '' })
+      }
+      if (pendingCovers.length) {
+        void this.loadRecentCovers(pendingCovers, renderRevision, request)
+      }
     } catch (err) {
       if (!this.acceptHomeResult(request)) return
       const msg = err instanceof Error ? err.message : '加载失败'
       wx.showToast({ title: msg, icon: 'none' })
-      this.setData({ recentError: msg })
+      this.setData({ recentError: msg, recentRetryToken: ++this.recentRetrySequence })
     }
   },
 
-  async loadRecentCover(moment: Moment, request: HomeRequest) {
-    const cover = await pickMomentCover(moment).catch(() => '')
-    if (!this.acceptHomeResult(request) || !cover) return
-    const index = this.data.recent.findIndex(item => item.id === moment.id)
-    if (index >= 0) this.setData({ [`recent[${index}].cover`]: cover })
+  async loadRecentCovers(pending: { source: string; token: number; retainedCover: string }[], renderRevision: number, request: HomeRequest) {
+    const sources = [...new Set(pending.map(item => item.source))]
+    const urls = await resolveCloudUrls(sources).catch((): Record<string, string> => ({}))
+    const patch: Record<string, string | number> = {}
+    const fallbacks: (() => Promise<void>)[] = []
+    for (const { source, token, retainedCover } of pending) {
+      const fallback = this.applyRecentCover(source, urls[source] || '', token, renderRevision, request, patch, retainedCover)
+      if (fallback) fallbacks.push(fallback)
+    }
+    if (Object.keys(patch).length) this.setData(patch)
+    await Promise.all(fallbacks.map(fallback => fallback()))
   },
 
-  onRetryRecent() {
-    return this.refresh(true)
+  async loadRecentCover(source: string, token: number, renderRevision: number, request: HomeRequest) {
+    const cover = await toDisplayUrl(source).catch(() => '')
+    const patch: Record<string, string | number> = {}
+    const fallback = this.applyRecentCover(source, cover, token, renderRevision, request, patch)
+    if (Object.keys(patch).length) this.setData(patch)
+    await fallback?.()
+  },
+
+  applyRecentCover(source: string, cover: string, token: number, renderRevision: number, request: HomeRequest,
+    patch: Record<string, string | number>, retainedCover = '') {
+    // A refresh can be superseded while these cards remain on screen after a failed list read.
+    if (this.unloaded || request.scope !== this.accountScope || renderRevision !== this.recentRenderRevision) return
+    this.reconcileHomeScope()
+    if (request.scope !== this.accountScope || (request.session && !request.session.getCurrent())) return
+    const index = this.data.recent.findIndex(item => item.coverToken === token)
+    if (index < 0) return
+    const item = this.data.recent[index]
+    // The retained image can finish loading while its replacement URL is pending.
+    if (item.cover && item.coverState === '') return
+    const field = `recent[${index}]`
+    if (cover && cover === retainedCover && item.coverState === 'error') {
+      invalidateFailedCover(source, cover)
+      return
+    }
+    if (cover && cover !== item.cover) {
+      patch[`${field}.cover`] = cover
+      patch[`${field}.coverToken`] = ++this.coverSequence
+      patch[`${field}.coverState`] = 'loading'
+    } else if (!cover && !item.cover && item.coverState === 'loading') {
+      if (!item.coverUsingOriginal && item.coverOriginalSource) {
+        return () => this.loadOriginalRecentCover(index, item.coverOriginalSource, renderRevision, request)
+      }
+      patch[`${field}.coverState`] = 'error'
+    }
+  },
+
+  loadOriginalRecentCover(index: number, source: string, renderRevision: number, request: HomeRequest): Promise<void> {
+    const token = ++this.coverSequence
+    const field = `recent[${index}]`
+    this.setData({
+      [`${field}.cover`]: '',
+      [`${field}.coverToken`]: token,
+      [`${field}.coverState`]: 'loading',
+      [`${field}.coverUsingOriginal`]: true,
+    })
+    return this.loadRecentCover(source, token, renderRevision, request)
+  },
+
+  onRecentCoverLoad(e: WechatMiniprogram.CustomEvent<{ width?: number; height?: number }>) {
+    if (this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
+    const token = Number(e.currentTarget.dataset.token)
+    const index = this.data.recent.findIndex(item => item.coverToken === token)
+    const item = this.data.recent[index]
+    if (!item?.cover || item.coverState !== 'loading') return
+    const { width = 0, height = 0 } = e.detail ?? {}
+    let aspectClass: RecentVO['aspectClass'] = ''
+    if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+      const ratio = height / width
+      aspectClass = ratio > 1.15 ? 'portrait' : ratio < 0.88 ? 'landscape' : 'square'
+    }
+    this.setData({ [`recent[${index}].coverState`]: '', [`recent[${index}].aspectClass`]: aspectClass })
+  },
+
+  onRecentCoverError(e: WechatMiniprogram.BaseEvent) {
+    const request = this.currentHomeRequest()
+    if (this.unloaded || !this.acceptHomeResult(request)) return
+    const token = Number(e.currentTarget.dataset.token)
+    const index = this.data.recent.findIndex(item => item.coverToken === token)
+    const item = this.data.recent[index]
+    if (!item?.cover) return
+    const photo = this.data.recentPhoto
+    if (photo && matchesRecentPhoto(item, photo) && !this.hidden) this.setRecentPhoto(null)
+    const source = (item.coverUsingOriginal && item.coverOriginalSource) || item.coverFileID || item.coverSource
+    invalidateFailedCover(source, item.cover)
+    if (!item.coverUsingOriginal && item.coverOriginalSource) {
+      return this.loadOriginalRecentCover(index, item.coverOriginalSource, this.recentRenderRevision, request)
+    }
+    const field = `recent[${index}]`
+    // A refresh may still be resolving a replacement for this image.
+    this.setData({ [`${field}.cover`]: '', [`${field}.coverState`]: 'error' })
+  },
+
+  onRetryRecentCover(e: WechatMiniprogram.BaseEvent) {
+    const request = this.currentHomeRequest()
+    const { token, revision } = e.currentTarget.dataset
+    if (this.hidden || this.unloaded || Number(revision) !== this.data.coverRetryRevision || !this.acceptHomeResult(request)) return
+    const index = this.data.recent.findIndex(item => item.coverToken === Number(token))
+    const item = this.data.recent[index]
+    if (!item || item.coverState !== 'error') return
+    const retryToken = ++this.coverSequence
+    this.setData({ [`recent[${index}].coverToken`]: retryToken, [`recent[${index}].coverState`]: 'loading' })
+    const source = (item.coverUsingOriginal && item.coverOriginalSource) || item.coverFileID || item.coverSource
+    return this.loadRecentCover(source, retryToken, this.recentRenderRevision, request)
+  },
+
+  rememberRecentReturn(id: string) {
+    this.recentReturnId = id
+    if (this.data.recentScrollTarget) this.setData({ recentScrollTarget: '' })
+  },
+
+  recentReturnPatch(recent: RecentVO[]) {
+    if (!this.recentReturnId) return this.data.recentScrollTarget ? { recentScrollTarget: '' } : {}
+    const previousIndex = this.data.recent.findIndex(item => item.id === this.recentReturnId)
+    const index = recent.findIndex(item => item.id === this.recentReturnId)
+    if (index === previousIndex && index >= 0) return {}
+    // If the opened card is gone, keep the nearest slot in the new list.
+    const target = index >= 0 ? index : Math.max(0, Math.min(previousIndex, recent.length - 1))
+    this.recentReturnId = recent[target]?.id ?? ''
+    return { recentScrollTarget: recent.length < 2 ? '' : target === 0 ? 'home-recent-first' : `home-recent-card-${target}` }
+  },
+
+  onRecentTouchMove() {
+    if (this.hidden || this.unloaded) return
+    this.recentReturnId = ''
+    if (this.data.recentScroll === 'returning') {
+      this.setData({ recentScroll: 'away', recentScrollTarget: '' })
+    } else if (this.data.recentScrollTarget) {
+      this.setData({ recentScrollTarget: '' })
+    }
+  },
+
+  onRecentScroll(e: WechatMiniprogram.CustomEvent<{ scrollLeft: number }>) {
+    if (this.hidden || this.unloaded || this.data.recent.length < 2) return
+    const current = this.data.recentScroll
+    const next = e.detail.scrollLeft <= 8 ? 'start' : current === 'returning' ? current : 'away'
+    if (next !== current) this.setData({ recentScroll: next })
+  },
+
+  onReturnToNewestRecent() {
+    if (this.hidden || this.unloaded || this.data.navigating || this.data.recentScroll !== 'away') return
+    this.recentReturnId = ''
+    this.setData({ recentScroll: 'returning', recentScrollTarget: '' })
+  },
+
+  onRefreshRecent() {
+    if (this.hidden || this.unloaded) return
+    this.reconcileHomeScope()
+    if (this.data.navigating) return
+    if (this.refreshTask) return this.refreshTask
+    const request = this.currentHomeRequest()
+    if (!this.data.ready || this.data.sessionError || !request.session?.getCurrent()) return this.refresh(true)
+    this.homeCache = null
+    return this.refreshRecent(request)
+  },
+
+  onRetryRecent(e?: WechatMiniprogram.BaseEvent) {
+    if (this.hidden || this.unloaded) return
+    this.reconcileHomeScope()
+    if (e && (!this.data.recentError || this.data.recentLoading || this.data.navigating ||
+      Number(e.currentTarget.dataset.token) !== this.data.recentRetryToken)) return
+    if (this.sessionTask && this.refreshTask) return this.refreshTask
+    if (!this.data.ready || !this.data.recentError) return this.refresh(true)
+    return this.refreshRecent(this.currentHomeRequest())
+  },
+
+  setRecentPhoto(photo: RecentPhoto | null) {
+    this.setData({ recentPhoto: photo, recentPhotoRevision: this.data.recentPhotoRevision + 1 })
+  },
+
+  clearHomeNavigation(navigation?: HomeNavigation) {
+    if (navigation && this.navigation !== navigation) return false
+    this.navigation?.stopWaiting?.()
+    this.navigation = null
+    if (!this.hidden && this.data.navigating) {
+      this.setData(this.data.openingAnniversary ? { navigating: false, openingAnniversary: false } : { navigating: false })
+    }
+    return true
+  },
+
+  reconcileHomeNavigation() {
+    const navigation = this.navigation
+    if (!navigation || navigation.isCurrent()) return
+    navigation.cancel?.({ discardStale: true })
+    this.clearHomeNavigation(navigation)
+  },
+
+  prepareHomeNavigation(): HomeNavigation | null {
+    if (this.hidden) return null
+    this.reconcileHomeNavigation()
+    if (this.navigation) return null
+    const session = getHomeScope() ? captureCoupleWriteSession() : null
+    return { isCurrent: () => session ? Boolean(session.getCurrent()) : !getHomeScope() }
+  },
+
+  lockHomeNavigation(navigation: HomeNavigation, state: { openingAnniversary?: boolean; recentAuthorToken?: number } = {}) {
+    this.navigation = navigation
+    this.setData({ navigating: true, ...state })
+  },
+
+  failHomeNavigation(navigation: HomeNavigation, message: string) {
+    if (this.clearHomeNavigation(navigation) && !this.hidden && navigation.isCurrent()) {
+      wx.showToast({ title: message, icon: 'none' })
+    }
+  },
+
+  async applyRecentDeletion(id: string, navigation: HomeNavigation) {
+    if (typeof id !== 'string' || !id || this.unloaded || !navigation.isCurrent() || this.deletedRecentIds.has(id)) return
+    this.deletedRecentIds.add(id)
+    const capsuleDeleted = this.data.nextLockedCapsule?.id === id || this.capsuleDue.some((item: CapsuleReminder) => item.id === id) ||
+      this.data.recent.some(item => item.id === id && item.capsuleLocked)
+    if (capsuleDeleted) {
+      this.ritualRead = null
+      this.capsuleDue = this.capsuleDue.filter((item: CapsuleReminder) => item.id !== id)
+      if (this.data.nextLockedCapsule?.id === id) this.setData({ nextLockedCapsule: null })
+      this.syncCapsuleReminder(todayKey())
+    }
+    this.updatePartnerNote()
+    if (this.data.postcard?.id === id) this.setData({ postcard: null })
+    if (this.data.postcardExport?.id === id) this.setData({ postcardExport: null })
+    this.failedRecentPreviews.delete(id)
+    if (this.data.recentPhoto?.id === id) this.setRecentPhoto(null)
+    this.homeCache = null
+    this.recentDeletionNeedsRead = true
+    const recent = this.data.recent.filter(item => item.id !== id)
+    const recap = this.data.recentRecapMonth
+    const recapPatch = recap?.id === id ? { recentRecapMonth: recentRecapTarget(recent) } : {}
+    if (recent.length !== this.data.recent.length) {
+      const scrollPatch = this.recentReturnPatch(recent)
+      this.setData({ ...recentCardsPatch(recent, getSession?.()?.role), ...this.recentAuthorLatestPatch(recent),
+        ...this.recentAuthorPatch(this.data.sessionError ? [] : recent), ...recapPatch, ...scrollPatch })
+    } else if (recap?.id === id) {
+      this.setData(recapPatch)
+    }
+
+    // Hidden pages leave the read to onShow. A visible return read may predate confirmation.
+    if (this.hidden) return
+    await (this.recentTask || this.sessionTask)
+    if (this.hidden || !navigation.isCurrent() || !this.recentDeletionNeedsRead) return
+    const request = this.currentHomeRequest()
+    if (this.acceptHomeResult(request)) {
+      if (capsuleDeleted) this.loadHomeRituals(request)
+      await this.refreshRecent(request)
+    }
+  },
+
+  openPage(url: string, failure: string, options: { momentId?: string; anniversary?: boolean; restoreRecent?: boolean; haptic?: boolean } = {}) {
+    const { momentId, anniversary = false, restoreRecent = false, haptic = false } = options
+    const navigation = this.prepareHomeNavigation()
+    if (!navigation) return
+    this.lockHomeNavigation(navigation, anniversary ? { openingAnniversary: true } : undefined)
+    if (haptic) lightHaptic()
+    let acknowledged = false
+    const fail = () => {
+      if (!acknowledged) this.failHomeNavigation(navigation, failure)
+    }
+    const succeed = () => {
+      if (acknowledged || this.navigation !== navigation) return
+      acknowledged = true
+      if (navigation.isCurrent()) {
+        if (restoreRecent && momentId) this.rememberRecentReturn(momentId)
+        if (momentId) this.markPartnerMemorySeen(momentId)
+      }
+      navigation.stopWaiting?.()
+    }
+    if (anniversary) {
+      const timer = setTimeout(fail, ANN_NAVIGATION_TIMEOUT_MS)
+      navigation.stopWaiting = () => clearTimeout(timer)
+    }
+    try {
+      wx.navigateTo({
+        url,
+        ...(momentId ? { events: {
+          momentDeleted: (id: string) => { void this.applyRecentDeletion(id, navigation) },
+        } } : {}),
+        success: succeed,
+        fail,
+        complete: result => {
+          if (acknowledged) return
+          if (result?.errMsg === 'navigateTo:ok') succeed()
+          else if (result?.errMsg || momentId || anniversary) fail()
+          else this.clearHomeNavigation(navigation)
+        },
+      })
+    } catch {
+      fail()
+    }
   },
 
   onTapMoments() {
-    wx.switchTab({ url: '/pages/moments/moments' })
+    this.openHomeMoments()
+  },
+
+  onTapHomeRecap(e: WechatMiniprogram.BaseEvent) {
+    const { year, month } = e.currentTarget.dataset
+    const { recentRecapMonth, currentRecapMonth, hasRecent, recentLoaded, recentError } = this.data
+    const recapMonth = recentRecapMonth ?? currentRecapMonth
+    if ((!hasRecent && (!recentLoaded || recentError)) || !recapMonth ||
+        Number(year) !== recapMonth.year || Number(month) !== recapMonth.month) return
+    this.openHomeMoments({ mode: 'recap', recapMonth })
+  },
+
+  onTapHomeSearch() {
+    this.openHomeMoments({ mode: 'search' })
+  },
+
+  onTapRecentDay(e: WechatMiniprogram.BaseEvent) {
+    const { id, token, date } = e.currentTarget.dataset
+    if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
+    const item = this.data.recent.find(row => row.id === id && row.entryToken === Number(token))
+    if (!item?.canOpenDay || item.date !== date || this.deletedRecentIds.has(item.id)) return
+    const url = `/pages/moment-detail/moment-detail?id=${encodeURIComponent(item.id)}&homeSameDay=${encodeURIComponent(item.date)}`
+    this.openPage(url, '未能打开同日回忆，请重试', { momentId: item.id, restoreRecent: true })
+  },
+
+  onTapRecentPlace(e: WechatMiniprogram.BaseEvent) {
+    const { id, token, locationKey } = e.currentTarget.dataset
+    if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
+    const item = this.data.recent.find(row => row.id === id && row.entryToken === Number(token))
+    if (!item?.locationName || !item.locationKey || item.locationKey !== locationKey || this.deletedRecentIds.has(item.id)) return
+    this.openHomeMoments({ locationKey: item.locationKey, label: item.locationName })
+  },
+
+  onTapRecentAuthor(e: WechatMiniprogram.BaseEvent) {
+    const { author, token } = e.currentTarget.dataset
+    if ((author !== 'me' && author !== 'partner') || this.hidden || this.unloaded ||
+        !this.acceptHomeResult(this.currentHomeRequest()) || this.data.sessionError || !this.data.bound ||
+        !this.data.recentAuthorToken || Number(token) !== this.data.recentAuthorToken) return
+    const identity = this.displayedRecentAuthorIdentity
+    const isCurrent = () => !this.unloaded && this.verifiedRecentAuthorIdentity() === identity
+    if (identity && isCurrent()) this.openHomeMoments({ authorFilter: author, isCurrent })
+  },
+
+  onTapRecentTopic(e: WechatMiniprogram.BaseEvent) {
+    const { id, token, tag } = e.currentTarget.dataset
+    if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
+    const item = this.data.recent.find(row => row.id === id && row.entryToken === Number(token))
+    if (!item?.tag || item.tag !== tag || this.deletedRecentIds.has(item.id)) return
+    this.openHomeMoments({ tagBrowse: { tag: item.tag, sourceId: item.id } })
+  },
+
+  openHomeMoments({ locationKey = '', label = '', mode, recapMonth, authorFilter, tagBrowse, isCurrent }: Partial<
+    Parameters<typeof openMomentsContext>[0]
+  > = {}) {
+    const navigation = this.prepareHomeNavigation()
+    if (!navigation) return
+    if (isCurrent) {
+      const isSessionCurrent = navigation.isCurrent
+      navigation.isCurrent = () => isSessionCurrent() && isCurrent()
+    }
+    navigation.cancel = openMomentsContext({
+      locationKey, label, mode,
+      ...(authorFilter ? { authorFilter } : {}),
+      ...(recapMonth ? { recapMonth } : {}),
+      ...(tagBrowse ? { tagBrowse } : {}),
+      isCurrent: navigation.isCurrent,
+    }, {
+      // Consume the enabled author button's token in the same patch that locks navigation.
+      start: () => this.lockHomeNavigation(navigation, authorFilter ? { recentAuthorToken: ++this.recentAuthorSequence } : undefined),
+      success: () => {
+        if (tagBrowse && this.navigation === navigation && navigation.isCurrent()) {
+          this.rememberRecentReturn(tagBrowse.sourceId)
+        }
+      },
+      fail: () => this.failHomeNavigation(navigation,
+        tagBrowse ? '未能打开同主题回忆，请重试' : locationKey ? '未能打开同地点回忆，请重试' :
+          mode === 'recap' ? '未能打开月回顾，请重试' : mode === 'search' ? '未能打开回忆查找，请重试' :
+            authorFilter ? '未能打开作者回忆，请重试' : '未能打开全部回忆，请重试'),
+    })
+  },
+
+  openRecentMoment(id: string, restoreRecent = false, atVoice = false, authorFilter?: 'partner') {
+    let url = `/pages/moment-detail/moment-detail?id=${encodeURIComponent(id)}${atVoice ? '&homeVoice=1' : ''}`
+    if (authorFilter) url += `&filters=${encodeURIComponent(JSON.stringify({ authorFilter }))}`
+    this.openPage(url, '未能打开回忆，请重试', { momentId: id, restoreRecent, haptic: true })
+  },
+
+  onTapRecentVoice(e: WechatMiniprogram.BaseEvent) {
+    const { id, token } = e.currentTarget.dataset
+    if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
+    const item = this.data.recent.find(row => row.id === id && row.entryToken === Number(token) && row.hasVoice)
+    if (!item || this.deletedRecentIds.has(item.id)) return
+    this.openRecentMoment(item.id, true, true)
+  },
+
+  onTapRecentAuthorLatest(e: WechatMiniprogram.BaseEvent) {
+    if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
+    const { recentAuthorLatestEntry, bound, sessionError } = this.data
+    const verified = getVerifiedReadySession()
+    if (!recentAuthorLatestEntry || Number(e.currentTarget.dataset.token) !== recentAuthorLatestEntry.token ||
+        !bound || sessionError || !verified?.couple?.memberB || verified !== this.readSession?.getCurrent()) return
+    this.openRecentMoment(recentAuthorLatestEntry.id, true)
+  },
+
+  homePostcardPool(previews: RecentMomentPreview[] = []): HomePostcard[] {
+    const day = todayKey()
+    const role = this.readSession?.role ?? getIdentity().role
+    const couple = getCouple()
+    const pool = new Map<string, HomePostcard>()
+    const add = (card: Omit<HomePostcard, 'ageLabel'>) => {
+      if (card.id && card.date !== UNKNOWN_MOMENT_DATE && card.date < day && !this.deletedRecentIds.has(card.id)) {
+        pool.set(card.id, { ...card, ageLabel: postcardAge(card.date, day) })
+      }
+    }
+    const locked = new Set([...previews, ...this.data.recent].filter(item => item.capsuleLocked).map(item => item.id))
+    for (const item of previews) {
+      if (locked.has(item.id)) continue
+      add({ id: item.id, date: momentDateOf(item), mine: item.authorRole === role, caption: item.content.trim(),
+        moodLabel: item.mood ? postcardMoodLabels[item.mood] : '', location: item.locationName,
+        authorLabel: getMemberName(couple, item.authorRole, role),
+        coverSource: item.imageCount || item.livePhotoCount ? item.coverSource : '',
+        cover: item.imageCount || item.livePhotoCount ? postcardMedia(item.coverSource) : '' })
+    }
+    for (const item of this.data.recent) {
+      if (locked.has(item.id)) continue
+      add({ id: item.id, date: item.date, mine: item.role === role, caption: item.caption.trim(),
+        moodLabel: item.moodLabel || pool.get(item.id)?.moodLabel, location: item.locationName || pool.get(item.id)?.location || '',
+        authorLabel: getMemberName(couple, item.role, role),
+        coverSource: item.photoAlbum || item.photoBadge ? item.coverSource || pool.get(item.id)?.coverSource || '' : '',
+        cover: item.photoAlbum || item.photoBadge ? item.cover || postcardMedia(item.coverSource) || pool.get(item.id)?.cover || '' : '' })
+    }
+    return [...pool.values()]
+  },
+
+  async onDrawPostcard() {
+    const request = this.currentHomeRequest()
+    const isCurrent = () => !this.hidden && !this.unloaded && !!request.session?.getCurrent() &&
+      this.acceptHomeResult(request) && this.data.hasRecent
+    if (this.data.postcardLoading || this.navigation || !isCurrent()) return
+    lightHaptic()
+    const writes = getHomeWriteRevision()
+    const cached = this.postcardPreviews
+    const day = todayKey()
+    const previous = cached?.day === day && cached.writes === writes ? cached : null
+    const age = previous ? Date.now() - previous.at : Infinity
+    let items = previous?.items ?? []
+    let mayHaveMore = previous?.mayHaveMore ?? false
+    const currentId = this.data.postcard?.id
+    const resetDrawn = (id: string) => {
+      this.postcardDrawnIds.clear()
+      this.postcardDrawnIds.add(id)
+    }
+    const isUnseen = (card: HomePostcard) => card.id !== currentId && !this.postcardDrawnIds.has(card.id)
+    if (age < 0 || age >= HOME_READ_TTL_MS || (mayHaveMore && !this.homePostcardPool(items).some(isUnseen))) {
+      this.setData({ postcardLoading: true })
+      try {
+        if (await canReadPostcardOnline() && isCurrent()) {
+          // The cloud accepts up to 100 exclusions. Keep the full draw history for local filtering.
+          const excludeIds = Array.from<string>(this.postcardDrawnIds).slice(-100)
+          const sample = await listRandomOldMoments(day, 6, excludeIds)
+          if (isCurrent() && day === todayKey() && writes === getHomeWriteRevision()) {
+            items = [...new Map([...items, ...sample].map(item => [item.id, item])).values()]
+            mayHaveMore = sample.remaining === undefined ? sample.length >= 6 : sample.remaining > 0
+            this.postcardPreviews = { day, writes, at: Date.now(), mayHaveMore, items }
+          }
+        }
+      } catch {
+        // Keep the local draw available when the preview request fails.
+      } finally {
+        if (request.revision === this.refreshRevision && request.scope === this.accountScope) {
+          this.setData({ postcardLoading: false })
+        }
+      }
+    }
+    if (!isCurrent() || this.navigation || day !== todayKey() || writes !== getHomeWriteRevision()) return
+    const pool: HomePostcard[] = this.homePostcardPool(items)
+    let choices = pool.filter(isUnseen)
+    const startsNewCycle = !choices.length && pool.length > 0 && !mayHaveMore
+    if (!choices.length) {
+      choices = pool.filter(card => card.id !== currentId)
+    }
+    const localIds = new Set(this.data.recent.map(item => item.id))
+    const olderChoices = choices.filter(card => !localIds.has(card.id))
+    if (olderChoices.length) choices = olderChoices
+    const postcard = choices[Math.floor(Math.random() * choices.length)]
+    if (!postcard) {
+      wx.showToast({ title: pool.length ? '暂时没有另一张旧时光' : '还没有可拾取的旧时光', icon: 'none' })
+      return
+    }
+    if (startsNewCycle) resetDrawn(postcard.id)
+    else this.postcardDrawnIds.add(postcard.id)
+    this.postcardWriteRevision = writes
+    this.setData({ postcard, postcardFade: 1 - this.data.postcardFade })
+    const drawRevision = ++this.postcardDrawRevision
+    if (postcard.cover || !postcard.coverSource.startsWith('cloud://')) return
+    try {
+      const cover = await toDisplayUrl(postcard.coverSource)
+      if (cover && !this.unloaded && request.session?.getCurrent() && request.scope === this.accountScope &&
+          drawRevision === this.postcardDrawRevision && this.data.postcard?.id === postcard.id) {
+        this.setData({ 'postcard.cover': cover })
+      }
+    } catch {
+      // The postcard remains readable without its photo.
+    }
+  },
+
+  onClosePostcard() {
+    if (this.data.postcardLoading || this.navigation) return
+    this.setData({ postcard: null })
+  },
+
+  onPostcardCoverError(e: WechatMiniprogram.BaseEvent) {
+    const { id, src } = e.currentTarget.dataset
+    const postcard = this.data.postcard
+    if (postcard && postcard.id === id && postcard.cover === src) {
+      if (postcard.coverSource.startsWith('cloud://')) invalidateCachedUrl(postcard.coverSource)
+      this.setData({ 'postcard.cover': '' })
+    }
+  },
+
+  onPostcardTouchStart(event: WechatMiniprogram.TouchEvent) {
+    const touch = event.touches[0]
+    const card = this.data.postcard?.id
+    this.postcardTouch = card && touch && event.touches.length === 1
+      ? { id: touch.identifier, x: touch.clientX, y: touch.clientY, card } : null
+  },
+
+  onPostcardTouchCancel() { this.postcardTouch = null },
+
+  onPostcardTouchEnd(event: WechatMiniprogram.TouchEvent) {
+    const start = this.postcardTouch
+    this.postcardTouch = null
+    if (!start || start.card !== this.data.postcard?.id || this.data.postcardExport) return
+    const touch = event.changedTouches.find(item => item.identifier === start.id)
+    if (!touch) return
+    const horizontal = Math.abs(touch.clientX - start.x)
+    const vertical = Math.abs(touch.clientY - start.y)
+    if (horizontal > 48 && horizontal > 1.5 * vertical) {
+      this.postcardGestureAt = Date.now()
+      return this.onDrawPostcard()
+    }
+  },
+
+  onSavePostcard(event: WechatMiniprogram.BaseEvent) {
+    const postcard = this.data.postcard
+    const request = this.currentHomeRequest()
+    if (!postcard || event.currentTarget.dataset.id !== postcard.id || this.hidden || this.unloaded ||
+        this.data.postcardLoading || this.navigation || !request.session?.getCurrent() || !this.acceptHomeResult(request)) return
+    this.postcardTouch = null
+    this.postcardGestureAt = Date.now()
+    lightHaptic()
+    this.setData({ postcardExport: postcard })
+    // The random-old projection may omit the place. Read it only when exporting that card.
+    if (postcard.location === undefined && typeof getMoment === 'function') {
+      void getMoment(postcard.id).then(moment => {
+        if (!moment || moment.capsuleLocked || this.hidden || !this.acceptHomeResult(request) ||
+            this.data.postcardExport?.id !== postcard.id || this.deletedRecentIds.has(postcard.id)) return
+        const location = moment.location?.name?.trim() || ''
+        this.setData({ 'postcard.location': location, 'postcardExport.location': location })
+      }).catch(() => { /* Export remains usable with the preview metadata. */ })
+    }
+  },
+
+  onClosePostcardExport() { this.setData({ postcardExport: null }) },
+
+  onOpenPostcard(e: WechatMiniprogram.BaseEvent) {
+    if (Date.now() - this.postcardGestureAt < 350 || this.data.postcardExport) return
+    const id = this.data.postcard?.id
+    const request = this.currentHomeRequest()
+    if (this.hidden || this.unloaded || !id || e.currentTarget.dataset.id !== id ||
+        !this.data.hasRecent || this.deletedRecentIds.has(id) || !this.acceptHomeResult(request)) return
+    this.openRecentMoment(id)
+  },
+
+  syncWishProgress() {
+    const counts = peekWishCounts?.()
+    const wishProgress = counts ? `已赴约 ${counts.done} / ${counts.total}` : ''
+    if (this.data.wishProgress !== wishProgress) this.setData({ wishProgress })
+  },
+
+  syncCapsuleReminder(day: string) {
+    let stored: unknown
+    try { stored = wx.getStorageSync('ours_capsule_opened_v1') } catch { /* Local storage unavailable. */ }
+    const opened = new Set(Array.isArray(stored) ? stored : [])
+    const session = typeof getSession === 'function' ? getSession() : null
+    const coupleId = session?.coupleId
+    const due = this.capsuleDue.filter((item: CapsuleReminder) => item.unlockDate === day && !this.deletedRecentIds.has(item.id) &&
+      !opened.has(JSON.stringify([coupleId, item.id])))
+    const capsuleToday = due[0] ?? null
+    if (this.data.capsuleToday?.id !== capsuleToday?.id || this.data.capsuleTodayCount !== due.length) {
+      this.setData({ capsuleToday, capsuleTodayCount: due.length })
+    }
+  },
+
+  loadHomeRituals(request: HomeRequest) {
+    const day = todayKey()
+    const at = Date.now()
+    const previous = this.ritualRead
+    if (!this.data.bound || !this.data.ready || this.data.sessionError || !request.session?.getCurrent() ||
+        (previous?.day === day && at >= previous.at && at - previous.at < HOME_READ_TTL_MS)) return
+    if (typeof getLatestNote !== 'function' && typeof getCapsuleSummary !== 'function') return
+    const receipt = { day, at }
+    this.ritualRead = receipt
+    const current = () => this.ritualRead === receipt && todayKey() === day && this.ownsDesk(request)
+    if (typeof getLatestNote === 'function') {
+      const revision = this.deskRevision
+      void Promise.resolve().then(() => current() && getLatestNote()).then(notes => {
+        if (notes && current() && this.deskRevision === revision && !this.data.deskBusy && !this.data.deskStamped) {
+          const unread = notes.unread
+          this.setData({
+            deskUnread: unread && unread.fromRole !== request.session?.role && !unread.readAt ? this.formatDeskNote(unread) : null,
+            deskLatest: notes.latest ? this.formatDeskNote(notes.latest) : null,
+            unreadCount: notes.unreadCount ?? (unread ? 1 : 0),
+          })
+        }
+      }).catch(() => { /* Optional on older clouds and offline. */ })
+    }
+    if (typeof getCapsuleSummary === 'function') {
+      void Promise.resolve().then(() => current() && getCapsuleSummary()).then(summary => {
+        if (!summary || !current()) return
+        this.capsuleDue = summary.unlockedToday ?? []
+        const next = summary.nextLocked
+        const nextLockedCapsule = next && next.unlockDate > day && !this.deletedRecentIds.has(next.id)
+          ? { ...next, daysLeft: next.daysLeft ?? Math.max(1, daysBetween(day, next.unlockDate) - 1) } : null
+        this.setData({ nextLockedCapsule })
+        this.syncCapsuleReminder(day)
+      }).catch(() => { /* Keep the Bento cards available offline. */ })
+    }
+  },
+
+  ownsDesk(request: HomeRequest) {
+    return !this.unloaded && this.data.bound && this.data.ready && !this.data.sessionError &&
+      request.scope === this.accountScope && request.scope === getHomeScope() && !!request.session?.getCurrent()
+  },
+
+  formatDeskNote(note: NoteItem): DeskNote {
+    const timestamp = new Date(note.createdAt + 8 * 3600000)
+    const time = Number.isFinite(timestamp.getTime()) ? timestamp.toISOString().slice(5, 16).replace('-', '.').replace('T', ' ') : ''
+    const mine = note.isMine ?? note.fromRole === this.readSession?.role
+    return { ...note, time, author: note.fromNickname?.trim() || (mine ? this.data.youName : this.data.themName) }
+  },
+
+  async onOpenDesk() {
+    const request = this.currentHomeRequest()
+    if (!this.ownsDesk(request) || this.hidden) return
+    if (typeof listNotes !== 'function' && typeof sendNote !== 'function') return
+    this.setData({ deskOpen: true, deskError: '' })
+    if (typeof listNotes !== 'function' || this.data.deskLoading || this.data.deskBusy) return
+    const revision = ++this.deskRevision
+    this.setData({ deskLoading: true })
+    try {
+      const rows = await listNotes()
+      if (this.ownsDesk(request) && this.deskRevision === revision) {
+        this.setData({ deskRows: rows.slice(0, 6).map(note => this.formatDeskNote(note)) })
+      }
+    } catch {
+      if (this.ownsDesk(request) && this.deskRevision === revision) this.setData({ deskError: '暂时读不到往来纸条' })
+    } finally {
+      if (this.ownsDesk(request) && this.deskRevision === revision) this.setData({ deskLoading: false })
+    }
+  },
+
+  onCloseDesk() { this.setData({ deskOpen: false }) },
+
+  onDeskInput(event: WechatMiniprogram.Input) { this.setData({ deskInput: event.detail.value }) },
+
+  async onSendDeskNote() {
+    const request = this.currentHomeRequest()
+    const content = this.data.deskInput.trim()
+    if (!content || !this.data.deskOpen || this.data.deskBusy || this.hidden || !this.ownsDesk(request) || typeof sendNote !== 'function') return
+    const previous = this.deskSendRequest
+    const id = previous?.content === content ? previous.id : `note-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    this.deskSendRequest = { content, id }
+    this.deskRevision++
+    this.setData({ deskBusy: true, deskLoading: false, deskError: '' })
+    lightHaptic()
+    try {
+      const note = await sendNote(content, id)
+      if (!this.ownsDesk(request)) return
+      const latest = this.formatDeskNote(note)
+      this.deskSendRequest = null
+      this.setData({ deskInput: '', deskLatest: latest, deskRows: [latest, ...this.data.deskRows.filter(row => row.id !== latest.id)].slice(0, 6) })
+    } catch {
+      if (this.ownsDesk(request)) this.setData({ deskError: '纸条没送达，轻触再试' })
+    } finally {
+      if (this.ownsDesk(request)) this.setData({ deskBusy: false })
+    }
+  },
+
+  async onAcceptDeskNote() {
+    const request = this.currentHomeRequest()
+    const note = this.data.deskUnread
+    if (!note || this.data.deskStamped || this.data.deskBusy || this.hidden || !this.ownsDesk(request) || typeof markNoteRead !== 'function') return
+    this.deskRevision++
+    this.setData({ deskBusy: true, deskLoading: false })
+    lightHaptic()
+    try {
+      await markNoteRead(note.id)
+      if (!this.ownsDesk(request) || this.data.deskUnread?.id !== note.id) return
+      this.ritualRead = null
+      this.setData({ deskStamped: true })
+      const notes = this.data.unreadCount > 1 && typeof getLatestNote === 'function'
+        ? await getLatestNote({ fresh: true }).catch(() => null) : null
+      if (!this.ownsDesk(request) || this.data.deskUnread?.id !== note.id) return
+      const next = notes?.unread
+      this.deskStampTimer = setTimeout(() => {
+        if (!this.unloaded && request.scope === this.accountScope && this.data.deskUnread?.id === note.id) {
+          this.setData({
+            deskUnread: next && next.id !== note.id && next.fromRole !== request.session?.role && !next.readAt ? this.formatDeskNote(next) : null,
+            unreadCount: notes?.unreadCount ?? 0,
+            deskStamped: false,
+          })
+        }
+      }, 650)
+    } catch {
+      if (this.ownsDesk(request) && !this.hidden) wx.showToast({ title: '暂时未能收下，轻触再试', icon: 'none' })
+    } finally {
+      if (this.ownsDesk(request)) this.setData({ deskBusy: false })
+    }
+  },
+
+  onOpenCapsule() {
+    const capsule = this.data.capsuleToday
+    if (!capsule || capsule.unlockDate !== todayKey() || !this.ownsDesk(this.currentHomeRequest())) return
+    this.openRecentMoment(capsule.id)
+  },
+
+  onOpenWishes() {
+    if (!this.ownsDesk(this.currentHomeRequest()) || this.hidden) return
+    this.openPage('/subpages/wishes/wishes', '未能打开心愿清单，请重试', { haptic: true })
   },
 
   onTapMoment(e: WechatMiniprogram.BaseEvent) {
-    const id = e.currentTarget.dataset.id as string
-    wx.navigateTo({ url: `/pages/moment-detail/moment-detail?id=${id}` })
+    const { id, token } = e.currentTarget.dataset
+    if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
+    const item = this.data.recent.find(row => row.id === id && (token === undefined || row.entryToken === Number(token)))
+    if (!item || this.deletedRecentIds.has(item.id)) return
+    this.openRecentMoment(item.id, true)
   },
 
-  onTapCompose() {
-    wx.navigateTo({ url: '/pages/compose/compose' })
+  onTapRecentMedia(e: WechatMiniprogram.BaseEvent) {
+    const { id, token } = e.currentTarget.dataset
+    if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
+    const item = this.data.recent.find(row => row.id === id && row.coverToken === Number(token))
+    if (!item || this.deletedRecentIds.has(item.id)) return
+    if (item.hasVideo || !(item.photoAlbum && item.cover && !item.coverState)) this.openRecentMoment(item.id, true)
   },
 
-  syncFabPosition() {
-    const position = readFabPosition() ?? initialFabPosition()
-    this.setData({ fabLeft: position.left, fabTop: position.top })
+  async onTapRecentPhoto(e: WechatMiniprogram.BaseEvent) {
+    const { id, token, revision } = e.currentTarget.dataset
+    if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest()) ||
+        Number(revision) !== this.data.recentPhotoRevision || this.navigation || this.data.recentPhoto?.phase === 'opening') return
+    const item = this.data.recent.find(row => row.id === id && row.coverToken === Number(token))
+    if (!item?.photoAlbum || !item.cover || item.coverState || this.deletedRecentIds.has(item.id)) return
+    const session = this.readSession
+    if (!session?.getCurrent()) return
+    this.markPartnerMemorySeen(item.id)
+    lightHaptic()
+    this.rememberRecentReturn(item.id)
+    this.recentNativeReceipt = ''
+    const opening: RecentPhoto = { id: item.id, coverToken: item.coverToken, phase: 'opening' }
+    const revisionAtOpen = this.data.recentPhotoRevision + 1
+    this.setRecentPhoto(opening)
+    const matchesAttempt = () => !this.unloaded && !!session.getCurrent() &&
+      revisionAtOpen === this.data.recentPhotoRevision && this.data.recent.some(row =>
+        matchesRecentPhoto(row, opening) && row.cover && !row.coverState)
+    const isCurrent = () => !this.hidden && matchesAttempt()
+    const finish = (phase?: RecentPhoto['phase'], missingCount?: number) => {
+      if (revisionAtOpen === this.data.recentPhotoRevision && !this.hidden && !this.unloaded && session.getCurrent()) {
+        this.setRecentPhoto(phase && isCurrent() ? { ...opening, phase, missingCount } : null)
+      }
+    }
+    try {
+      const moment = await getMoment(item.id, { fresh: true })
+      if (!isCurrent() || this.navigation) return finish()
+      const images = moment?.id === item.id && moment.kind !== 'system' ? moment.images : undefined
+      // The summary may be older than the album. Don't open a different photograph by index.
+      const fileID = item.coverOriginalSource || item.coverFileID || item.coverSource
+      if (!fileID || !images?.includes(fileID)) return finish('missing')
+      const failed = this.failedRecentPreviews.get(item.id)
+      if (failed?.fileID === fileID) invalidateFailedCover(fileID, failed.url)
+      const urls = await resolveCloudUrls(images)
+      if (!isCurrent() || this.navigation) return finish()
+      const current = urls[fileID]
+      if (!current) return finish('error')
+      const available = images.flatMap(source => urls[source] ? [urls[source]] : [])
+      const missingCount = images.length - available.length
+      this.recentNativeReceipt = 'pending'
+      // A launch receipt can arrive while the native viewer hides Home. Keep it off the view until return.
+      const settleNative = (success: boolean) => {
+        if (revisionAtOpen !== this.data.recentPhotoRevision || this.recentNativeReceipt !== 'pending') return
+        if (matchesAttempt()) {
+          this.recentNativeReceipt = success ? missingCount : 'failed'
+          if (success) this.failedRecentPreviews.delete(item.id)
+          else this.failedRecentPreviews.set(item.id, { fileID, url: current })
+        }
+        if (!this.hidden) {
+          if (success) finish(missingCount ? 'partial' : undefined, missingCount)
+          else finish('error')
+        }
+      }
+      try {
+        wx.previewImage({
+          current,
+          urls: available,
+          success: () => settleNative(true),
+          fail: () => settleNative(false),
+          complete: result => settleNative(result?.errMsg === 'previewImage:ok'),
+        })
+      } catch {
+        settleNative(false)
+      }
+    } catch {
+      finish('error')
+    }
+  },
+
+  onTapCompose(event?: WechatMiniprogram.BaseEvent) {
+    const { draftEntryToken, draftConfirmRequest } = this.data
+    const draftRequest = this.primaryDraftRequest
+    const displayed = event?.currentTarget?.dataset?.draftEntryToken
+    if (displayed !== undefined && Number(displayed) !== draftEntryToken) return
+    if (event?.currentTarget?.dataset?.newDraft && (this.data.canContinueDraft || this.data.additionalDrafts.length)) {
+      this.onTapNewDraft()
+      return
+    }
+    if (draftRequest && (getHomeScope() !== this.accountScope || !this.readSession?.getCurrent())) return
+    const expectation = draftConfirmRequest ? `?confirmRequest=${encodeURIComponent(draftConfirmRequest)}`
+      : draftRequest ? `?draftRequest=${encodeURIComponent(draftRequest)}` : ''
+    this.openPage(`/pages/compose/compose${expectation}`, '未能打开写回忆，请重试')
+  },
+
+  onTapAdditionalDraft(event: WechatMiniprogram.BaseEvent) {
+    const { draftId, requestId, confirmRequest } = event.currentTarget.dataset
+    if (getHomeScope() !== this.accountScope || !this.readSession?.getCurrent()) return
+    const entry = this.data.additionalDrafts.find(draft => draft.draftId === draftId)
+    if (!entry || entry.requestId !== requestId || entry.confirmRequest !== confirmRequest ||
+        (!this.data.draftsExpanded && (this.data.canContinueDraft || entry !== this.data.additionalDrafts[0]))) return
+    const expectation = confirmRequest ? `confirmRequest=${encodeURIComponent(confirmRequest)}` : `draftRequest=${encodeURIComponent(requestId)}`
+    this.openPage(`/pages/compose/compose?draftId=${encodeURIComponent(draftId)}&${expectation}`, '未能打开草稿，请重试')
+  },
+
+  onToggleDrafts() {
+    if (!this.data.navigating && this.data.additionalDrafts.length > (this.data.canContinueDraft ? 0 : 1)) {
+      this.setData({ draftsExpanded: !this.data.draftsExpanded })
+    }
+  },
+
+  onTapNewDraft() {
+    if (this.data.canContinueDraft || this.data.additionalDrafts.length) {
+      this.openPage('/pages/compose/compose?newDraft=1', '未能打开写回忆，请重试')
+    }
+  },
+
+  onResize(event?: WechatMiniprogram.Page.IResizeOption) {
+    this.onFabTouchCancel()
+    this.syncFabPosition(event?.size)
+  },
+
+  syncFabPosition(size?: FabWindowSize, reuseStored = false) {
+    const previous = lastKnownFabViewports.get(this)
+    const resized = fabViewport(size)
+    if (resized) pendingFabWindowSizes.set(this, resized)
+    // Reuse safe-area bounds only when they belong to the reported dimensions.
+    const fallback = resized && (!previous || !sameFabWindowSize(resized, previous)) ? resized : previous
+    const viewport = readFabViewport(this) ?? fallback
+    if (!reuseStored || !lastKnownFabPositions.has(this)) {
+      const stored = readFabPosition()
+      if (stored !== undefined) lastKnownFabPositions.set(this, stored)
+    }
+    if (!viewport) return
+    lastKnownFabViewports.set(this, viewport)
+    const position = clampFabPosition(lastKnownFabPositions.get(this) ?? {
+      left: viewport.maxLeft, top: viewport.maxTop,
+    }, viewport)
+    if (this.data.fabLeft !== position.left || this.data.fabTop !== position.top) {
+      this.setData({ fabLeft: position.left, fabTop: position.top })
+    }
+  },
+
+  onFabTap(e: WechatMiniprogram.TouchEvent) {
+    if (e?.touches?.length || e?.changedTouches?.length) {
+      const dragEndedAt = fabDragEndedAt.get(this)
+      if (fabDragStates.get(this)?.moved ||
+        (dragEndedAt !== undefined && Date.now() - dragEndedAt < FAB_DRAG_TAP_WINDOW_MS)) return
+    }
+    this.onTapCompose(e)
   },
 
   onFabTouchStart(e: WechatMiniprogram.TouchEvent) {
-    const point = fabTouchPoint(e)
-    if (!point) return
+    const point = e.changedTouches?.[0] ?? e.touches?.[0]
+    if (!point || fabDragStates.has(this)) return
+    fabDragEndedAt.delete(this)
+    // Only persist a drag constrained by freshly read window metrics.
+    const viewport = readFabViewport(this)
+    if (!viewport) return
+    lastKnownFabViewports.set(this, viewport)
+    const left = this.data.fabLeft ?? viewport.maxLeft
+    const top = this.data.fabTop ?? viewport.maxTop
     fabDragStates.set(this, {
-      startX: point.x,
-      startY: point.y,
-      originLeft: this.data.fabLeft,
-      originTop: this.data.fabTop,
-      left: this.data.fabLeft,
-      top: this.data.fabTop,
+      startX: point.clientX,
+      startY: point.clientY,
+      touchId: point.identifier,
+      originLeft: left,
+      originTop: top,
+      left,
+      top,
       moved: false,
+      viewport,
     })
   },
 
   onFabTouchMove(e: WechatMiniprogram.TouchEvent) {
     const state = fabDragStates.get(this)
-    const point = fabTouchPoint(e)
-    if (!state || !point) return
+    if (!state) return
+    const touches = e.changedTouches?.length ? e.changedTouches : e.touches
+    const point = touches?.find(touch => touch.identifier === state.touchId)
+    if (point) this.updateFabDrag(state, point)
+  },
 
-    const dx = point.x - state.startX
-    const dy = point.y - state.startY
+  updateFabDrag(state: FabDragState, point: WechatMiniprogram.TouchDetail) {
+    const dx = point.clientX - state.startX
+    const dy = point.clientY - state.startY
     if (!state.moved && Math.hypot(dx, dy) < FAB_DRAG_THRESHOLD_PX) return
     state.moved = true
     const position = clampFabPosition({
       left: state.originLeft + dx,
       top: state.originTop + dy,
-    })
+    }, state.viewport)
     state.left = position.left
     state.top = position.top
-    this.setData({ fabLeft: position.left, fabTop: position.top, fabDragging: true })
+    if (state.frame !== undefined ||
+        (this.data.fabDragging && this.data.fabLeft === state.left && this.data.fabTop === state.top)) return
+    state.frame = setTimeout(() => {
+      if (fabDragStates.get(this) !== state) return
+      state.frame = undefined
+      this.setData({ fabLeft: state.left, fabTop: state.top, fabDragging: true })
+    }, FAB_FRAME_MS)
   },
 
-  onFabTouchEnd() {
+  onFabTouchEnd(e?: WechatMiniprogram.TouchEvent) {
     const state = fabDragStates.get(this)
     if (!state) return
-    fabDragStates.delete(this)
-    if (state.moved) {
-      try {
-        wx.setStorageSync(FAB_POSITION_KEY, { left: state.left, top: state.top })
-      } catch {
-        /* ignore */
-      }
-      this.setData({ fabDragging: false })
+    if (e?.changedTouches?.length) {
+      const point = e.changedTouches.find(touch => touch.identifier === state.touchId)
+      if (!point) return
+      this.updateFabDrag(state, point)
+    } else if (e?.touches?.some(touch => touch.identifier === state.touchId)) {
       return
     }
-    this.setData({ fabDragging: false })
-    this.onTapCompose()
+    if (state.frame !== undefined) clearTimeout(state.frame)
+    fabDragStates.delete(this)
+    if (!state.moved) return
+    fabDragEndedAt.set(this, Date.now())
+    const position = { left: state.left, top: state.top }
+    try {
+      wx.setStorageSync(FAB_POSITION_KEY, position)
+    } catch {
+      this.setData({ fabLeft: state.originLeft, fabTop: state.originTop, fabDragging: false })
+      wx.showToast({ title: '按钮位置未能保存，请重试', icon: 'none' })
+      return
+    }
+    lastKnownFabPositions.set(this, position)
+    this.setData({ fabLeft: position.left, fabTop: position.top, fabDragging: false })
   },
 
-  onFabTouchCancel() {
+  onFabTouchCancel(e?: WechatMiniprogram.TouchEvent) {
+    const state = fabDragStates.get(this)
+    if (!state) return
+    if (e?.changedTouches?.length) {
+      if (!e.changedTouches.some(touch => touch.identifier === state.touchId)) return
+    } else if (e?.touches?.some(touch => touch.identifier === state.touchId)) {
+      return
+    }
     fabDragStates.delete(this)
-    this.setData({ fabDragging: false })
+    if (state.frame !== undefined) clearTimeout(state.frame)
+    if (!state.moved) return
+    fabDragEndedAt.set(this, Date.now())
+    this.setData({ fabLeft: state.originLeft, fabTop: state.originTop, fabDragging: false })
   },
 
   onTapBind() {
-    wx.navigateTo({ url: '/pages/bind/bind' })
+    if (!this.data.ready || this.data.bound) return
+    this.openPage('/pages/bind/bind', '未能打开邀请页，请重试')
   },
 
-  onTapAnniversary() {
-    if (this.data.annError) return this.refresh()
-    wx.navigateTo({ url: '/subpages/anniversaries/anniversaries' })
+  onTapRelationshipMilestone() {
+    if (!this.data.ready || !this.data.relationshipMilestone) return
+    const navigation = this.prepareHomeNavigation()
+    if (!navigation) return
+    this.lockHomeNavigation(navigation)
+    lightHaptic()
+    const fail = () => this.failHomeNavigation(navigation, '未能打开我们页，请重试')
+    try {
+      wx.switchTab({ url: '/pages/profile/profile', fail, complete: () => this.clearHomeNavigation(navigation) })
+    } catch {
+      fail()
+    }
+  },
+
+  onTapAnniversary(e: WechatMiniprogram.BaseEvent) {
+    const request = this.currentHomeRequest()
+    if (this.hidden || !this.data.ready || !this.acceptHomeResult(request)) return
+    const { id, token } = e.currentTarget.dataset
+    if (Number(token) !== this.data.annEntryToken) return
+    const day = todayKey()
+    this.clearExpiredAnniversary(day)
+    const { nextAnn, annLoading, annError, sessionLoading, sessionError } = this.data
+    let url = '/subpages/anniversaries/anniversaries'
+    if (typeof id === 'string' && id.trim() && id === nextAnn?.id && nextAnn.occurrenceDate >= day &&
+        this.annRequest?.day === day && !annLoading && !annError && !sessionLoading && !sessionError &&
+        !this.sessionTask && request.session?.getCurrent()) {
+      const scope = getAnniversaryScope()
+      if (scope) url += `?focus=${encodeURIComponent(JSON.stringify({ id, scope, day, occurrenceDate: nextAnn.occurrenceDate }))}`
+    }
+    this.openPage(url, '未能打开纪念日，请重试', { anniversary: true, haptic: true })
+  },
+
+  onRetryAnniversary(e: WechatMiniprogram.BaseEvent) {
+    const request = this.currentHomeRequest()
+    if (this.hidden || !this.data.ready || !this.acceptHomeResult(request)) return
+    const { annError, annLoading, sessionLoading, annRetryToken } = this.data
+    if (!annError || (annLoading && !sessionLoading) || this.annRequest?.day !== todayKey() ||
+        Number(e.currentTarget.dataset.token) !== annRetryToken) return
+    if (this.sessionTask && this.refreshTask) return this.refreshTask
+    return this.refreshAnniversary(request)
   },
 
 })

@@ -20,11 +20,26 @@ Ours 是一个面向情侣的微信小程序，用一个双人空间保存照片
 | 足迹、合辑与回顾 | 在地图上查看记录过的地点，按标签或地点浏览合辑，按年份和月份查看统计与照片回顾。 |
 | 双人互动 | 在回忆详情中发表评论、点亮爱心；作者可以编辑回忆的文字、日期、标签和地点。 |
 | 相伴与纪念日 | 展示在一起的天数，管理纪念日，并在首页查看下一个纪念日倒计时。 |
-| 个性化设置 | 修改自己的头像、昵称和相伴开始日期；提供淡紫、暖杏、薄荷、天蓝四种色系。 |
+| 个性化设置 | 修改自己的头像、昵称和相伴开始日期；提供暖纸、暮紫、林雾、海盐和暗房五套主题。 |
 | 回忆备份 | 将记录与媒体原文件导出为分卷 ZIP，包含记录、媒体映射和导出状态清单。 |
 | 独立网页管理台 | 管理员可生成授权码、查看空间与成员、调整额度、浏览记录和媒体，以及删除空间。 |
 
 当前小程序使用 **首页 / 回忆 / 我们** 三个 Tab。发布草稿会在本机保存；发布重试、点赞重试和媒体清理也有对应的可靠性处理。
+
+### 八项黄金组合
+
+| 功能 | 当前入口与行为 |
+| --- | --- |
+| 桌边小纸条 | 首页可写、回、收下和查看往来，优先展示发给自己的最新未读。 |
+| 拾一张旧时光 | 首页随机翻一条旧回忆，可打开原文、再抽或保存明信片。 |
+| 心情印章 | 发布或编辑时可选晴、小雨、落雪、晚霞、慵懒、微醺、心动、治愈。 |
+| 时光胶囊 | 写回忆时设定拆封日，首页提示当天可拆封的胶囊。封存期间不分享正文、地点或媒体。 |
+| 足迹首访 | 足迹按站点和城市显示首访时间，来自有效回忆的最早发生日。 |
+| 回忆胶卷 | 从「合辑」与「回顾」顺序翻看回忆。 |
+| 时光年轮 | 回忆 → 回顾查看年度印记，按日显示记录密度与纪念日。 |
+| 未赴之约 | 从首页或「我们」打开心愿清单，一起添加心愿、记录赴约并关联回忆。 |
+
+共编合辑可从回忆详情收录与共同排序，封存胶囊到期后才可收录。「我们」和月度画册也可生成相纸明信片。
 
 ## 技术栈
 
@@ -32,7 +47,7 @@ Ours 是一个面向情侣的微信小程序，用一个双人空间保存照片
 | --- | --- |
 | 微信小程序 | 原生小程序、TypeScript、WXML、WXSS |
 | 业务后端 | 微信云开发、Node.js、`wx-server-sdk`、云数据库与云存储 |
-| 网页管理台 | React 18、TypeScript、Vite 5、CloudBase Web SDK |
+| 网页管理台 | React 18、TypeScript、Vite 6、CloudBase Web SDK |
 | 管理接口 | Node.js、`@cloudbase/node-sdk`、管理员白名单校验 |
 | 备份导出 | `archiver`，生成包含 JSON 记录与媒体原文件的 ZIP |
 
@@ -42,14 +57,30 @@ Ours 是一个面向情侣的微信小程序，用一个双人空间保存照片
 .
 |-- miniprogram/               # 微信小程序
 |   |-- pages/                # 首页、回忆、我们、发布、详情、激活与邀请
-|   |-- subpages/             # 纪念日、足迹地图与备份等子页面源码
-|   |-- components/           # 实况照片、足迹地图组件
+|   |-- custom-tab-bar/       # 自定义底部导航
+|   |-- subpages/             # 纪念日、足迹地图与备份等子页面
+|   |   |-- curated/          # 共编合辑
+|   |   `-- wishes/           # 未赴之约
+|   |-- components/           # 共享组件（另有实况照片和足迹地图）
+|   |   |-- bottom-sheet/
+|   |   |-- collection-cover/
+|   |   |-- empty-state/
+|   |   |-- memory-reel/
+|   |   |-- nav-bar/
+|   |   |-- postcard-sheet/
+|   |   |-- thumbnail-image/
+|   |   |-- ui-icon/
+|   |   `-- voice-wave/
+|   |-- cos-trial/            # COS 试用子包
 |   |-- services/             # 会话、数据访问、草稿、主题与缓存
 |   |-- utils/                # 日期、媒体与时间轴等工具
 |   `-- config/env.ts         # 小程序云环境配置
 |-- cloudfunctions/
 |   |-- ours/                 # 小程序业务云函数
-|   `-- admin-api/            # 网页管理台云函数
+|   |   |-- curated.js        # 共编合辑操作
+|   |   `-- wishes.js         # 双人心愿操作
+|   |-- admin-api/            # 网页管理台云函数
+|   `-- cos-trial/            # COS 试用云函数
 |-- admin-web/                # 独立 React 管理台
 |-- cloud/README.md           # 云开发部署、集合和索引说明
 |-- docs/                     # 产品说明等文档
@@ -59,7 +90,7 @@ Ours 是一个面向情侣的微信小程序，用一个双人空间保存照片
 `-- README.en.md              # English README
 ```
 
-实际页面入口以 [`miniprogram/app.json`](./miniprogram/app.json) 的注册配置为准。
+项目包含 9 个分包。`pages/` 下有 `moment-detail`、`compose`、`bind`，`subpages/` 下有 `curated`、`map`、`anniversaries`、`wishes`、`backup`，另有独立 `cos-trial`。注册配置见 [`miniprogram/app.json`](./miniprogram/app.json)。心愿与版本存于 `couples.wishes` 和 `couples.wishVersion`，回忆可选 `moments.mood` 和 `moments.unlockDate`。
 
 ## 快速开始
 
@@ -176,6 +207,9 @@ npm run dev
 | `npm --prefix cloudfunctions/admin-api ci` | 安装管理台云函数依赖，供核心验证检查 SDK 接口。 |
 | `npm run typecheck` | 检查小程序 TypeScript 类型。 |
 | `npm run verify:core` | 使用本地模拟数据库与微信 API 校验核心流程，不连接线上数据。 |
+| `npm run verify:frontend` | 运行页面交互、生命周期与无障碍回归。 |
+| `npm run verify:features` | 校验搜索、媒体、上传与备份等功能。 |
+| `npm run verify:curated` | 校验精选合辑与合辑封面。 |
 | `npm --prefix admin-web ci` | 安装管理台依赖。 |
 | `npm run admin:dev` | 启动管理台开发服务；需先配置 `admin-web/.env`。 |
 | `npm run admin:build` | 类型检查并构建管理台，输出到 `admin-web/dist/`。 |

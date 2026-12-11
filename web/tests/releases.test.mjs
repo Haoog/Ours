@@ -73,6 +73,9 @@ test('安装包地址只允许站内相对路径或 https', () => {
     'http://example.com/a.dmg',
     'javascript:alert(1)',
     '../../etc/passwd',
+    '#download',
+    './sub/../a.dmg',
+    './%2e%2e/a.dmg',
   ];
   for (const url of bad) {
     const platform = publishedPlatform();
@@ -116,6 +119,14 @@ test('日期必须是真实的 YYYY-MM-DD', () => {
   }
 });
 
+test('清单更新时间在提供时必须是真实日期', () => {
+  for (const updatedAt of ['2026-02-29', '2026-04-31', '0000-01-01', '2026-2-3', '', 123]) {
+    assert.throws(() => parseReleases(doc([publishedPlatform()], { updatedAt })), /updatedAt/);
+  }
+  assert.equal(parseReleases(doc([publishedPlatform()], { updatedAt: '2024-02-29' })).updatedAt, '2024-02-29');
+  assert.equal(parseReleases(doc([publishedPlatform()], { updatedAt: undefined })).updatedAt, '');
+});
+
 test('平台 id 不能重复，也不能有奇怪字符', () => {
   assert.throws(() => parseReleases(doc([
     { id: 'ios', name: 'a', status: 'unpublished', note: 'x' },
@@ -145,9 +156,11 @@ test('多个安装包按版本从新到旧排列', () => {
 
 test('直接可用的平台必须有合法的 cta', () => {
   assert.throws(() => parseReleases(doc([{ id: 'web', name: '网页版', status: 'available' }])), /cta/);
-  assert.throws(() => parseReleases(doc([{
-    id: 'web', name: '网页版', status: 'available', cta: { label: '打开', href: 'http://x.com' },
-  }])), /cta.href/);
+  for (const href of ['http://x.com', './sub/../outside', './%2e%2e/outside']) {
+    assert.throws(() => parseReleases(doc([{
+      id: 'web', name: '网页版', status: 'available', cta: { label: '打开', href },
+    }])), /cta.href/);
+  }
 });
 
 test('更新日志按版本排序并校验', () => {
@@ -167,6 +180,11 @@ test('版本比较与字节格式化', () => {
   assert.ok(compareVersions('0.2.0', '0.10.0') < 0);
   assert.ok(compareVersions('1.0.0', '1.0.0-rc1') > 0);
   assert.equal(compareVersions('1.0.0', '1.0.0'), 0);
+  const prereleases = ['1.0.0-rc.10', '1.0.0-rc.2.beta', '1.0.0-rc', '1.0.0-rc.2', '1.0.0-rc.next'];
+  assert.deepEqual(prereleases.sort(compareVersions), [
+    '1.0.0-rc', '1.0.0-rc.2', '1.0.0-rc.2.beta', '1.0.0-rc.10', '1.0.0-rc.next',
+  ]);
+  assert.ok(compareVersions('1.0.0-rc.9007199254740993', '1.0.0-rc.9007199254740992') > 0);
   assert.equal(formatBytes(512), '512 B');
   assert.equal(formatBytes(1536), '1.5 KB');
   assert.equal(formatBytes(52428800), '50.0 MB');

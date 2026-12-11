@@ -1,0 +1,13 @@
+{
+  "navigationBarTitleText": "一起编的合辑",
+  "navigationBarBackgroundColor": "#F6F2EC",
+  "navigationBarTextStyle": "black",
+  "backgroundColor": "#F6F2EC",
+  "usingComponents": {
+    "collection-cover": "/components/collection-cover/collection-cover",
+    "ui-icon": "/components/ui-icon/ui-icon",
+    "empty-state": "/components/empty-state/empty-state",
+    "memory-reel": "/components/memory-reel/memory-reel",
+    "postcard-sheet": "/components/postcard-sheet/postcard-sheet"
+  }
+}

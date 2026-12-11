@@ -685,13 +685,14 @@ test('local content-addressed media API', { timeout: 120_000 }, async (t) => {
   });
 
   await t.test('makes duplicates idempotent and concurrent commits non-overwriting', async () => {
-    assert.equal((await putMedia(digest, sample)).status, 200);
+    // Start with all four slots available. A preceding PUT can still hold one
+    // while the client has already received its response headers.
     const content = randomBytes(256 * 1024);
     const hash = digestOf(content);
     const responses = await Promise.all(Array.from({ length: 4 }, () => putMedia(hash, content)));
-    assert.equal(responses.filter((response) => response.status === 201).length, 1);
-    assert.equal(responses.filter((response) => response.status === 200).length, 3);
+    assert.deepEqual(responses.map(response => response.status).sort(), [200, 200, 200, 201]);
     assert.deepEqual(Buffer.from(await (await getMedia(hash)).arrayBuffer()), content);
+    assert.equal((await putMedia(digest, sample)).status, 200);
     assert.deepEqual(await temporaryFiles(), []);
   });
 

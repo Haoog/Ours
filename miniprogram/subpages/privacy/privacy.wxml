@@ -16,7 +16,7 @@
     <text class="block__p">• 你填写的昵称、在一起开始日期</text>
     <text class="block__p">• 你主动发布的文字、图片、视频、语音、实况照片</text>
     <text class="block__p">• 你通过「选择地点」主动标注的位置名称与坐标</text>
-    <text class="block__p">• 每日签到的心情与可选备注</text>
+    <text class="block__p">• 如果你曾使用双人签到，旧版保存的心情与可选备注仍会保留。</text>
   </view>
 
   <view class="block card-soft">
@@ -28,7 +28,7 @@
 
   <view class="block card-soft">
     <text class="block__h">内容安全</text>
-    <text class="block__p">发布的文字与签到备注会经微信内容安全接口检测，不合规内容将无法保存。</text>
+    <text class="block__p">发布的文字会经微信内容安全接口检测，不合规内容将无法保存。</text>
   </view>
 
   <view class="block card-soft">

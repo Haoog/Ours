@@ -1,118 +1,374 @@
+<template name="selected-place-address">
+  <text wx:if="{{place.chipAddress || place.address}}" class="story-card__address">{{place.chipAddress || place.address}}</text>
+  <text wx:if="{{place.address && place.chipAddress && place.chipAddress !== place.address}}" class="story-card__address">{{place.address}}</text>
+</template>
+
 <view class="page grain footprint-page" style="{{themeStyle}}">
   <view class="footprint-head fade-in">
-    <view class="footprint-head__kicker">
-      <text class="footprint-head__spark">✦</text>
-      <text>我们的足迹</text>
+    <text class="footprint-head__title serif">{{monthKey ? monthKey + ' 足迹' : '我们的足迹'}}</text>
+    <text wx:if="{{showMonthFallback}}" class="footprint-head__sub footprint-head__month-notice" aria-role="status">打开时回顾月份未到，当前显示 {{monthKey}} 的足迹。</text>
+    <view wx:if="{{!empty}}" class="footprint-head__summary-row">
+      <text class="footprint-head__summary">{{placeCount}} 站 · {{memoryCount}} 段回忆</text>
+      <button wx:if="{{cityCount > 0}}" class="passport-trigger" hover-class="u-press" bindtap="onOpenPassport">
+        <ui-icon name="stamp" size="24" color="accent" /><text>旅行护照 · {{cityCount}} 城</text>
+      </button>
     </view>
-    <text class="footprint-head__title serif">我们的足迹</text>
-    <text class="footprint-head__sub">每一个地点，都藏着一段只属于你们的时间。</text>
+    <view wx:elif="{{loading}}" class="footprint-head__summary footprint-loading__summary skeleton-shimmer" aria-hidden="true"></view>
   </view>
 
-  <view wx:if="{{!empty}}" class="footprint-stats card-soft">
-    <view class="footprint-stat">
-      <text class="footprint-stat__number">{{placeCount}}</text>
-      <text class="footprint-stat__label">个地点</text>
-    </view>
-    <view class="footprint-stat__divider"></view>
-    <view class="footprint-stat">
-      <text class="footprint-stat__number">{{memoryCount}}</text>
-      <text class="footprint-stat__label">段回忆</text>
-    </view>
-    <view class="footprint-stat__divider"></view>
-    <view class="footprint-stat">
-      <text class="footprint-stat__number">{{cityCount}}</text>
-      <text class="footprint-stat__label">座城市</text>
-    </view>
+  <view wx:if="{{monthKey}}" class="footprint-month-nav">
+    <button class="btn-action btn-action--ghost" data-step="{{-1}}" data-revision="{{monthRevision}}"
+      disabled="{{monthKey === '1970-01'}}" hover-class="u-press" bindtap="onStepMapMonth">‹ 上个月</button>
+    <picker wx:for="{{[monthRevision]}}" wx:for-item="revision" wx:key="*this"
+      class="footprint-month-nav__picker" mode="date" fields="month" start="1970-01-01" end="{{latestMonthKey + '-01'}}"
+      value="{{monthKey}}" data-revision="{{revision}}" aria-label="选择足迹月份，当前 {{monthKey}}" bindchange="onPickMapMonth">
+      <view class="btn-action btn-action--ghost" hover-class="u-press">选月份 ▾</view>
+    </picker>
+    <button class="btn-action btn-action--ghost" data-step="{{1}}" data-revision="{{monthRevision}}"
+      disabled="{{monthKey >= latestMonthKey}}" hover-class="u-press" bindtap="onStepMapMonth">下个月 ›</button>
+    <button wx:if="{{returnMonthLabel}}" class="btn-action btn-action--ghost footprint-month-nav__return"
+      data-revision="{{monthRevision}}" hover-class="u-press" bindtap="onReturnMapMonth">{{returnMonthLabel}}</button>
+  </view>
+  <button wx:if="{{loadError}}" class="btn-action btn-action--ghost footprint-retry" hover-class="u-press" data-map-retry-revision="{{mapRetryRevision}}" bindtap="refresh">
+    {{empty ? loadError : '更新失败，显示上次足迹'}} · 重试
+  </button>
+
+  <view wx:if="{{!empty}}" id="footprint-map-card" class="map-card">
+    <footprint-map data-month-revision="{{monthRevision}}" places="{{places}}" selected-id="{{selectedPlaceId}}"
+      overview="{{mapOverview}}" theme-id="{{themeId}}" bindselect="onSelectMapPlace" />
+    <button wx:if="{{!mapOverview}}" class="footprint-all footprint-icon-button" hover-class="u-press" aria-label="看全部站"
+      data-place-action-revision="{{placeActionRevision}}" data-map-overview-revision="{{mapOverviewRevision}}" bindtap="onShowAllMapPlaces">
+      <ui-icon name="map" size="34" color="accent" />
+    </button>
+    <button wx:if="{{selectedPlace && !mapOverview}}" class="map-card__station" hover-class="u-press"
+      aria-label="查看{{selectedPlace.name}}{{selectedPlace.chipAddress ? '，' + selectedPlace.chipAddress : ''}}的地点故事"
+      data-place-action-revision="{{placeActionRevision}}" data-map-overview-revision="{{mapOverviewRevision}}" bindtap="onShowStationStory">
+      <ui-icon name="pin" size="28" color="accent" />
+      <text class="map-card__place-name">{{selectedPlace.name}}</text>
+      <ui-icon name="chevron-right" size="28" color="muted" />
+    </button>
+    <text wx:if="{{mapOverview}}" class="map-card__hint">点标记选站，再点气泡看照片</text>
   </view>
 
-  <view wx:if="{{!empty}}" class="map-card card-soft">
-    <footprint-map places="{{places}}" selected-id="{{selectedPlaceId}}" theme-id="{{themeId}}" bindselect="onSelectMapPlace" />
-    <view class="map-card__stamp">
-      <text class="map-card__stamp-mark">♥</text>
-      <text>一起走过</text>
-    </view>
-    <view class="map-card__hint">点一点地图上的足迹</view>
-  </view>
-
-  <view wx:if="{{!empty}}" class="footprint-all" bindtap="onOpenPlace">查看这一站的全部回忆 →</view>
   <view wx:if="{{!empty}}" class="places-section">
     <view class="places-section__head">
-      <view>
-        <text class="places-section__title">地点故事</text>
-        <text class="places-section__sub">从地图上选一站</text>
+      <view class="places-section__heading">
+        <text class="places-section__title serif">地点故事</text>
+        <text wx:if="{{restoringPlace && loading}}" class="places-section__sub" aria-role="status">正在更新足迹 · 显示上次地点</text>
       </view>
-      <text class="places-section__count">{{placeCount}} 站</text>
+      <view wx:if="{{places.length > 1}}" class="place-chip-sort" aria-role="radiogroup" aria-label="地点条排序">
+        <button class="place-chip-sort__option {{placeChipSort === 'recent' ? 'is-on' : ''}}" hover-class="u-press"
+          aria-role="radio" aria-checked="{{placeChipSort === 'recent'}}"
+          data-sort="recent" data-month-revision="{{monthRevision}}" bindtap="onSortPlaceChips">最近</button>
+        <button class="place-chip-sort__option {{placeChipSort === 'count' ? 'is-on' : ''}}" hover-class="u-press"
+          aria-role="radio" aria-checked="{{placeChipSort === 'count'}}"
+          data-sort="count" data-month-revision="{{monthRevision}}" bindtap="onSortPlaceChips">最多</button>
+      </view>
+      <button class="footprint-icon-button places-section__search" hover-class="u-press" aria-label="{{(placeSearchOpen || (placeSearchQuery && placeSearchCollapsedRevision !== placeSearchRevision)) ? '收起地点搜索' : '搜索地点'}}"
+        aria-expanded="{{placeSearchOpen || (!!placeSearchQuery && placeSearchCollapsedRevision !== placeSearchRevision)}}" bindtap="onTogglePlaceSearch">
+        <ui-icon name="{{placeSearchOpen || (placeSearchQuery && placeSearchCollapsedRevision !== placeSearchRevision) ? 'close' : 'search'}}" size="34" color="accent" />
+      </button>
     </view>
 
-    <scroll-view class="place-chips" scroll-x enhanced show-scrollbar="{{false}}">
+    <view wx:if="{{placeSearchOpen || (placeSearchQuery && placeSearchCollapsedRevision !== placeSearchRevision)}}" id="footprint-place-search" class="place-search">
+      <view class="place-search__field">
+        <input class="place-search__input" cursor-spacing="24" confirm-type="search" value="{{placeSearchQuery}}" bindinput="onPlaceSearchInput"
+          placeholder="搜地名、地址、最近日期或故事摘要" placeholder-class="u-placeholder" aria-label="按地名、地址、最近到访日期或最近故事摘要找地点" />
+        <button wx:if="{{placeSearchQuery}}" class="place-search__clear" hover-class="u-press"
+          data-search-revision="{{placeSearchRevision}}" bindtap="onClearPlaceSearch">清空</button>
+      </view>
+      <view wx:if="{{placeSearchQuery}}" class="place-search__results">
+        <text wx:if="{{placeSearchAddressOnly}}" class="place-search__status" aria-role="status">{{placeSearchResults.length ? placeSearchResults.length + ' 站地址含「' + placeSearchQuery + '」' : '暂未在站点地址中看到「' + placeSearchQuery + '」'}}。部分站的地址可能未写城市，可试试搜站名。</text>
+        <text wx:else class="place-search__status" aria-role="status">{{placeSearchResults.length ? '找到 ' + placeSearchResults.length + ' 站' : '没找到地点，试试地名、地址、最近到访日期（如 2024.12.2）或最近故事里的词'}}</text>
+        <button wx:if="{{!placeSearchAddressOnly}}" class="place-search__shortcut" hover-class="u-press"
+          data-search-revision="{{placeSearchRevision}}" bindtap="onSearchFootprintText">查找{{monthKey ? '本月' : ''}}回忆全文 →</button>
+        <view wx:for="{{placeSearchResults}}" wx:key="id" class="place-search__row">
+          <button class="place-search__result" hover-class="u-press"
+            aria-role="radio" aria-checked="{{!mapOverview && !restoringPlace && selectedPlaceId === item.id}}"
+            data-id="{{item.id}}" data-search-revision="{{placeSearchRevision}}"
+            bindtap="onPickPlaceSearchResult">
+            <view class="place-search__label">
+              <text class="place-search__name">{{item.name}}<text wx:if="{{!mapOverview && !restoringPlace && selectedPlaceId === item.id}}" class="place-search__current">当前站</text></text>
+              <text wx:if="{{item.address}}" class="place-search__address">{{item.address}}</text>
+              <text wx:if="{{item.chipAddress && item.chipAddress !== item.address}}" class="place-search__address">{{item.chipAddress}}</text>
+              <text wx:if="{{item.latestDateLabel}}" class="place-search__date">最近记录 · {{item.latestDateLabel}}</text>
+              <text wx:if="{{item.latestExcerpt}}" class="place-search__excerpt">{{item.storyOnlyMatch ? '故事匹配 · ' : ''}}{{item.latestExcerpt}}</text>
+            </view>
+            <text class="place-search__count">{{item.momentCount}} 条回忆</text>
+          </button>
+          <view class="place-search__actions">
+            <button wx:if="{{item.momentCount > 1}}" class="place-search__shortcut place-search__primary" hover-class="u-press"
+              aria-label="查看{{item.name}}{{item.address ? '，' + item.address : ''}}{{item.chipAddress && item.chipAddress !== item.address ? '，' + item.chipAddress : ''}}的全部回忆"
+              data-id="{{item.id}}" data-search-revision="{{placeSearchRevision}}"
+              data-place-action-revision="{{placeActionRevision}}" bindtap="onOpenPlaceSearchMemories">看回忆</button>
+            <button wx:if="{{item.latestMomentId}}" class="place-search__shortcut" hover-class="u-press"
+              disabled="{{deletedMoments[item.latestMomentId] || (selectedPlaceId === item.id && movedMoments[item.latestMomentId])}}"
+              aria-label="打开{{item.name}}{{item.address ? '，' + item.address : ''}}{{item.chipAddress && item.chipAddress !== item.address ? '，' + item.chipAddress : ''}}的最近原文"
+              data-id="{{item.id}}" data-search-revision="{{placeSearchRevision}}"
+              data-place-action-revision="{{placeActionRevision}}" bindtap="onOpenPlaceSearchStory">最近原文</button>
+            <button class="place-search__shortcut place-search__photos" hover-class="u-press"
+              aria-label="查看{{item.name}}{{item.address ? '，' + item.address : ''}}{{item.chipAddress && item.chipAddress !== item.address ? '，' + item.chipAddress : ''}}的照片"
+              data-id="{{item.id}}" data-search-revision="{{placeSearchRevision}}"
+              data-place-action-revision="{{placeActionRevision}}" bindtap="onOpenPlaceSearchPhotos">看照片</button>
+            <button wx:if="{{item.momentCount > 1}}" class="place-search__shortcut" hover-class="u-press"
+              aria-label="查看{{item.name}}{{item.address ? '，' + item.address : ''}}{{item.chipAddress && item.chipAddress !== item.address ? '，' + item.chipAddress : ''}}的到访记录"
+              data-id="{{item.id}}" data-search-revision="{{placeSearchRevision}}"
+              data-place-action-revision="{{placeActionRevision}}" bindtap="onOpenPlaceSearchRevisit">看到访</button>
+          </view>
+        </view>
+      </view>
+    </view>
+
+    <scroll-view wx:if="{{places.length !== 1 || placeSearchOpen || (placeSearchQuery && placeSearchCollapsedRevision !== placeSearchRevision)}}" class="place-chips" scroll-x enhanced show-scrollbar="{{false}}" scroll-into-view="{{selectedChipId}}">
       <view
-        wx:for="{{places}}"
+        wx:for="{{placeChipSort === 'count' ? rankedPlaceChips : places}}"
         wx:key="id"
+        id="place-chip-{{index}}"
         class="place-chip {{selectedPlaceId === item.id ? 'is-on' : ''}}"
-        data-id="{{item.id}}"
+        data-id="{{item.id}}" data-month-revision="{{monthRevision}}"
+        aria-role="radio"
+        aria-checked="{{selectedPlaceId === item.id}}"
+        aria-label="{{item.name}}{{item.chipAddress || item.address ? '，' + (item.chipAddress || item.address) : ''}}，{{item.momentCount}} 条回忆{{item.latestDateLabel && item.latestMomentDate !== '0000-00-00' ? '，最近记录 ' + item.latestDateLabel : ''}}"
         hover-class="u-press"
         bindtap="onTapPlace">
-        <text class="place-chip__mark">♥</text>
-        <text class="place-chip__name">{{item.name}}</text>
+        <view class="place-chip__mark" aria-hidden="true" />
+        <view class="place-chip__label">
+          <text class="place-chip__name">{{item.name}}</text>
+          <text wx:if="{{item.chipAddress}}" class="place-chip__address">{{item.chipAddress}}</text>
+        </view>
+        <text wx:if="{{item.latestDateLabel && item.latestMomentDate !== '0000-00-00'}}" class="place-chip__address place-chip__date">{{item.latestDateLabel}}</text>
         <text class="place-chip__count">{{item.momentCount}}</text>
       </view>
     </scroll-view>
 
-    <view wx:if="{{selectedPlace}}" class="story-card card-soft" hover-class="u-press" bindtap="onTapStory">
-      <view class="story-card__media">
+    <view wx:if="{{selectedPlace}}" id="footprint-place-story" class="story-card {{revisitOpen ? 'story-card--revisit' : ''}}" aria-label="{{selectedPlace.latestMomentId && !revisitOpen ? '打开' + selectedPlace.name + (selectedPlace.chipAddress ? '，' + selectedPlace.chipAddress : '') + '的最近回忆' : ''}}" data-map-overview-revision="{{mapOverviewRevision}}" hover-class="{{revisitOpen || restoringPlace || storyState !== 'idle' ? 'none' : 'u-press'}}" data-place-action-revision="{{placeActionRevision}}"
+      bindtap="{{revisitOpen || restoringPlace || storyState !== 'idle' || deletedMoments[selectedPlace.latestMomentId] || movedMoments[selectedPlace.latestMomentId] ? '' : (!mapOverview && selectedPlace.latestMomentId ? 'onOpenMapStory' : 'onTapStory')}}">
+      <view wx:if="{{!revisitOpen}}" class="story-card__media">
         <block wx:if="{{selectedPlace.latestCover && !coverFailed}}">
           <image
             wx:for="{{[coverAttempt]}}"
             wx:key="*this"
-            class="story-card__image"
+            class="story-card__image {{loadedCoverAttempt === item ? 'is-loaded' : ''}}"
             src="{{selectedPlace.latestCover}}"
             data-cover-attempt="{{item}}"
+            data-place-action-revision="{{placeActionRevision}}"
+            bindload="onCoverLoad"
             binderror="onCoverError"
             mode="aspectFill"
-            lazy-load />
+            webp="{{true}}" lazy-load="{{true}}" />
         </block>
         <view wx:else class="story-card__placeholder">
-          <text class="story-card__placeholder-mark">{{selectedPlace.latestHasVideo ? '▶' : '✦'}}</text>
-          <text wx:if="{{coverFailed}}" class="story-card__retry" catchtap="onRetryCover">封面加载失败 · 重试</text>
+          <ui-icon name="{{selectedPlace.latestHasVideo ? 'play' : 'sparkles'}}" size="40" color="accent" />
+          <text wx:if="{{coverFailed}}" class="story-card__retry" aria-role="button" aria-label="封面加载失败，重试加载封面" data-place-action-revision="{{placeActionRevision}}"
+            data-cover-attempt="{{coverAttempt}}" catchtap="onRetryCover">封面加载失败 · 重试</text>
           <text wx:else>{{selectedPlace.latestHasVideo ? '一段视频回忆' : '这一站，留下过回忆'}}</text>
         </view>
         <view wx:if="{{selectedPlace.latestHasVideo}}" class="story-card__media-tag">视频</view>
       </view>
       <view class="story-card__body">
         <view class="story-card__title-row">
-          <text class="story-card__title">{{selectedPlace.name}}</text>
-          <text class="story-card__total">{{selectedPlace.momentCount}} 条回忆</text>
+          <text class="story-card__title serif">{{selectedPlace.name}}</text>
+          <button class="footprint-icon-button story-card__more" hover-class="u-press" aria-label="本站更多操作"
+            aria-expanded="{{stationMenuOpen}}" data-place-action-revision="{{placeActionRevision}}" catchtap="onOpenStationMenu">
+            <ui-icon name="more" size="38" color="accent" />
+          </button>
         </view>
-        <text wx:if="{{selectedPlace.address}}" class="story-card__address">{{selectedPlace.address}}</text>
-        <text class="story-card__content">{{selectedPlace.latestContent || (selectedPlace.latestHasVideo ? '一段视频，等你回看。' : '这一站，也被你们好好记住了。')}}</text>
-        <view class="story-card__foot">
-          <text>{{selectedPlace.latestDateLabel ? '最近记录 · ' + selectedPlace.latestDateLabel : '最近留下的回忆'}}</text>
-          <text wx:if="{{selectedPlace.latestMomentId}}" class="story-card__open">打开回忆 →</text>
+        <template is="selected-place-address" data="{{place: selectedPlace, restoringPlace, placeActionRevision, mapOverviewRevision}}" />
+        <button wx:if="{{!restoringPlace && selectedPlace.latestCover && !coverFailed && !deletedMoments[selectedPlace.latestMomentId] && !movedMoments[selectedPlace.latestMomentId]}}"
+          class="station-reel" hover-class="u-press" disabled="{{reelLoading}}" catchtap="onOpenStationReel"
+          data-place-action-revision="{{placeActionRevision}}">{{reelLoading ? '正在准备照片…' : '▶ 放映此地回忆'}}</button>
+        <text wx:if="{{!revisitOpen}}" class="story-card__count">{{selectedPlace.momentCount}} 条回忆</text>
+        <text wx:if="{{!revisitOpen}}" class="story-card__content">{{selectedPlace.latestContent ? selectedPlace.latestContent : (selectedPlace.latestHasVideo ? '一段视频，等你回看。' : '这一站，也被你们好好记住了。')}}</text>
+        <view wx:if="{{!revisitOpen}}" class="story-card__foot">
+          <block wx:if="{{restoringPlace}}">
+            <text wx:if="{{loading}}" aria-role="status">正在确认本站回忆…</text>
+            <button wx:elif="{{loadError}}" class="story-card__restore-retry" hover-class="u-press"
+              data-place-action-revision="{{placeActionRevision}}" data-story-retry-revision="{{storyRetryRevision}}"
+              catchtap="onRetryStoryRestore">未能确认本站回忆 · 重试</button>
+          </block>
+          <text wx:elif="{{storyState === 'failed'}}" class="story-card__story-retry" aria-role="button" aria-label="最近回忆加载失败，重试加载"
+            data-place-action-revision="{{placeActionRevision}}" data-story-retry-revision="{{storyRetryRevision}}"
+            catchtap="onRetryStory">最近回忆加载失败 · 重试</text>
+          <text wx:elif="{{storyState === 'loading'}}" aria-role="status">正在加载最近回忆…</text>
+          <block wx:else>
+            <text wx:if="{{!selectedPlace.latestMomentId}}">最近回忆暂不可用</text>
+            <text wx:else>{{selectedPlace.latestDateLabel ? '最近记录 · ' + selectedPlace.latestDateLabel : '最近留下的回忆'}}</text>
+            <text wx:if="{{deletedMoments[selectedPlace.latestMomentId]}}" class="story-card__open" aria-role="status">{{loadError ? '这条回忆已删除，请重试刷新' : '这条回忆已删除，正在刷新'}}</text>
+            <text wx:elif="{{movedMoments[selectedPlace.latestMomentId]}}" class="story-card__open" aria-role="status">{{loading ? '本站回忆有变动，正在刷新' : '本站回忆有变动，请刷新后再试'}}</text>
+            <text wx:elif="{{selectedPlace.latestMomentId}}" class="story-card__open">打开回忆 ›</text>
+          </block>
         </view>
+        <button class="place-memories {{revisitOpen ? 'revisit__all' : ''}}" hover-class="u-press"
+          aria-label="查看{{selectedPlace.name}}{{selectedPlace.chipAddress ? '，' + selectedPlace.chipAddress : ''}}的{{monthKey ? '本月全部' : '全部'}}回忆"
+          data-place-action-revision="{{placeActionRevision}}" catchtap="onOpenPlace">{{monthKey ? '查看本月全部回忆' : '查看全部回忆'}}</button>
       </view>
+    </view>
+
+    <bottom-sheet wx:if="{{selectedPlace && stationMenuOpen}}" visible="{{stationMenuOpen}}" title="{{selectedPlace.name}}" bindclose="onCloseStationMenu">
+      <view class="station-menu" catchtap="onCloseStationMenu">
+        <button wx:if="{{!restoringPlace && selectedPlace.momentCount}}" class="station-menu__item" hover-class="u-press"
+          disabled="{{reelLoading}}" catchtap="onOpenStationReel" data-place-action-revision="{{placeActionRevision}}">
+          <ui-icon name="play" size="30" color="muted" />
+          <text>{{reelLoading ? '正在准备照片…' : (selectedPlace.latestCover && !coverFailed && !deletedMoments[selectedPlace.latestMomentId] && !movedMoments[selectedPlace.latestMomentId] ? '放映此地回忆' : '查找本站可放映的照片')}}</text>
+        </button>
+        <button wx:if="{{!mapOverview}}" class="station-menu__item footprint-visit-action" hover-class="u-press" disabled="{{loading || !!loadError}}"
+          aria-label="记录在{{selectedPlace.name}}{{selectedPlace.chipAddress ? '，' + selectedPlace.chipAddress : ''}}的一次到访"
+          data-place-action-revision="{{placeActionRevision}}" bindtap="onTapCompose">
+          <ui-icon name="plus" size="30" color="muted" /><text>记一次到访</text>
+        </button>
+        <button class="station-menu__item place-photos" hover-class="u-press"
+          aria-label="只看{{selectedPlace.name}}{{selectedPlace.chipAddress ? '，' + selectedPlace.chipAddress : ''}}的照片"
+          data-place-action-revision="{{placeActionRevision}}" bindtap="onOpenPlacePhotos">
+          <ui-icon name="photo" size="30" color="muted" /><text>只看照片</text>
+        </button>
+        <button class="station-menu__item place-story-search" hover-class="u-press" data-place-action-revision="{{placeActionRevision}}"
+          bindtap="onSearchStationText">
+          <ui-icon name="search" size="30" color="muted" /><text>查找本站{{monthKey ? '本月' : ''}}全文</text>
+        </button>
+        <button class="station-menu__item revisit-toggle" hover-class="u-press"
+          aria-expanded="{{revisitOpen}}" data-place-action-revision="{{placeActionRevision}}" bindtap="onToggleRevisit">
+          <ui-icon name="refresh" size="30" color="muted" /><text>{{revisitOpen ? '收起重访记录' : '重访本站'}}</text>
+        </button>
+        <button wx:if="{{placeSearchResults.length || (placeSearchQuery && placeSearchCollapsedRevision === placeSearchRevision)}}" class="station-menu__item" hover-class="u-press"
+          data-place-action-revision="{{placeActionRevision}}" data-search-revision="{{placeSearchRevision}}"
+          bindtap="onBackToPlaceSearch">
+          <ui-icon name="search" size="30" color="muted" /><text>返回找站结果</text>
+        </button>
+        <button wx:if="{{revisitOpen || !mapOverview}}" class="station-menu__item station-menu__back-map" hover-class="u-press"
+          aria-label="在足迹地图查看{{selectedPlace.name}}{{selectedPlace.chipAddress ? '，' + selectedPlace.chipAddress : ''}}"
+          data-place-action-revision="{{placeActionRevision}}" data-map-overview-revision="{{mapOverviewRevision}}"
+          bindtap="onBackToFootprintMap">
+          <ui-icon name="map" size="30" color="muted" /><text>回到足迹地图</text>
+        </button>
+        <button wx:if="{{selectedPlace.address && !restoringPlace}}" class="station-menu__item place-copy-address" hover-class="u-press"
+          aria-label="复制{{selectedPlace.name}}，{{selectedPlace.chipAddress || selectedPlace.address}}的地址"
+          data-place-action-revision="{{placeActionRevision}}" data-map-overview-revision="{{mapOverviewRevision}}" bindtap="onCopyPlaceAddress">
+          <ui-icon name="copy" size="30" color="muted" /><text>复制地址</text>
+        </button>
+        <button wx:if="{{revisitOpen || !mapOverview}}" class="station-menu__item station-menu__location" hover-class="u-press" disabled="{{restoringPlace && loading}}"
+          aria-label="在微信地图查看{{selectedPlace.name}}{{selectedPlace.address ? '，' + selectedPlace.address : ''}}"
+          data-place-action-revision="{{placeActionRevision}}" data-map-revision="{{revisitOpen ? undefined : mapOverviewRevision}}" bindtap="onOpenPlaceLocation">
+          <ui-icon name="compass" size="30" color="muted" /><text>在微信地图查看</text>
+        </button>
+        <button wx:if="{{revisitOpen && monthKey}}" class="station-menu__item station-menu__all-months" hover-class="u-press"
+          data-place-action-revision="{{placeActionRevision}}" bindtap="onOpenAllPlaceVisits">
+          <ui-icon name="calendar" size="30" color="muted" /><text>查看本站所有月份的到访</text>
+        </button>
+      </view>
+    </bottom-sheet>
+
+    <view wx:if="{{revisitOpen}}" id="footprint-revisit" class="revisit">
+      <text class="revisit__title serif">重访 {{selectedPlace.name}}</text>
+      <button wx:if="{{revisit}}" id="footprint-visit-first" class="revisit__row revisit__highlight" hover-class="u-press" bindtap="onOpenVisit"
+        data-id="{{revisit.first.id}}" data-place-id="{{selectedPlaceId}}" data-place-action-revision="{{placeActionRevision}}"
+        disabled="{{(restoringPlace && loading) || revisitState !== 'idle' || deletedMoments[revisit.first.id] || movedMoments[revisit.first.id]}}">
+        <view class="revisit__row-head">
+          <text>{{monthKey ? (revisit.first.id === revisit.latest.id ? '本月唯一一次到访' : '本月首次到访') : (revisit.first.id === revisit.latest.id ? '第一次来 · 最近一次来' : '第一次来')}}</text>
+          <text>{{revisit.first.date}}</text>
+        </view>
+        <view class="revisit__excerpt">
+          <text wx:if="{{revisit.first.content}}">{{revisit.first.content}} · </text><text class="revisit__open">打开原文</text>
+        </view>
+        <text class="revisit__chevron" aria-hidden="true">›</text>
+      </button>
+      <button wx:if="{{revisit ? revisit.latest.id !== revisit.first.id : selectedPlace.latestMomentId}}"
+        id="footprint-visit-latest" class="revisit__row revisit__highlight" hover-class="u-press" bindtap="onOpenVisit"
+        data-id="{{revisit ? revisit.latest.id : selectedPlace.latestMomentId}}" data-place-id="{{selectedPlaceId}}"
+        data-place-action-revision="{{placeActionRevision}}"
+        disabled="{{(restoringPlace && loading) || (revisit && revisitState !== 'idle') || deletedMoments[revisit ? revisit.latest.id : selectedPlace.latestMomentId] || movedMoments[revisit ? revisit.latest.id : selectedPlace.latestMomentId]}}">
+        <view class="revisit__row-head">
+          <text>{{monthKey ? '本月最近一次到访' : '最近一次来'}}</text>
+          <text>{{revisit ? revisit.latest.date : selectedPlace.latestDateLabel}}</text>
+        </view>
+        <view class="revisit__excerpt">
+          <text wx:if="{{revisit ? revisit.latest.content : selectedPlace.latestContent}}">{{revisit ? revisit.latest.content : selectedPlace.latestContent}} · </text><text class="revisit__open">打开原文</text>
+        </view>
+        <text class="revisit__chevron" aria-hidden="true">›</text>
+      </button>
+      <text wx:if="{{revisitState === 'loading'}}" class="revisit__status">正在查找本站的到访记录…</text>
+      <button wx:elif="{{revisitState === 'failed'}}" class="revisit__row" hover-class="u-press" disabled="{{loading}}"
+        data-place-action-revision="{{placeActionRevision}}" data-revisit-attempt="{{revisitAttempt}}"
+        bindtap="onRetryRevisit">{{loading ? '正在更新足迹…' : (revisit ? '显示上次到访记录，更新失败' : '未能确认完整到访记录') + ' · 重试'}}</button>
+
+      <text wx:if="{{revisit && revisit.records.length}}" class="revisit__heading">其他到访 · {{revisitState === 'idle' && selectedPlace.momentCount > revisit.records.length + 2 ? '展示 ' + revisit.records.length + ' / ' + (selectedPlace.momentCount - 2) : revisit.records.length}} 条</text>
+      <button wx:for="{{revisit.records}}" wx:key="id" id="footprint-visit-{{index}}" class="revisit__row" hover-class="u-press"
+        bindtap="onOpenVisit" data-id="{{item.id}}" data-place-id="{{selectedPlaceId}}" data-place-action-revision="{{placeActionRevision}}"
+        disabled="{{(restoringPlace && loading) || revisitState !== 'idle' || deletedMoments[item.id] || movedMoments[item.id]}}">
+        <view class="revisit__row-head">
+          <text>{{item.date || '打开原文'}}</text>
+        </view>
+        <text wx:if="{{item.content}}" class="revisit__excerpt">{{item.content}}</text>
+        <text class="revisit__chevron" aria-hidden="true">›</text>
+      </button>
     </view>
   </view>
 
-  <view wx:if="{{!empty && cities.length}}" class="city-note card-soft">
+  <view wx:if="{{!empty && (cities.length || unknownCityMomentCount)}}" class="city-note">
     <view class="city-note__head">
-      <text class="city-note__title">城市小记</text>
-      <text class="city-note__sub">你们的故事正在变多</text>
+      <text class="city-note__title serif">城市小记</text>
     </view>
-    <scroll-view class="city-list" scroll-x enhanced show-scrollbar="{{false}}">
-      <view wx:for="{{cities}}" wx:key="name" class="city-pill">
-        <text class="city-pill__name">{{item.name}}</text>
-        <text class="city-pill__count">{{item.count}} 次</text>
-      </view>
+    <text wx:if="{{unknownCityMomentCount}}" class="city-note__unknown">{{unknownCityMomentCount}} 段回忆的城市未识别</text>
+    <scroll-view wx:if="{{cities.length}}" class="city-list" scroll-x enhanced show-scrollbar="{{false}}">
+      <block wx:for="{{cities}}" wx:key="name">
+        <button wx:if="{{item.addressStationCount > 0}}" class="city-pill city-pill--action" hover-class="u-press"
+          data-city="{{item.name}}" bindtap="onFindCityPlaces">
+          <ui-icon name="compass" size="24" color="accent" />
+          <text class="city-pill__name">{{item.name}}</text>
+          <text class="city-pill__count">到访 {{item.count}} 次</text>
+          <text class="city-pill__find">可查 {{item.addressStationCount}} 站</text>
+        </button>
+        <view wx:else class="city-pill">
+          <ui-icon name="compass" size="24" color="accent" />
+          <text class="city-pill__name">{{item.name}}</text>
+          <text class="city-pill__count">到访 {{item.count}} 次</text>
+        </view>
+      </block>
     </scroll-view>
   </view>
 
-  <view wx:if="{{loading && empty}}" class="footprint-empty">加载足迹…</view>
-  <view wx:elif="{{loadError}}" class="footprint-empty" bindtap="refresh">{{loadError}} · 重试</view>
-  <view wx:elif="{{empty}}" class="footprint-empty card-soft">
-    <view class="footprint-empty__seal">✦</view>
-    <text class="footprint-empty__title serif">故事还没走到地图上</text>
-    <text class="footprint-empty__sub">在写回忆时选一个地点，<br />这里就会亮起你们的第一站。</text>
-    <view class="footprint-empty__action" hover-class="u-press" bindtap="onTapCompose">记下第一站 →</view>
+  <view wx:if="{{loading && empty}}" class="footprint-loading" aria-role="status" aria-label="正在加载足迹">
+    <view class="footprint-loading__map" aria-hidden="true">
+      <view class="footprint-loading__map-surface skeleton-shimmer"></view>
+    </view>
+    <view class="places-section" aria-hidden="true">
+      <view class="footprint-loading__heading skeleton-shimmer"></view>
+      <view class="footprint-loading__chips">
+        <view wx:for="{{[1, 2, 3]}}" wx:key="*this" class="place-chip footprint-loading__chip skeleton-shimmer"></view>
+      </view>
+      <view class="story-card">
+        <view class="story-card__media skeleton-shimmer"></view>
+        <view class="story-card__body">
+          <view class="footprint-loading__heading skeleton-shimmer"></view>
+          <view class="footprint-loading__story-line skeleton-shimmer"></view>
+        </view>
+      </view>
+    </view>
   </view>
+  <block wx:elif="{{empty && !loadError}}">
+    <empty-state wx:if="{{monthKey}}" class="footprint-empty-month" illustration="map" title="该月没有足迹" />
+    <empty-state wx:else class="footprint-empty-first" illustration="map" title="故事还没走到地图上"
+      subtitle="写回忆时选一个地点，这里就会亮起你们的第一站" action-text="记下第一站" bind:action="onTapCompose" />
+  </block>
 
+  <bottom-sheet wx:if="{{passportOpen}}" visible="{{true}}" title="我们的旅行护照" bind:close="onClosePassport">
+    <view class="passport-paper">
+      <text class="passport-summary">{{passportSummary}}</text>
+      <button class="passport-save" hover-class="u-press" bindtap="onSavePassport">存为护照明信片</button>
+      <view class="passport-grid">
+        <button wx:for="{{passportCities}}" wx:key="name" class="passport-stamp passport-stamp--{{item.stamp}}" hover-class="u-press"
+          aria-label="{{item.name + '，' + item.count + ' 篇故事' + (item.firstDate ? '，首访 ' + item.firstDate : '') + '，查看足迹'}}"
+          data-city="{{item.name}}" bindtap="onPassportCity">
+          <text class="passport-stamp__name serif">{{item.name}}</text>
+          <text class="passport-stamp__detail">{{item.firstDate || '首访年月未记录'}}</text>
+          <text class="passport-stamp__detail">{{item.count}} 篇故事</text>
+        </button>
+      </view>
+    </view>
+  </bottom-sheet>
+  <memory-reel wx:if="{{reelSlides.length}}" visible="{{true}}" title="{{selectedPlace.name}}" slides="{{reelSlides}}"
+    bind:close="onCloseStationReel" bind:open="onReelMoment" bind:postcard="onReelPostcard" />
+  <postcard-sheet wx:if="{{passportPostcardOpen}}" visible="{{true}}" mode="passport" title="存为护照明信片"
+    passport-cities="{{passportCities}}" passport-summary="{{passportSummary}}" bind:close="onCloseTravelPostcard" />
+  <postcard-sheet wx:if="{{postcardFrame}}" visible="{{true}}" image-url="{{postcardFrame.src}}" caption="{{postcardFrame.excerpt}}"
+    date-label="{{postcardFrame.dateLabel}}" location="{{postcardFrame.location}}" bind:close="onCloseTravelPostcard" />
 </view>

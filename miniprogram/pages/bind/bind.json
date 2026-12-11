@@ -1,6 +1,9 @@
 {
-  "navigationBarTitleText": "邀请她",
-  "navigationBarBackgroundColor": "#F5F3FA",
+  "navigationBarTitleText": "邀请 TA",
+  "navigationBarBackgroundColor": "#F6F2EC",
   "navigationBarTextStyle": "black",
-  "backgroundColor": "#F5F3FA"
+  "backgroundColor": "#F6F2EC",
+  "usingComponents": {
+    "ui-icon": "/components/ui-icon/ui-icon"
+  }
 }

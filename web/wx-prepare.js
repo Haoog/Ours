@@ -1,7 +1,7 @@
 import { MAX_MEDIA, validDate } from './backup.js';
 
 const RECORD_LISTS = ['moments', 'anniversaries', 'moment_comments', 'moment_likes', 'checkins', 'notes', 'rants'];
-const HANDLED_MEDIA = new Set(['images', 'videos', 'videoCover', 'livePhotos', 'voices', 'mediaItems', 'mediaBytes']);
+const HANDLED_MEDIA = new Set(['images', 'imagePreviews', 'videos', 'videoCover', 'livePhotos', 'voices', 'mediaItems', 'mediaBytes']);
 const MEDIA_FIELD = /(?:image|photo|picture|video|voice|audio|media|attachment|cover|thumbnail|poster|avatar|file(?:id|url|path|name|list|ref))/i;
 const mediaField = key => MEDIA_FIELD.test(key) || /(?:^|[_-])files?$/i.test(key) || /File(?:s)?$/.test(key);
 const CONTROL = /[\u0000-\u001f\u007f]/;
@@ -32,7 +32,14 @@ function unknownMedia(record) {
     if (value && typeof value === 'object') return (mediaField(key) && Object.keys(value).length > 0) || Object.entries(value).some(([child, item]) => visit(item, child));
     return mediaField(key) && (value === true || (typeof value === 'number' && value !== 0));
   }
-  return Object.entries(record).some(([key, value]) => key !== 'content' && !HANDLED_MEDIA.has(key) && visit(value, key));
+  return Object.entries(record).some(([key, value]) => {
+    if (key === 'content' || HANDLED_MEDIA.has(key)) return false;
+    // The cloud image index may duplicate the image references already validated below.
+    if (key === 'hasImage' && value === true && record.images?.length) return false;
+    if (key === 'hasLivePhoto' && value === true && record.livePhotos?.length) return false;
+    if (key === 'hasVoice' && value === true && record.voices?.length) return false;
+    return visit(value, key);
+  });
 }
 function sourceDate(record) {
   if (record.momentDate !== undefined && record.momentDate !== null && record.momentDate !== '') {
@@ -78,6 +85,7 @@ export async function prepareWxMemories(parsed) {
   }
   const conflictingSources = sourceIds.size > 1;
   const ready = [], skipped = [];
+  let omittedVoices = 0, omittedLivePhotoTracks = 0;
   const idCounts = new Map();
   for (const record of records.moments) {
     if (usableId(record.coupleId) && usableId(record._id)) {
@@ -88,7 +96,7 @@ export async function prepareWxMemories(parsed) {
   const reject = (record, index, reason) => skipped.push({ label: label(record, index), reason });
   for (let index = 0; index < records.moments.length; index++) {
     const record = records.moments[index];
-    if (record.kind !== 'post') { reject(record, index, '不是可安全识别的普通回忆（可能是签到生成的系统记录）'); continue; }
+    if ((record.kind && record.kind !== 'post') || record.systemKind) { reject(record, index, '不是可安全识别的普通回忆（可能是签到生成的系统记录）'); continue; }
     if (conflictingSources) { reject(record, index, '备份中的来源空间标识相互矛盾，无法安全确定来源'); continue; }
     if (!usableId(record.coupleId) || !usableId(record._id)) { reject(record, index, '缺少或无法安全识别来源空间 coupleId 或原始 _id'); continue; }
     if (idCounts.get(JSON.stringify([record.coupleId, record._id])) !== 1) { reject(record, index, '同一来源空间中原始 _id 重复，无法判断哪条是原记录'); continue; }
@@ -97,14 +105,14 @@ export async function prepareWxMemories(parsed) {
     if (record.content !== undefined && record.content !== null && typeof record.content !== 'string') { reject(record, index, '文字格式无法识别'); continue; }
     const text = record.content ?? '';
     if (text.length > 10000) { reject(record, index, '文字超过网页版每条 10000 字的上限'); continue; }
-    const images = list(record.images), videos = list(record.videos), voices = list(record.voices), livePhotos = list(record.livePhotos);
+    const images = list(record.images), videos = list(record.videos);
+    const voices = list(record.voices), livePhotos = list(record.livePhotos);
     if (!images || !videos || !voices || !livePhotos) { reject(record, index, '媒体列表格式无法识别'); continue; }
-    if (voices.length || livePhotos.length) { reject(record, index, '包含暂不支持的语音或实况照片'); continue; }
     if (unknownMedia(record)) { reject(record, index, '包含无法安全识别的其他媒体字段或引用'); continue; }
-    // addMoment records these counters separately from its media references. The
-    // cover is counted even if it happens to refer to the same image. A mismatch
-    // can indicate missing references, so never silently import only the text.
-    const sourceCount = images.length + videos.length + (populated(record.videoCover) ? 1 : 0);
+    // The source counts each reference, but stores the bytes for each file ID only once.
+    const liveImages = livePhotos.filter(item => populated(item?.cover)).map(item => ({ id: item.cover, kind: 'image' }));
+    const liveVideos = livePhotos.filter(item => populated(item?.video)).map(item => ({ id: item.video, kind: 'video' }));
+    const sourceCount = images.length + videos.length + Number(populated(record.videoCover)) + liveImages.length + liveVideos.length + voices.length;
     if (record.mediaItems != null && (!Number.isSafeInteger(record.mediaItems) || record.mediaItems < 0 || record.mediaItems !== sourceCount)) {
       reject(record, index, '媒体数量统计与可识别的引用不一致'); continue;
     }
@@ -117,26 +125,55 @@ export async function prepareWxMemories(parsed) {
     ];
     if (populated(record.videoCover) && !images.includes(record.videoCover)) references.push({ id: record.videoCover, kind: 'image' });
     if (references.length > 9) { reject(record, index, `包含 ${references.length} 个媒体文件，超过网页版每条 9 个的上限`); continue; }
+    references.push(...liveImages.map(ref => ({ ...ref, optional: true })), ...liveVideos.map(ref => ({ ...ref, optional: true })));
     const media = [];
     const countedIds = new Set();
-    let totalBytes = 0;
+    const importedIds = new Map();
+    let totalBytes = 0, skippedLiveTracks = 0;
+    let incompleteBytes = false;
     let reason = '';
-    for (const [position, ref] of references.entries()) {
-      if (typeof ref.id !== 'string' || !ref.id.startsWith('cloud://') || !mediaByFileID.has(ref.id)) { reason = '媒体引用无效或对应文件缺失'; break; }
-      const blob = mediaByFileID.get(ref.id);
-      if (!(blob instanceof Blob) || blob.size < 1) { reason = '媒体文件为空或无法读取'; break; }
+    function accountBytes(id) {
+      const blob = typeof id === 'string' && id.startsWith('cloud://') ? mediaByFileID.get(id) : null;
+      if (!(blob instanceof Blob) || blob.size < 1) { incompleteBytes = true; return null; }
+      if (!countedIds.has(id)) { countedIds.add(id); totalBytes += blob.size; }
+      return blob;
+    }
+    for (const voice of voices) accountBytes(voice?.fileID);
+    for (const ref of references) {
+      const blob = accountBytes(ref.id);
+      const format = blob && blob.size <= MAX_MEDIA ? await mediaFormat(blob) : null;
+      const matchingType = format?.type.startsWith(`${ref.kind}/`);
+      if (ref.optional && matchingType && importedIds.get(ref.id) === ref.kind) continue;
+      if (ref.optional && (!matchingType || media.length >= 9)) { skippedLiveTracks++; continue; }
+      if (!blob) { reason = '媒体引用无效或对应文件缺失'; break; }
       if (blob.size > MAX_MEDIA) { reason = '媒体文件超过网页版单个 100 MB 的上限'; break; }
-      const format = await mediaFormat(blob);
-      if (!format || !format.type.startsWith(`${ref.kind}/`)) { reason = '媒体内容格式无法安全识别，或与图片/视频字段不符'; break; }
-      if (!countedIds.has(ref.id)) { countedIds.add(ref.id); totalBytes += blob.size; }
-      media.push({ id: `media_${position + 1}`, name: `媒体-${position + 1}.${format.extension}`, type: format.type, blob: blob.slice(0, blob.size, format.type) });
+      if (!matchingType) { reason = '媒体内容格式无法安全识别，或与图片/视频字段不符'; break; }
+      const position = media.length + 1;
+      importedIds.set(ref.id, ref.kind);
+      media.push({ id: `media_${position}`, name: `媒体-${position}.${format.extension}`, type: format.type, blob: blob.slice(0, blob.size, format.type) });
     }
     if (reason) { reject(record, index, reason); continue; }
-    // The source counts bytes once per distinct cloud file ID.
-    if (record.mediaBytes != null && record.mediaBytes !== totalBytes) {
+    // Older snapshots counted derivatives in the stored byte total.
+    for (const preview of list(record.imagePreviews) || []) {
+      if (!images.includes(preview?.image) || typeof preview?.fileID !== 'string' || !preview.fileID.startsWith('cloud://')) {
+        reason = '列表预览引用无效'; break;
+      }
+      const blob = mediaByFileID.get(preview.fileID);
+      if (!blob) { incompleteBytes = true; continue; }
+      if (!(blob instanceof Blob) || blob.size < 1) { reason = '列表预览文件无法读取'; break; }
+      if (!countedIds.has(preview.fileID)) { countedIds.add(preview.fileID); totalBytes += blob.size; }
+    }
+    if (reason) { reject(record, index, reason); continue; }
+    // If a preview or optional track is absent, only the lower bound can be verified.
+    if (record.mediaBytes != null && (incompleteBytes ? record.mediaBytes < totalBytes : record.mediaBytes !== totalBytes)) {
       reject(record, index, '媒体大小统计与备份中的文件不一致'); continue;
     }
-    if (!text.trim() && !media.length) { reject(record, index, '没有可导入的文字、图片或视频'); continue; }
+    omittedVoices += voices.length;
+    omittedLivePhotoTracks += skippedLiveTracks;
+    if (!text.trim() && !media.length) {
+      reject(record, index, voices.length ? '语音不支持，且没有可导入的文字、图片或视频' : '没有可导入的文字、图片或视频');
+      continue;
+    }
     const fallback = Math.max(0, Date.parse(`${date}T00:00:00+08:00`) || 0);
     const createdAt = timestamp(record.createdAt, fallback);
     const updatedAt = timestamp(record.updatedAt, createdAt);
@@ -145,6 +182,8 @@ export async function prepareWxMemories(parsed) {
   const omitted = {
     anniversaries: records.anniversaries.length, comments: records.moment_comments.length, likes: records.moment_likes.length,
     checkins: records.checkins.length, notes: records.notes.length, rants: records.rants.length,
+    curatedBooks: Array.isArray(records.space?.curatedBooks) ? records.space.curatedBooks.length : 0,
+    voices: omittedVoices, livePhotoTracks: omittedLivePhotoTracks,
   };
   return { ready, skipped, omitted, conflictingSources };
 }

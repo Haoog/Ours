@@ -1,6 +1,13 @@
 {
+  "navigationStyle": "custom",
   "navigationBarTitleText": "我们",
-  "navigationBarBackgroundColor": "#F5F3FA",
+  "navigationBarBackgroundColor": "#F6F2EC",
   "navigationBarTextStyle": "black",
-  "backgroundColor": "#F5F3FA"
+  "backgroundColor": "#F6F2EC",
+  "usingComponents": {
+    "nav-bar": "/components/nav-bar/nav-bar",
+    "ui-icon": "/components/ui-icon/ui-icon",
+    "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
+    "postcard-sheet": "/components/postcard-sheet/postcard-sheet"
+  }
 }

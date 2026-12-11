@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { prepareWxMemories } from '../wx-prepare.js';
 import { parseWxBackup, WxImportError, WX_IMPORT_LIMITS as limits } from '../wx-import.js';
 
 const require = createRequire(import.meta.url);
@@ -126,6 +127,46 @@ function withMedia() {
   return records;
 }
 
+await test('legacy list previews are optional and never become a second web photo', async () => {
+  const records = emptyRecords();
+  const previewID = 'cloud://example/memory/previews/photo.jpg';
+  const original = Buffer.from([0xff, 0xd8, 0xff, 0x12, 0x34, 0xff, 0xd9]);
+  const preview = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  records.moments.push({ _id: 'e2', coupleId: 'local-test', kind: 'post', content: 'photo',
+    createdAt: 1700000000000, images: [photoID], imagePreviews: [{ image: photoID, fileID: previewID }],
+    mediaItems: 1, mediaBytes: original.length + preview.length });
+  const manifest = [entry(photoID, 0, original), entry(previewID, 1, preview)];
+  const generated = await realVolumes(records, manifest, [manifest], new Map([[photoID, original], [previewID, preview]]));
+  const parsed = await parseWxBackup(blobs(generated));
+  assert.deepEqual(Buffer.from(await parsed.mediaByFileID.get(previewID).arrayBuffer()), preview);
+  const imported = await prepareWxMemories(parsed);
+  assert.equal(imported.skipped.length, 0);
+  assert.equal(imported.ready.length, 1);
+  assert.equal(imported.ready[0].memory.media.length, 1);
+  assert.deepEqual(Buffer.from(await imported.ready[0].memory.media[0].blob.arrayBuffer()), original);
+
+  const originalEntry = { path: manifest[0].path, content: original };
+  const missingPreview = { fileID: previewID, path: manifest[1].path, reason: '下载失败' };
+  for (const legacy of [
+    volume({ records, manifest, media: [originalEntry], missing: [missingPreview] }),
+    volume({ records, manifest, media: [originalEntry] }),
+    volume({ records, manifest: [manifest[0]], media: [originalEntry] }),
+  ]) {
+    const partial = await parseWxBackup(blobs([legacy]));
+    assert.equal(partial.checks.allKnownMediaReferencesPresent, false);
+    assert.equal(partial.mediaByFileID.has(previewID), false);
+    const recovered = await prepareWxMemories(partial);
+    assert.equal(recovered.skipped.length, 0);
+    assert.equal(recovered.ready.length, 1);
+    assert.equal(recovered.ready[0].memory.media.length, 1);
+    assert.deepEqual(Buffer.from(await recovered.ready[0].memory.media[0].blob.arrayBuffer()), original);
+  }
+  await rejects([volume({ records, manifest, missing: [missingPreview] })], 'MEDIA', /缺少/);
+  await rejects([volume({ records, manifest, missing: [missingPreview, { fileID: photoID }] })], 'PARTS', /有 1 个媒体缺失/);
+  records.space.memberA.avatarUrl = previewID;
+  await rejects([volume({ records, manifest, media: [originalEntry], missing: [missingPreview] })], 'PARTS');
+});
+
 await test('real cloud generator: no media, force ZIP64, no writes by parser', async () => {
   const records = emptyRecords();
   const generated = await realVolumes(records, [], [[]], new Map());
@@ -180,7 +221,7 @@ await test('missing, duplicate, out-of-range and inconsistent volume statuses', 
   await rejects([first, first], 'PARTS', /重复/);
   await rejects([first, volume({ records, manifest, status: { part: 2, parts: 2, missing: [] } })], 'PARTS');
   await rejects([first, volume({ records, manifest, status: { part: 1, parts: 3, missing: [] } })], 'PARTS');
-  await rejects([first, volume({ records, manifest, status: { part: 1, parts: 2, missing: [{ fileID: voiceID }] } })], 'PARTS');
+  await rejects([first, volume({ records, manifest, status: { part: 1, parts: 2, missing: [{ fileID: voiceID }] } })], 'PARTS', /第 2 卷有 1 个媒体缺失.*backup-status\.json/);
   await rejects([first, volume({ records, manifest, status: { part: '1', parts: 2, missing: [] } })], 'PARTS');
   await rejects([first, volume({ records: { ...records, exportedAt: records.exportedAt + 1 }, manifest, part: 1, parts: 2 })], 'PARTS', /不一致/);
   await rejects([first, volume({ records, manifest: [one, two, { ...three, size: 5 }], part: 1, parts: 2 })], 'PARTS', /不一致/);
@@ -225,10 +266,33 @@ await test('known media references are complete, unambiguous and offline', async
   }
   const external = emptyRecords(); external.moments.push({ images: ['https://example.invalid/photo.jpg'] });
   await rejects([volume({ records: external })], 'MEDIA', /未打包/);
-  const externalAvatar = emptyRecords(); externalAvatar.space.memberA.avatarUrl = 'https://example.invalid/avatar.png';
-  await rejects([volume({ records: externalAvatar })], 'MEDIA', /未打包/);
   const plainText = emptyRecords(); plainText.notes.push({ content: photoID });
   await parseWxBackup(blobs([volume({ records: plainText })]));
+});
+
+await test('historical external or local avatars leave memories restorable, and cloud avatars still require archived bytes', async () => {
+  const records = emptyRecords();
+  records.space.memberA.avatarUrl = 'https://example.invalid/avatar.png';
+  records.space.memberB = { avatarUrl: 'wxfile://old-avatar.png' };
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 1]);
+  const image = entry(photoID, 0, jpeg);
+  records.moments.push({ _id: 'with-photo', coupleId: 'space', kind: 'post', momentDate: '2024-01-01', content: '原回忆', images: [photoID] });
+  const fixture = { records, manifest: [image], media: [{ path: image.path, content: jpeg }] };
+  const parsed = await parseWxBackup(blobs([volume(fixture)]));
+  assert(parsed.warnings.some(warning => warning.includes('2 个历史头像未打包')));
+  assert.deepEqual(parsed.records.space, records.space);
+  assert.deepEqual([...parsed.mediaByFileID.keys()], [photoID]);
+  const prepared = await prepareWxMemories(parsed);
+  assert.deepEqual(prepared.skipped, []);
+  assert.deepEqual(prepared.ready.map(item => item.memory.text), ['原回忆']);
+  assert.deepEqual(Buffer.from(await prepared.ready[0].memory.media[0].blob.arrayBuffer()), jpeg);
+
+  records.space.memberA.avatarUrl = avatarID;
+  await rejects([volume(fixture)], 'MEDIA', /未列入清单/);
+  const avatar = entry(avatarID, 1, 'face');
+  const withAvatar = await parseWxBackup(blobs([volume({ ...fixture, manifest: [image, avatar], media: [...fixture.media, { path: avatar.path, content: 'face' }] })]));
+  assert(withAvatar.warnings.some(warning => warning.includes('1 个历史头像未打包')));
+  assert.equal(await withAvatar.mediaByFileID.get(avatarID).text(), 'face');
 });
 
 await test('all source collector media fields and deduplicated references', async () => {
@@ -323,7 +387,11 @@ await test('input, zip bomb, metadata, nesting and record limits are enforced be
   const tooManyRecords = emptyRecords(); tooManyRecords.moments = Array.from({ length: limits.maxRecords + 1 }, () => ({}));
   await rejects([volume({ records: tooManyRecords })], 'LIMIT', /记录数量/);
   await rejects([volume({ manifest: Array.from({ length: limits.maxMediaFiles + 1 }, () => null) })], 'LIMIT', /媒体数量/);
-  await rejects([volume({ status: { part: 0, parts: limits.maxParts + 1, missing: [] } })], 'PARTS');
+  const atLimit = Array.from({ length: limits.maxParts }, (_, part) => new Blob([
+    volume({ status: { part, parts: limits.maxParts, missing: [] } }),
+  ]));
+  await parseWxBackup(atLimit);
+  await rejects([volume({ status: { part: 0, parts: limits.maxParts + 1, missing: [] } })], 'PARTS', /共 129 卷.*最多导入 128 卷.*日期范围/);
   const bomb = volume({ extraEntries: [{ name: 'media/00001.bin', data: 'x' }] });
   const signature = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
   const fileNamePosition = bomb.lastIndexOf(bytes('media/00001.bin'));

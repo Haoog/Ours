@@ -48,6 +48,8 @@
 // may remain after failure.
 // Do not log errors together with options, requests, or credentials.
 
+import { isSafeMediaType } from './backup.js';
+
 export const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 export const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
 export const MAX_RECORDS = 10000;
@@ -57,7 +59,6 @@ const BASELINE_FORMAT = 'ours-web-sync-baseline';
 const PENDING_FORMAT = 'ours-web-sync-pending';
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const HASH = /^[0-9a-f]{64}$/;
-const MIME = /^(image|video)\/[a-zA-Z0-9.+_-]+$/;
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder('utf-8', { fatal: true });
 
@@ -100,7 +101,7 @@ function validateRecordFields(record) {
 function validateMediaFields(item, local) {
   const keys = local ? ['id', 'name', 'type', 'blob'] : ['id', 'name', 'type', 'size', 'sha256'];
   if (!objectWithKeys(item, keys) || !validId(item.id) || typeof item.name !== 'string' ||
-      item.name.length > 255 || typeof item.type !== 'string' || !MIME.test(item.type)) invalid();
+      item.name.length > 255 || !isSafeMediaType(item.type)) invalid();
   if (local) {
     if (!(item.blob instanceof Blob) || item.blob.size < 1 || item.blob.size > MAX_MEDIA_BYTES) invalid();
   } else if (!Number.isSafeInteger(item.size) || item.size < 1 || item.size > MAX_MEDIA_BYTES ||
@@ -380,9 +381,16 @@ export function createSyncEngine(options) {
       fail('HTTP_ERROR', 'The synchronization server rejected the request.', { status });
     }
   }
-  async function prepareMedia(value, localBlobs) {
+  async function prepareMedia(value, localBlobs, remote, alsoRequired = []) {
     const available = new Map();
-    for (const record of value.memories) {
+    const remoteSizes = new Map();
+    for (const record of remote.memories) {
+      for (const item of record.media) {
+        if (remoteSizes.has(item.sha256) && remoteSizes.get(item.sha256) !== item.size) invalid();
+        remoteSizes.set(item.sha256, item.size);
+      }
+    }
+    for (const record of [...alsoRequired, ...value.memories]) {
       for (const item of record.media) {
         if (available.has(item.sha256)) {
           if (available.get(item.sha256).size !== item.size) invalid();
@@ -392,9 +400,13 @@ export function createSyncEngine(options) {
         let blob;
         if (local) {
           if (local.size !== item.size) invalid();
-          const response = await request(`/v1/media/${item.sha256}`, 'PUT', { 'Content-Type': 'application/octet-stream' }, local);
-          expect(response, [200, 201]);
-          if (response.headers.get('etag') !== `"${item.sha256}"`) fail('INVALID_RESPONSE', 'The server returned an invalid media ETag.');
+          // Only the current remote snapshot can confirm that a hash is published.
+          // An older baseline or an unconfirmed proposal may need a fresh PUT.
+          if (remoteSizes.get(item.sha256) !== item.size) {
+            const response = await request(`/v1/media/${item.sha256}`, 'PUT', { 'Content-Type': 'application/octet-stream' }, local);
+            expect(response, [200, 201]);
+            if (response.headers.get('etag') !== `"${item.sha256}"`) fail('INVALID_RESPONSE', 'The server returned an invalid media ETag.');
+          }
           blob = local;
         } else {
           const response = await request(`/v1/media/${item.sha256}`, 'GET');
@@ -509,8 +521,7 @@ export function createSyncEngine(options) {
           return { status: 'conflict', conflicts: recovered.conflicts, pending: true, attempts };
         }
         snapshotBody(recovered.value);
-        await prepareMedia(candidate, local.blobs);
-        const recoveredMemories = await prepareMedia(recovered.value, local.blobs);
+        const recoveredMemories = await prepareMedia(recovered.value, local.blobs, remote.value, candidate.memories);
         // A GET can expose a rename whose directory fsync failed. Re-PUT and
         // require 200 before treating the candidate as a durable baseline. If an
         // old request is still in flight, the ETag makes at most one PUT win.
@@ -540,7 +551,7 @@ export function createSyncEngine(options) {
       if (merged.conflicts.length) return { status: 'conflict', conflicts: merged.conflicts, attempts };
       merged.value.clock = nextClock(remote.value.clock, deviceId);
       snapshotBody(merged.value);
-      const memories = await prepareMedia(merged.value, local.blobs);
+      const memories = await prepareMedia(merged.value, local.blobs, remote.value);
       const nextRevision = newPendingId(cryptoImpl);
       const nextPending = { format: PENDING_FORMAT, version: 1, server, spaceId,
         id: newPendingId(cryptoImpl), revision: nextRevision, etag: remote.etag,

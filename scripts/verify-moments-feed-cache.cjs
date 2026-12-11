@@ -58,13 +58,19 @@ function runtime() {
     const exports = {}
     let page
     compiled.get(file).runInNewContext({
-      exports, wx, Date: class extends Date { static now() { return now } },
+      exports, wx, Date: class extends Date {
+        constructor(...args) { super(...(args.length ? args : [now])) }
+        static now() { return now }
+      },
       Page: definition => { page = definition },
       require: name => {
         assert.ok(Object.hasOwn(modules, name), `unexpected import ${name} in ${file}`)
         return modules[name]
       },
-      setTimeout: (callback, delay) => { timers.set(++nextTimer, { callback, delay }); return nextTimer },
+      setTimeout: (callback, delay) => {
+        timers.set(++nextTimer, { callback, delay, due: now + delay, file })
+        return nextTimer
+      },
       clearTimeout: id => timers.delete(id),
     })
     if (!page) return exports
@@ -83,24 +89,33 @@ function runtime() {
     '../../services/moments-feed-cache': cache,
     '../../services/moments-list-state': listState,
     '../../services/page-boot': boot,
+    '../../services/session': session,
+    '../../services/date': load('services/date'),
     '../../services/theme': { getThemeStyle: () => '', getThemeId: () => '', syncTheme() {} },
     '../../utils/tags': tags,
+    '../../utils/haptics': load('utils/haptics'),
+    '../../utils/moment-time': load('utils/moment-time', { '../services/date': load('services/date') }),
     '../../services/store': {
+      hideAutomaticCheckins: page => page,
       getIdentity: () => session.requireSession(),
       getCouple: () => session.requireSession().couple,
-      addMoment: async ({ content }) => { publishes.push(content) },
       listMomentsPage: options => {
-        const request = { ...deferred(), options: { ...options }, owner: session.requireSession() }
+        const request = { ...deferred(), options: { ...options }, owner: session.requireSession(), startedAt: now }
         requests.push(request)
         return request.promise
       },
       getMomentsBriefStats: async () => ({ total: 0 }),
       getOnThisDayMoments: async () => [],
     },
+    './compose-store': {
+      addMoment: async ({ content }) => { publishes.push(content) },
+    },
   }
   const moments = load('pages/moments/moments', {
     ...shared,
+    '../../utils/cloud-url-cache': load('utils/cloud-url-cache', { '../services/session': session }),
     '../../utils/moments-timeline': { buildTimelineRows: items => items.map(item => ({ key: item.id })) },
+    '../../components/footprint-map/place-labels': load('components/footprint-map/place-labels'),
   })
 
   const nextRequest = () => {
@@ -111,6 +126,15 @@ function runtime() {
     moments, cache, requests, nextRequest, tags,
     rows: () => Array.from(moments.data.rows, row => row.key),
     advance: ms => { now += ms },
+    now: () => now,
+    pendingTimers: () => [...timers.values()].filter(timer => timer.file === 'services/moments-feed-cache').length,
+    fireDueTimers() {
+      for (const [id, timer] of timers) {
+        if (timer.due > now) continue
+        timers.delete(id)
+        timer.callback()
+      }
+    },
     setVerification: value => { verification = value },
     syncSession: () => session.syncSession(true),
     async seed() {
@@ -131,7 +155,7 @@ function runtime() {
         },
         '../../services/date': { todayKey: () => '2026-11-20' },
         '../../utils/moment-time': { formatMomentDateLabel: value => value },
-        '../../utils/cloud-url-cache': {}, '../../utils/live-photo': {},
+        '../../utils/cloud-url-cache': {}, './live-photo-util': {},
       })
       await compose.onLoad({})
       compose.onContentInput({ detail: { value: content } })
@@ -141,7 +165,7 @@ function runtime() {
       assert.equal(toasts.at(-1), '已保存')
       assert.equal(routes.at(-1), '/pages/compose/compose')
       const prefetch = nextRequest()
-      assert.deepEqual(prefetch.options, { limit: 20, skip: 0, cursor: null })
+      assert.deepEqual(prefetch.options, { limit: 20, skip: 0, cursor: null, timelineListProjection: true })
       return prefetch
     },
     returnFromCompose() {
@@ -166,11 +190,121 @@ test('默认列表复用仍在进行的发布预取，复用一次后正常请�
   prefetch.resolve(feed('新回忆', '初始回忆'))
   await returned
   assert.deepEqual(run.rows(), ['新回忆', '初始回忆'])
+  assert.equal(run.pendingTimers(), 0)
   const refreshed = run.moments.onPullDownRefresh()
   await tick()
   run.nextRequest().resolve(feed('更新后的回忆'))
   await refreshed
   assert.deepEqual(run.rows(), ['更新后的回忆'])
+})
+
+for (const age of [14_999, 15_000, 16_000]) {
+  test(`#56 消费时预取已发出 ${age}ms，达到 TTL 就重新查询`, async () => {
+    const run = runtime()
+    await run.seed()
+    const prefetch = await run.publish('预取回忆')
+    const returned = run.returnFromCompose()
+    await tick()
+    assert.equal(run.requests.length, 0)
+    run.advance(age - (run.now() - prefetch.startedAt))
+    prefetch.resolve(feed('预取回忆'))
+    await tick()
+    if (age >= 15_000) {
+      assert.deepEqual(run.rows(), ['初始回忆'])
+      run.nextRequest().resolve(feed('正常查询的新回忆'))
+    }
+    await returned
+    assert.deepEqual(run.rows(), [age < 15_000 ? '预取回忆' : '正常查询的新回忆'])
+    assert.equal(run.requests.length, 0)
+  })
+}
+
+test('发布预取一直未返回，达到 TTL 时独立查询且只回写一次首屏', async () => {
+  const run = runtime()
+  await run.seed()
+  const prefetch = await run.publish('弱网发布')
+  const returned = run.returnFromCompose()
+  await tick()
+  const render = run.moments.setData
+  let rowUpdates = 0
+  run.moments.setData = values => {
+    if (Object.hasOwn(values, 'rows')) rowUpdates++
+    render(values)
+  }
+  run.advance(14_999 - (run.now() - prefetch.startedAt))
+  run.fireDueTimers()
+  await tick()
+  assert.equal(run.requests.length, 0)
+  run.advance(1)
+  run.fireDueTimers()
+  await tick()
+  assert.equal(run.requests.length, 1, '到点发起一次正常查询，无需等待旧请求结束')
+  const ids = Array.from({ length: 20 }, (_, index) => `首屏-${index}`)
+  run.nextRequest().resolve(feed(...ids))
+  await returned
+  prefetch.resolve(feed('迟到的预取'))
+  await tick()
+  assert.deepEqual(run.rows(), ids)
+  assert.equal(rowUpdates, 1)
+})
+
+test('离线时预取失败立即兜底，兜底失败后可重试', async () => {
+  const run = runtime()
+  await run.seed()
+  const prefetch = await run.publish('已发布但返回时离线')
+  const returned = run.returnFromCompose()
+  await tick()
+  prefetch.reject(new Error('离线'))
+  await tick()
+  assert.equal(run.pendingTimers(), 0)
+  run.nextRequest().reject(new Error('离线'))
+  await returned
+  assert.equal(run.moments.data.loading, false)
+  assert.ok(run.moments.data.loadError)
+  assert.deepEqual(run.rows(), ['初始回忆'])
+  const retry = run.moments.onPullDownRefresh()
+  await tick()
+  run.nextRequest().resolve(feed('已发布但返回时离线'))
+  await retry
+  assert.deepEqual(run.rows(), ['已发布但返回时离线'])
+})
+
+test('连续刷新立即释放被替代的等待，迟到预取不覆盖首屏', async () => {
+  const run = runtime()
+  await run.seed()
+  const prefetch = await run.publish('新回忆')
+  let returned = false
+  const first = run.returnFromCompose().then(() => { returned = true })
+  await tick()
+  assert.equal(run.pendingTimers(), 1)
+  const second = run.moments.onPullDownRefresh()
+  await tick()
+  const third = run.moments.onPullDownRefresh()
+  await tick()
+  assert.equal(returned, true)
+  assert.equal(run.pendingTimers(), 0)
+  const superseded = run.nextRequest()
+  run.nextRequest().resolve(feed('最新首屏'))
+  await third
+  superseded.resolve(feed('被替代的普通回包'))
+  prefetch.resolve(feed('迟到的预取'))
+  await Promise.all([first, second])
+  assert.deepEqual(run.rows(), ['最新首屏'])
+})
+
+test('切换账号再切回后，等待中的预取仍失效', async () => {
+  const run = runtime()
+  const key = run.cache.feedCacheKey()
+  const load = deferred()
+  run.cache.prefetchMomentsFeed(key, () => load.promise)
+  const result = run.cache.takePrefetchedFeed(key)
+  run.setVerification({ ...baseSession, openid: 'other' })
+  await run.syncSession()
+  run.setVerification(baseSession)
+  await run.syncSession()
+  load.resolve(feed('旧会话预取'))
+  assert.equal(await result, null)
+  assert.equal(run.pendingTimers(), 0)
 })
 
 test('带标签返回后切回全部，已错过的发布预取不能覆盖更新', async () => {
@@ -197,6 +331,23 @@ test('带标签返回后切回全部，已错过的发布预取不能覆盖更�
   await tick()
   assert.equal(run.rows()[0], '另一方新发布的回忆')
 })
+
+for (const [filter, value] of [['capsuleOnly', true], ['mood', 'sunny']]) {
+  test(`${filter} 筛选返回时绕过已就绪的默认列表预取`, async () => {
+    const run = runtime()
+    await run.seed()
+    run.moments.setData({ [filter]: value })
+    const prefetch = await run.publish('新回忆')
+    prefetch.resolve(feed('未筛选的默认回忆'))
+    const returned = run.returnFromCompose()
+    await tick()
+    const request = run.nextRequest()
+    assert.equal(request.options[filter], value)
+    request.resolve(feed('符合筛选条件的回忆'))
+    await returned
+    assert.deepEqual(run.rows(), ['符合筛选条件的回忆'])
+  })
+}
 
 test('地点返回绕过预取，较晚清除地点时重新请求全部', async () => {
   const run = runtime()
@@ -287,26 +438,32 @@ test('再次发布后，第一次返回已取走的慢预取在会话校验期�
   const run = runtime()
   await run.seed()
   const first = await run.publish('第一次发布')
-  const firstReturn = run.returnFromCompose()
+  let firstReturned = false
+  const firstReturn = run.returnFromCompose().then(() => { firstReturned = true })
   await tick()
   assert.equal(run.requests.length, 0)
-  const second = await run.publish('第二次发布', () => run.advance(16_000))
+  const second = await run.publish('第二次发布')
   const verification = deferred()
   run.setVerification(verification.promise)
+  const sessionCheck = run.syncSession()
   const secondReturn = run.returnFromCompose()
   await tick()
   assert.equal(run.moments.checkingSession, true)
 
-  first.resolve(feed('第一次发布', '初始回忆'))
-  await tick()
   assert.deepEqual(run.rows(), ['初始回忆'])
   assert.equal(run.requests.length, 0, '已失效的预取无需再发列表兜底请求')
   verification.resolve(baseSession)
+  await sessionCheck
   await tick()
+  assert.equal(firstReturned, true, '新刷新开始时释放旧等待，无需旧回包')
+  assert.equal(run.pendingTimers(), 1, '只保留新预取的等待上限')
   second.resolve(feed('第二次发布', '第一次发布'))
   await secondReturn
+  first.resolve(feed('第一次发布', '初始回忆'))
   await firstReturn
+  await tick()
   assert.deepEqual(run.rows(), ['第二次发布', '第一次发布'])
+  assert.equal(run.pendingTimers(), 0)
 })
 
 test('发布后返回开始校验时，普通列表旧请求立即失去写入权', async () => {

@@ -1,7 +1,12 @@
 {
-  "navigationBarTitleText": "Ours",
-  "navigationBarBackgroundColor": "#F5F3FA",
-  "navigationBarTextStyle": "black",
-  "backgroundColor": "#F5F3FA",
-  "enablePullDownRefresh": true
+  "navigationStyle": "custom",
+  "backgroundColor": "#F6F2EC",
+  "enablePullDownRefresh": true,
+  "usingComponents": {
+    "ui-icon": "/components/ui-icon/ui-icon",
+    "nav-bar": "/components/nav-bar/nav-bar",
+    "empty-state": "/components/empty-state/empty-state",
+    "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
+    "postcard-sheet": "/components/postcard-sheet/postcard-sheet"
+  }
 }

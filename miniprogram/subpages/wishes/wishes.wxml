@@ -1,0 +1,89 @@
+<view class="wishes grain" style="{{themeStyle}}">
+  <nav-bar title="未赴之约" showBack="{{true}}">
+    <view class="wish-nav">
+      <button class="wish-button wish-nav__back" aria-label="返回" bindtap="onBack" hover-class="u-press">
+        <ui-icon name="chevron-left" color="accent" size="32" aria-hidden="{{true}}" />
+      </button>
+      <text class="wish-nav__title serif">未赴之约</text>
+    </view>
+  </nav-bar>
+  <view class="wishes__body">
+    <view wx:if="{{loading && !ready}}" aria-role="status" aria-label="正在翻开心愿手账">
+      <view wx:for="{{[1, 2, 3]}}" wx:key="*this" class="wish-skeleton" aria-hidden="{{true}}"><view /><view /></view>
+    </view>
+    <view wx:if="{{error}}" class="wish-error">
+      <text aria-role="status">{{error}}</text>
+      <button class="wish-button" bindtap="refresh" disabled="{{loading || busy}}">重试</button>
+    </view>
+    <empty-state wx:if="{{ready && !bound}}" illustration="stamp" title="等 TA 一起翻开这一页" subtitle="配对后就能一起写心愿了" />
+    <block wx:if="{{ready && bound}}">
+      <view class="wish-masthead">
+        <view class="wish-counts">
+          <view>已共赴 <text class="wish-number serif">{{counts.done}}</text> 场约定</view>
+          <view>还有 <text class="wish-number serif">{{counts.open}}</text> 件小事在路上</view>
+        </view>
+        <button class="wish-button wish-button--primary" hover-class="u-press" disabled="{{loading || busy}}" bindtap="newWish">写一条心愿</button>
+      </view>
+      <view class="wish-filters" aria-role="group" aria-label="心愿状态">
+        <button wx:for="{{states}}" wx:key="id" class="wish-button wish-filter {{state === item.id ? 'is-active' : ''}}" aria-pressed="{{state === item.id}}" data-id="{{item.id}}" bindtap="filterState">{{item.label}}</button>
+      </view>
+      <view class="wish-filters wish-filters--categories" aria-role="group" aria-label="心愿分类">
+        <button wx:for="{{categoryFilters}}" wx:key="id" class="wish-button wish-filter {{category === item.id ? 'is-active' : ''}}" aria-pressed="{{category === item.id}}" data-id="{{item.id}}" bindtap="filterCategory">{{item.label}}</button>
+      </view>
+      <empty-state wx:if="{{!cards.length && !loading}}" illustration="stamp" title="{{counts.total ? '这一栏还空着' : '等你们写下第一个约定'}}" subtitle="{{counts.total ? '换个筛选看看' : '下次想一起做的小事，就留在这里'}}" />
+      <view wx:for="{{cards}}" wx:key="id" class="wish-ticket {{item.fulfilled ? 'wish-ticket--done' : ''}}">
+        <view wx:if="{{item.fulfilled}}" class="wish-ticket__face" aria-role="{{item.momentId ? 'button' : 'group'}}" aria-label="{{item.momentId ? '查看回忆，' + item.title : item.title}}" data-id="{{item.id}}" bindtap="{{item.momentId ? 'openMoment' : ''}}" hover-class="{{item.momentId ? 'u-press' : 'none'}}">
+          <view class="wish-stamp">已赴约{{item.stampDate ? ' · ' + item.stampDate : ''}}</view>
+          <view class="wish-ticket__story">
+            <view class="wish-ticket__copy">
+              <text class="wish-ticket__title serif">{{item.title}}</text>
+              <text class="wish-ticket__category">{{item.categoryLabel}}</text>
+              <text wx:if="{{item.note}}" class="wish-ticket__note">{{item.note}}</text>
+            </view>
+            <image wx:if="{{item.momentId && item.coverUrl}}" class="wish-ticket__cover" src="{{item.coverUrl}}" mode="aspectFill" lazy-load="{{true}}" webp="{{true}}" aria-hidden="{{true}}" />
+            <ui-icon wx:if="{{item.momentId}}" name="chevron-right" color="accent" size="24" aria-hidden="{{true}}" />
+          </view>
+        </view>
+        <view wx:if="{{item.fulfilled}}" class="wish-ticket__done-actions"><button class="wish-button wish-button--more" data-id="{{item.id}}" bindtap="openMenu" disabled="{{loading || busy}}" aria-label="更多操作，{{item.title}}">···</button></view>
+        <block wx:if="{{!item.fulfilled}}">
+          <view class="wish-ticket__story">
+            <view class="wish-ticket__ring" aria-hidden="{{true}}" />
+            <view class="wish-ticket__copy">
+              <text class="wish-ticket__title serif">{{item.title}}</text>
+              <text class="wish-ticket__category">{{item.categoryLabel}}</text>
+              <text wx:if="{{item.note}}" class="wish-ticket__note">{{item.note}}</text>
+            </view>
+          </view>
+          <view class="wish-ticket__actions">
+            <button class="wish-button wish-button--action" data-id="{{item.id}}" bindtap="writeMoment" disabled="{{loading || busy}}" hover-class="u-press">已赴约 · 写下这一刻</button>
+            <button class="wish-button wish-button--more" data-id="{{item.id}}" bindtap="openMenu" disabled="{{loading || busy}}" aria-label="更多操作，{{item.title}}">···</button>
+          </view>
+        </block>
+      </view>
+    </block>
+  </view>
+  <bottom-sheet visible="{{editing}}" title="{{editBaseId ? '编辑心愿' : '写一条心愿'}}" bindclose="closeEditor">
+    <view wx:if="{{editing}}" class="wish-form" style="{{themeStyle}}">
+      <text>心愿</text>
+      <input class="wish-input" value="{{form.title}}" maxlength="60" aria-label="心愿标题" placeholder="想一起做什么？" placeholder-class="wish-placeholder" bindinput="titleInput" disabled="{{busy}}" />
+      <text>分类</text>
+      <view class="wish-filters wish-filters--form" aria-role="group" aria-label="选择分类">
+        <button wx:for="{{categories}}" wx:key="id" class="wish-button wish-filter {{form.category === item.id ? 'is-active' : ''}}" aria-pressed="{{form.category === item.id}}" data-id="{{item.id}}" bindtap="chooseCategory" disabled="{{busy}}">{{item.label}}</button>
+      </view>
+      <text>备注（选填）</text>
+      <textarea class="wish-input wish-input--note" value="{{form.note}}" maxlength="140" aria-label="心愿备注" placeholder="留下一点细节" placeholder-class="wish-placeholder" bindinput="noteInput" disabled="{{busy}}" />
+      <button class="wish-button wish-button--primary" bindtap="saveWish" disabled="{{busy || !form.title}}" hover-class="u-press">{{busy ? '正在保存…' : '保存心愿'}}</button>
+    </view>
+  </bottom-sheet>
+  <bottom-sheet visible="{{!!menuId}}" title="心愿操作" bindclose="closeMenu">
+    <view class="wish-menu" style="{{themeStyle}}">
+      <block wx:if="{{menuWish.fulfilled}}">
+        <button wx:if="{{!menuWish.momentId}}" class="wish-button" bindtap="writeMoment" data-id="{{menuWish.id}}" disabled="{{busy}}">补记这一刻</button>
+        <button class="wish-button" bindtap="restoreWish" disabled="{{busy}}">恢复为未赴约</button>
+      </block>
+      <button wx:else class="wish-button" bindtap="markFulfilled" disabled="{{busy}}">直接标记已赴约</button>
+      <button class="wish-button" bindtap="editWish" disabled="{{busy}}">编辑</button>
+      <button class="wish-button wish-button--action" bindtap="confirmDelete" disabled="{{busy}}">删除这条心愿</button>
+    </view>
+  </bottom-sheet>
+</view>

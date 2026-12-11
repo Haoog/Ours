@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
@@ -50,7 +51,8 @@ self.addEventListener('fetch', event => {
 
 def build_inputs(root):
     files = [item for item in root.iterdir() if item.is_file() and
-             (item.suffix in ('.js', '.mjs', '.css', '.html', '.webmanifest') or item.name == 'package.json')]
+             (item.suffix in ('.js', '.mjs', '.css', '.html', '.webmanifest')
+              or item.name in ('package.json', 'releases.json'))]
     files.append(root / 'scripts/build.mjs')
     for directory in ('assets', 'vendor'):
         folder = root / directory
@@ -104,7 +106,10 @@ class Server(ThreadingHTTPServer):
         super().__init__(('127.0.0.1', 0), Handler)
         self.root = root.resolve()
         self.online = True
+        self.disconnect = False
         self.fail_paths = set()
+        self.stall_paths = set()
+        self.release_stalled = threading.Event()
         self.requests = []
         self.request_details = []
         self.lock = threading.Lock()
@@ -125,6 +130,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = unquote(urlsplit(self.path).path)
+        if self.server.disconnect:
+            self.record_request(path, 0)
+            self.close_connection = True
+            return
         file = (self.server.root / path.lstrip('/')).resolve()
         if not file.is_relative_to(self.server.root):
             self.record_request(path, 403)
@@ -155,6 +164,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body) if status == 200 else 0))
         self.end_headers()
         if status == 200:
+            if path in self.server.stall_paths:
+                # Send headers and part of the body, then leave the connection open.
+                self.wfile.write(body[:1])
+                self.wfile.flush()
+                self.server.release_stalled.wait(timeout=10)
+                return
             self.wfile.write(body)
 
 
@@ -224,8 +239,8 @@ def assert_memory(page, text, expected_record=None):
 
 
 def save_memory(page, text):
-    page.get_by_role('link', name='开始记录').click()
-    page.locator('.empty-state button').click()
+    page.locator('.nav-action').click()
+    page.locator('.empty-state').get_by_role('button', name='写一条回忆', exact=True).click()
     page.locator('#memory-date').fill('2026-11-17')
     page.locator('#memory-text').fill(text)
     page.locator('#media-input').set_input_files({'name': 'test.png', 'mimeType': 'image/png', 'buffer': PNG})
@@ -241,9 +256,12 @@ def disable_http_cache(page):
 
 
 def check_offline(context, page, server, url, expected, memory, record, lazy_asset=None):
-    # Block at both the browser and server, and avoid browser HTTP cache hits.
+    # Drop connections at the server too: page offline emulation may not reach
+    # the Service Worker, and the legacy worker only recovers network errors.
     cdp = disable_http_cache(page)
-    server.online = False
+    with server.lock:
+        start = len(server.request_details)
+    server.disconnect = True
     context.set_offline(True)
     try:
         for address in (url + '#/app', url + 'index.html?offline=1#/app'):
@@ -281,33 +299,70 @@ def check_offline(context, page, server, url, expected, memory, record, lazy_ass
             finally:
                 fresh_cdp.detach()
                 fresh_page.close()
+            assert_no_static_requests(server, start, url, version)
     finally:
-        server.online = True
+        server.disconnect = False
         context.set_offline(False)
         cdp.send('Network.setCacheDisabled', {'cacheDisabled': False})
         cdp.detach()
 
 
-def check_server_error(page, server, url, expected, memory, record):
-    # Verify that network requests really receive 503, rather than merely
-    # getting successful responses from a browser cache.
-    cdp = disable_http_cache(page)
+def assert_no_static_requests(server, start, url, version):
+    scope = urlsplit(url).path
     with server.lock:
-        start = len(server.requests)
-    server.online = False
+        requests = server.request_details[start:]
+    static_requests = [request for request in requests
+                       if urlsplit(request['url']).path.startswith(scope)
+                       and urlsplit(request['url']).query == 'v=' + version]
+    assert not static_requests, static_requests
+
+
+def fetch_releases(page):
+    return page.evaluate('''async () => {
+      const response = await fetch('./releases.json', {cache: 'no-store', signal: AbortSignal.timeout(7000)});
+      if (!response.ok) throw new Error('Release manifest status: ' + response.status);
+      return await response.json();
+    }''')
+
+
+def check_network_fallback(page, server, url, expected, memory, record, version, stall=False):
+    cdp = disable_http_cache(page)
+    scope = urlsplit(url).path
+    releases_path = scope + 'releases.json'
+    navigation_path = scope + 'index.html' if stall else scope
+    navigation_url = url + 'index.html?stalled=1' if stall else url
     try:
-        page.goto(url + '#/app', wait_until='load')
+        releases = fetch_releases(page)
+        page.wait_for_function('''async () => Boolean(await caches.match(new URL('./releases.json', location.href)))''')
+        with server.lock:
+            start = len(server.request_details)
+        server.online = stall
+        if stall:
+            server.release_stalled.clear()
+            server.stall_paths = {navigation_path, releases_path}
+        started = time.monotonic()
+        page.goto(navigation_url + '#/app', wait_until='load', timeout=8000)
+        html_seconds = time.monotonic() - started
         expect_version(page, expected)
         assert_memory(page, memory, record)
+        started = time.monotonic()
+        assert fetch_releases(page) == releases
+        releases_seconds = time.monotonic() - started
         with server.lock:
-            requests = server.requests[start:]
-        scope = urlsplit(url).path
-        for path in (scope, *(scope + name for name in (
-                'styles.css', 'app.js', 'storage.js', 'backup.js', 'sync.js',
-                'sync-engine.js', 'wx-import.js', 'wx-prepare.js'))):
-            assert any(request_path == path and status == 503 for request_path, status, _ in requests), (path, requests)
+            requests = server.request_details[start:]
+        for path in (navigation_path, releases_path):
+            assert any(urlsplit(request['url']).path == path and request['status'] == (200 if stall else 503)
+                       for request in requests), (path, requests)
+        assert_no_static_requests(server, start, url, version)
+        if stall:
+            assert 3.8 <= html_seconds < 5, ('HTML timeout', html_seconds)
+            assert 3.8 <= releases_seconds < 5, ('Release manifest timeout', releases_seconds)
+            print(f'PASS scope={scope} stalled-response fallback HTML={html_seconds:.2f}s '
+                  f'releases.json={releases_seconds:.2f}s')
     finally:
         server.online = True
+        server.stall_paths.clear()
+        server.release_stalled.set()
         cdp.send('Network.setCacheDisabled', {'cacheDisabled': False})
         cdp.detach()
 
@@ -391,7 +446,9 @@ def run_case(browser, server, base, root, scope, old_build, new_build, legacy=Fa
         assert page.evaluate('(name) => caches.has(name)', other_cache), 'another scope cache was removed'
         check_offline(context, page, server, base + scope, expected, memory, record,
                       lazy_asset=(new_version, 'old' if entry_only else 'new'))
-        check_server_error(page, server, base + scope, expected, memory, record)
+        check_network_fallback(page, server, base + scope, expected, memory, record, new_version)
+        if not legacy and not entry_only:
+            check_network_fallback(page, server, base + scope, expected, memory, record, new_version, stall=True)
         assert not errors, errors
         scenario = 'v1-migration' if legacy else ('app-css-only' if entry_only else 'unchanged-worker-source')
         print('PASS scope=' + scope + ' scenario=' + scenario +

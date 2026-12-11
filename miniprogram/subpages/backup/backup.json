@@ -1,3 +1,8 @@
 {
-  "navigationBarTitleText": "备份回忆"
+  "navigationBarTitleText": "备份回忆",
+  "usingComponents": {
+    "ui-icon": "/components/ui-icon/ui-icon",
+    "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
+    "empty-state": "/components/empty-state/empty-state"
+  }
 }

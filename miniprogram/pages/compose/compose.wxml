@@ -1,151 +1,612 @@
+<wxs module="previewBody">
+  module.exports = {
+    trim: function (content) { return content.trim(); },
+    long: function (content) {
+      var body = content.trim();
+      return body.length > 100 || body.split('\n').length > 4;
+    },
+    isGif: function (src) { return src.toLowerCase().indexOf('.gif') !== -1; }
+  };
+</wxs>
+<page-meta page-style="{{draggingImageIndex >= 0 ? 'overflow: hidden;' : ''}}" />
 <view class="page grain" style="{{themeStyle}}">
-  <view class="head fade-in">
-    <text class="head__tag tag tag--accent">{{editing ? '编辑回忆' : '记一条'}}</text>
-    <text class="head__title serif">{{editing ? '把这一刻补完整' : '写下这一刻'}}</text>
-    <text class="head__sub">可选过去的日期，补录以前的回忆</text>
+  <view wx:if="{{draftAccountChanged}}" class="meta card-soft">
+    <view>账号已切换。请返回后重新打开记录页。</view>
+    <view class="actions">
+      <view class="btn-action {{draftExitNavigating ? 'is-disabled' : ''}}" aria-role="button"
+        aria-disabled="{{draftExitNavigating}}" hover-class="u-press" bindtap="onReturnFromDraftAccountChange">返回</view>
+    </view>
   </view>
-
-  <view wx:if="{{draftLoading}}" class="media-hint">正在恢复草稿…</view>
-  <view wx:elif="{{editLoading}}" class="media-hint">正在加载回忆…</view>
-  <view wx:elif="{{editError}}" class="meta card-soft" bindtap="onRetryEdit">
-    <text>{{editError}}</text>
-    <text class="accent"> 重试</text>
+  <view wx:elif="{{draftLoading || editLoading}}" class="compose-skeleton">
+    <view class="compose-skeleton__status" aria-role="status">{{draftLoading ? '正在恢复草稿…' : '正在加载回忆…'}}</view>
+    <view class="compose-skeleton__context" aria-hidden="{{true}}">
+      <view class="skeleton-shimmer"/><view class="skeleton-shimmer"/>
+    </view>
+    <view class="viewfinder compose-skeleton__paper" aria-hidden="{{true}}">
+      <view class="skeleton-shimmer"/><view class="skeleton-shimmer"/><view class="skeleton-shimmer"/>
+    </view>
+    <view class="compose-skeleton__media" aria-hidden="{{true}}">
+      <view class="skeleton-shimmer"/><view class="skeleton-shimmer"/><view class="skeleton-shimmer"/>
+    </view>
+  </view>
+  <view wx:elif="{{editError}}" class="meta card-soft">
+    <view>{{editError}}</view>
+    <view class="actions">
+      <button class="btn-action compose-saved__action" hover-class="u-press" bindtap="onRetryEdit">重试打开记录页</button>
+    </view>
+  </view>
+  <view wx:elif="{{draftReadFailed || recapDraftMonth}}" class="meta card-soft">
+    <view wx:if="{{draftReadFailed}}">草稿读取失败。重新读取，或保留本机草稿，稍后再试。</view>
+    <view wx:else>
+      <view>旧稿的回忆日期是 {{recapDraftDate}}。</view>
+      <view wx:if="{{recapMonthUnavailable}}">本月已不在可选日期范围内。可继续旧稿，再选择可用日期。</view>
+      <view wx:else>本次补记的默认日期是 {{momentDate}}。</view>
+    </view>
+    <view class="actions {{draftReadFailed ? 'compose-draft-recovery__actions' : ''}}">
+      <button wx:if="{{draftReadFailed}}" class="btn-action compose-saved__action" disabled="{{draftExitNavigating}}"
+        hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onRetryDraft">重新读取</button>
+      <button wx:else class="btn-action compose-saved__action" hover-class="u-press"
+        data-recovery="{{draftRecoveryVersion}}" bindtap="onContinueDraft">继续旧稿</button>
+      <button wx:if="{{draftReadFailed}}" class="btn-action btn-action--ghost compose-saved__action" disabled="{{draftExitNavigating}}"
+        hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onReturnFromDraftReadFailure">
+        {{draftExitNavigating ? '正在返回…' : '保留草稿并返回'}}
+      </button>
+      <button class="btn-action btn-action--ghost compose-saved__action" disabled="{{draftExitNavigating || recapMonthUnavailable}}"
+        hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onStartNewDraft">
+        {{draftReadFailed ? '开始新稿' : '新建本月草稿'}}
+      </button>
+    </view>
+  </view>
+  <view wx:elif="{{saved}}" class="compose-saved {{keepPublishReceipt || returnFailed ? 'compose-saved--receipt card-soft' : 'compose-saved--transient'}}">
+    <view class="compose-saved__seal" aria-hidden="{{true}}"><ui-icon name="check" size="42" color="accent" /></view>
+    <view class="compose-saved__title serif">{{returnFailed ? '回忆已保存，返回失败' : '回忆已保存'}}</view>
+    <view wx:if="{{savedPublishDate}}" class="meta__label">回忆日期 · {{savedPublishDate}}</view>
+    <view wx:if="{{savedOutsideCollection}}" class="meta__label">标签已更改，这条回忆不会显示在原主题合辑。</view>
+    <view wx:if="{{savedFootprintNotice}}" class="meta__label">{{savedFootprintNotice}}</view>
+    <view wx:if="{{savedRecapMonth}}" class="actions">
+      <button class="btn-action compose-saved__action" disabled="{{returning || continuingPublish || openingPublishReceipt}}"
+        hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onOpenSavedRecapMonth">查看 {{savedRecapMonth}} 月回顾</button>
+    </view>
+    <view class="actions">
+      <button class="compose-saved__action {{keepPublishReceipt || returnFailed ? (keepPublishReceipt ? 'btn-action btn-action--ghost' : 'btn-action') : 'compose-saved__return'}}" disabled="{{returning || continuingPublish || openingPublishReceipt}}"
+        hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onReturnAfterSave">
+        {{returning ? '正在返回…' : returnFailed ? (fromCollectionTag ? '重试返回主题合辑' : fromFootprint ? (fromMomentDetail ? '重试返回原回忆' : '重试返回本站') : '重试返回') : fromMomentDetail ? '返回原回忆' : fromFootprint ? '返回本站' : fromCollectionTag ? '返回主题合辑' : fromAlbumDay ? '返回照片当天' : (fromRecapDay || fromRecap) ? '返回月回顾' : fromAnniversaryDate ? '返回纪念日' : '返回'}}
+      </button>
+      <button wx:if="{{keepPublishReceipt && !fromFootprint && !fromAnniversaryDate && !fromRecap}}" class="btn-action compose-saved__action" disabled="{{returning || continuingPublish || openingPublishReceipt}}"
+        hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onContinueAfterPublish">
+        {{continuingPublish ? '正在检查草稿…' : fromCollectionTag ? '继续写原主题' : '继续记录'}}
+      </button>
+      <button wx:if="{{editing && returnFailed}}" class="btn-action btn-action--ghost compose-saved__action"
+        hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onOpenMomentsAfterSave">前往回忆列表</button>
+    </view>
+    <view wx:if="{{savedPublishId}}" class="actions">
+      <button class="btn-action btn-action--ghost compose-saved__action" disabled="{{returning || continuingPublish || openingPublishReceipt}}"
+        hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onViewSavedPublish">查看这条回忆</button>
+    </view>
+  </view>
+  <view wx:elif="{{draftDiscarded}}" class="meta card-soft">
+    <view>草稿已舍弃</view>
+    <view class="actions">
+      <view class="btn-action" aria-role="button" hover-class="u-press" bindtap="onCancel">退出</view>
+    </view>
   </view>
   <block wx:else>
-  <view class="viewfinder card-soft">
+  <view wx:if="{{legacyDraftAvailable && !draftSaveStatus && !hasContent && !images.length && !video && !livePhotos.length && !voice && !locationFull && !posting}}" class="meta card-soft">
+    <text>本机有一份未关联账号的旧版草稿。</text>
+    <view class="btn-action" aria-role="button" bindtap="onImportLegacyDraft">导入旧版草稿</view>
+  </view>
+  <view wx:if="{{!editingLockedCapsule}}" class="compose-context">
+    <picker class="compose-date" mode="date" bindchange="onPickMomentDate" bindcancel="onCancelMomentDate"
+      aria-role="button" aria-label="{{pendingResult || existingMomentId ? '草稿日期' : '回忆日期'}}，当前 {{momentDate}}"
+      aria-disabled="{{draftExitNavigating || posting || pendingResult || !!existingMomentId || publishDeleted || draftPreviewOpen || minMomentDate >= maxMomentDate}}"
+      disabled="{{draftExitNavigating || posting || pendingResult || !!existingMomentId || publishDeleted || draftPreviewOpen || minMomentDate >= maxMomentDate}}"
+      data-area="editor" data-revision="{{datePickerRevision}}" data-recovery="{{draftRecoveryVersion}}"
+      value="{{momentDate < minMomentDate ? minMomentDate : momentDate > maxMomentDate ? maxMomentDate : momentDate}}"
+      start="{{minMomentDate}}" end="{{maxMomentDate}}">
+      <view class="compose-date__row">
+        <ui-icon name="calendar" size="26" color="accent" />
+        <text class="compose-date__value">{{pendingResult || existingMomentId ? '草稿日期' : '回忆日期'}} · {{momentDateLabel === '今天' && !pendingResult && !existingMomentId ? '今天' : momentDate}}</text>
+      </view>
+    </picker>
+    <view class="compose-shortcuts compose-shortcuts--dates" wx:if="{{!editing && dateShortcuts.length && !draftExitNavigating && !posting && !pendingResult && !existingMomentId && !publishDeleted && !draftPreviewOpen && minMomentDate < maxMomentDate}}">
+      <button wx:for="{{dateShortcuts}}" wx:key="offset" class="compose-shortcut {{momentDate === item.date ? 'compose-shortcut--selected' : ''}}"
+        aria-pressed="{{momentDate === item.date}}" hover-class="u-press" data-offset="{{item.offset}}" data-area="editor"
+        data-revision="{{datePickerRevision}}" data-recovery="{{draftRecoveryVersion}}" bindtap="onPickQuickDate">{{item.label}}</button>
+    </view>
+    <view id="compose-draft-location" class="meta__location {{locationFull ? 'meta__location--selected' : ''}}">
+      <view class="meta__row compose-location__pick" aria-role="button"
+        aria-label="{{locationFull ? (locationFull.name || locationFull.address || '已选地点') : '地点'}}"
+        aria-disabled="{{draftExitNavigating || posting || pendingResult || !!existingMomentId || recording || recordPending || locationOpening || locationPicking}}"
+        hover-class="{{draftExitNavigating || posting || pendingResult || existingMomentId || recording || recordPending || locationOpening || locationPicking ? 'none' : 'u-press'}}"
+        data-recovery="{{draftRecoveryVersion}}" bindtap="onPickLocation">
+        <ui-icon name="pin" size="26" color="accent" />
+        <view class="meta__val">
+          <text class="compose-location__name">{{locationFull ? (locationFull.name || locationFull.address || '已选地点') : (draftExitNavigating || posting || pendingResult || existingMomentId || recording || recordPending) ? '未选地点' : (locationOpening || locationPicking) ? '正在选择…' : '选择地点'}}</text>
+          <text wx:if="{{locationFull.name && locationFull.address && locationFull.name !== locationFull.address}}"
+            class="meta__address">{{locationFull.address}}</text>
+        </view>
+        <text wx:if="{{locationFull && (locationOpening || locationPicking) && !posting}}" class="meta__change">正在选择…</text>
+      </view>
+      <button wx:if="{{locationFull}}" class="meta__clear" aria-label="移除地点" hover-class="u-press" disabled="{{!!(draftExitNavigating || posting || pendingResult || existingMomentId)}}"
+        data-location-revision="{{locationRevision}}" data-recovery="{{draftRecoveryVersion}}" bindtap="onClearLocation">
+        <ui-icon name="close" size="24" color="accent" />
+      </button>
+    </view>
+    <view class="compose-shortcuts compose-shortcuts--places" wx:if="{{!editing && !locationFull && recentPlaces.length && !draftExitNavigating && !posting && !pendingResult && !existingMomentId && !publishDeleted && !draftPreviewOpen && !recording && !recordPending && !locationOpening && !locationPicking}}">
+      <button wx:for="{{recentPlaces}}" wx:key="index" class="compose-shortcut" hover-class="u-press" data-index="{{index}}"
+        data-recovery="{{draftRecoveryVersion}}" data-location-revision="{{locationRevision}}" bindtap="onPickRecentPlace">{{item.name || item.address}}</button>
+    </view>
+  </view>
+  <view wx:if="{{wishTitle}}" class="compose-wish-note">
+    <ui-icon name="heart" size="24" color="accent" />
+    <text>正在记录赴约时刻：{{wishTitle}}</text>
+  </view>
+  <view wx:if="{{!editingLockedCapsule && !pendingResult && !existingMomentId && !publishDeleted}}" class="compose-mood">
+    <button class="compose-stamp {{mood ? 'compose-stamp--active' : ''}}" hover-class="u-press"
+      aria-expanded="{{moodOpen}}" disabled="{{posting || draftExitNavigating}}" bindtap="onToggleMood">
+      <ui-icon name="{{moodIcon}}" size="24" color="{{mood ? 'accent' : 'muted'}}" />
+      <text>{{moodLabel || '此刻氛围'}}</text>
+    </button>
+    <view wx:if="{{moodOpen}}" class="compose-mood__options" aria-role="group" aria-label="选择此刻氛围">
+      <button wx:for="{{moodOptions}}" wx:key="key" class="compose-stamp {{mood === item.key ? 'compose-stamp--active' : ''}}"
+        hover-class="u-press" aria-pressed="{{mood === item.key}}" data-key="{{item.key}}"
+        aria-label="{{mood === item.key ? '清除氛围：' + item.label : item.label}}"
+        disabled="{{posting || draftExitNavigating}}" bindtap="onPickMood">
+        <ui-icon name="{{item.icon}}" size="23" color="{{mood === item.key ? 'accent' : 'muted'}}" />
+        <text>{{item.label}}</text>
+      </button>
+    </view>
+  </view>
+  <view wx:if="{{!editingLockedCapsule}}" id="compose-draft-content" class="viewfinder">
+    <button wx:if="{{restoredDraftContent && hasContent && !draftExitNavigating && !posting && !pendingResult && !existingMomentId}}"
+      class="btn-action btn-action--ghost viewfinder__resume" hover-class="u-press"
+      disabled="{{textareaFocused || resumeContentCursor !== null}}" data-recovery="{{draftRecoveryVersion}}"
+      bindtap="onResumeDraftContent">从末尾续写</button>
     <textarea
       class="viewfinder__text"
-      placeholder="文字、心情、今天发生的事……"
-      placeholder-style="color: rgba(74,68,88,0.35)"
+      cursor-spacing="40"
+      aria-label="回忆正文"
+      placeholder="{{editing ? '写下此刻想留住的事…' : (!hasContent && (voice || voiceCandidate) ? '给这段语音留一句注脚（可选）…' : contentPlaceholder)}}"
+      placeholder-class="viewfinder__placeholder"
       value="{{content}}"
-      disabled="{{posting || pendingResult}}"
+      disabled="{{draftExitNavigating || posting || pendingResult || !!existingMomentId}}"
+      focus="{{resumeContentCursor !== null}}"
+      cursor="{{resumeContentCursor === null ? -1 : resumeContentCursor}}"
+      data-recovery="{{draftRecoveryVersion}}"
       bindinput="onContentInput"
+      bindfocus="onContentFocusChange"
+      bindblur="onContentFocusChange"
+      hold-keyboard="{{false}}"
       maxlength="-1"
       auto-height />
   </view>
 
-  <view wx:if="{{existingMomentId}}" class="media-hint">
-    <text>原回忆已发布，当前草稿中的修正仍保留在这里。</text>
-    <text class="accent" bindtap="onDiscardPublishCorrection"> 舍弃草稿</text>
-  </view>
-  <view wx:elif="{{pendingResult}}" class="media-hint">保存结果待确认，请重试确认这一条回忆。</view>
-  <view wx:elif="{{publishCorrection}}" class="media-hint">可以修改草稿。再次保存时会先确认原回忆是否已发布。</view>
-  <view class="media-bar card-soft" wx:if="{{!editing && !pendingResult}}">
-    <view class="media-bar__btn" bindtap="onPickAlbum">
-      <text class="media-bar__icon">＋</text>
-      <text>相册</text>
-    </view>
-    <view class="media-bar__btn" bindtap="onPickLivePhoto">
-      <text class="media-bar__icon">实况</text>
-      <text>Live</text>
-    </view>
-    <view class="media-bar__btn" bindtap="onPickVideo">
-      <text class="media-bar__icon">▶</text>
-      <text>视频</text>
-    </view>
-    <view class="media-bar__btn {{recording ? 'is-recording' : ''}}" bindtap="onToggleRecord">
-      <text class="media-bar__icon">🎙</text>
-      <text>{{recordPending ? '请稍候…' : recording ? recordSec + 's' : '语音'}}</text>
-    </view>
-  </view>
-  <text class="media-hint" wx:if="{{!editing}}">还可添加 {{mediaRemaining}} 个媒体文件</text>
-
-  <view class="live-list" wx:if="{{livePhotos.length > 0}}">
-    <view class="live-list__item" wx:for="{{livePhotos}}" wx:key="id">
-      <view class="live-list__frame">
-        <live-photo cover="{{item.cover}}" video="{{item.video}}" duration="{{item.duration}}" />
+  <view wx:if="{{(!editing || editingLockedCapsule) && !pendingResult && !existingMomentId && !publishDeleted}}" class="compose-capsule">
+    <button class="compose-stamp compose-stamp--paper {{capsuleEnabled ? 'compose-stamp--active' : ''}}" hover-class="u-press"
+      aria-expanded="{{capsuleEnabled && !wishTitle}}" disabled="{{posting || draftExitNavigating || !!wishTitle}}" bindtap="onToggleCapsule">
+      <ui-icon name="envelope" size="25" color="accent" />
+      <text>{{editingLockedCapsule && !capsuleEnabled ? '恢复火漆封存' : '封为时光胶囊'}}</text>
+    </button>
+    <text wx:if="{{wishTitle}}" class="compose-capsule__note compose-capsule__note--wish">赴约记录将立即展示，暂不同时封存为胶囊。</text>
+    <view wx:else class="compose-capsule__fold {{capsuleEnabled ? 'compose-capsule__fold--open' : ''}}">
+      <view wx:if="{{capsuleEnabled}}" class="compose-capsule__inside">
+        <picker mode="date" start="{{tomorrowKey}}" end="{{maxCapsuleDate}}" value="{{unlockDate || tomorrowKey}}"
+          disabled="{{posting || draftExitNavigating}}" bindchange="onPickCapsuleDate">
+          <view class="compose-capsule__date">
+            <ui-icon name="calendar" size="28" color="accent" />
+            <text>{{unlockDateLabel || '选一个拆封日'}}<text class="compose-capsule__countdown">{{unlockCountdown}}</text></text>
+          </view>
+        </picker>
+        <text wx:if="{{unlockDateLabel}}" class="compose-capsule__note">这封信将用火漆封存，直到 {{unlockDateLabel}}才可拆封</text>
       </view>
-      <view wx:if="{{!editing && !pendingResult}}" class="live-list__remove" data-id="{{item.id}}" bindtap="onRemoveLivePhoto">删除实况</view>
+    </view>
+    <text wx:if="{{editingLockedCapsule && !capsuleEnabled}}" class="compose-capsule__note">保存后，你们现在就能读到这封信。</text>
+  </view>
+
+  <block wx:if="{{!editingLockedCapsule}}">
+  <view id="compose-draft-photos" class="compose-photo-grid {{photoToolsOpen ? 'compose-photo-grid--organizing' : ''}}" wx:if="{{images.length || (editing && !pendingResult && !existingMomentId && !publishDeleted)}}">
+    <view class="compose-photo-grid__heading" wx:if="{{images.length >= 3 && !pendingResult && !existingMomentId && !draftPreviewOpen}}">
+      <text>{{images.length}} 张照片</text>
+      <button class="compose-photo-grid__toggle" hover-class="u-press" aria-expanded="{{photoToolsOpen}}"
+        disabled="{{posting || draftExitNavigating || mediaPickerPending || draggingImageIndex >= 0}}"
+        data-tools-version="{{imageOrderVersion}}" data-recovery="{{draftRecoveryVersion}}"
+        bindtap="onTogglePhotoTools">{{photoToolsOpen ? '完成整理' : '整理照片'}}</button>
+    </view>
+    <view class="grid {{images.length === 1 && !editing ? 'grid--single' : ''}}"
+      bindtouchmove="onImageTouchMove" bindtouchend="onImageTouchEnd" bindtouchcancel="onImageTouchEnd">
+      <view
+        class="grid__cell {{draggingImageIndex === index ? 'is-dragging' : ''}}"
+        wx:for="{{images}}"
+        wx:key="*this"
+        wx:for-item="src"
+        wx:for-index="index"
+      >
+        <image src="{{src}}" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" data-index="{{index}}" data-src="{{src}}"
+          aria-role="button" aria-label="{{(previewingImageIndex === index ? '正在打开第 ' : '预览第 ') + (index + 1) + ' 张照片' + (images.length > 1 && index === 0 ? '，封面' : '')}}"
+          bindtap="onPreviewDraftImage" bindtouchstart="onImageTouchStart" bindlongpress="onLongPressImage"></image>
+        <view class="grid__badge {{images.length === 2 && index === 0 ? 'grid__badge--current-cover' : ''}} {{imageOrderIndex === index ? 'grid__badge--order-source' : ''}}"
+          wx:if="{{(images.length > 1 && (index === 0 || images.length === 2 || photoToolsOpen)) || previewBody.isGif(src)}}" aria-hidden="{{true}}">
+          <text wx:if="{{images.length > 1 && (index === 0 || images.length === 2 || photoToolsOpen)}}" class="grid__photo-position">{{index === 0 ? '封面' : '第 ' + (index + 1) + ' 张'}}</text>
+          <text wx:if="{{previewBody.isGif(src)}}">动图</text>
+        </view>
+        <view class="grid__preview-status" wx:if="{{previewingImageIndex === index}}" aria-hidden="{{true}}">正在打开…</view>
+        <block wx:if="{{!pendingResult && !existingMomentId}}">
+          <view wx:if="{{!draftPreviewOpen && (images.length < 3 || photoToolsOpen)}}" class="grid__remove" data-index="{{index}}" data-src="{{src}}" aria-role="button"
+            data-tools-version="{{images.length >= 3 ? imageOrderVersion : undefined}}" data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}"
+            aria-label="删除第 {{index + 1}} 张照片" catchtap="onRemoveImage">
+            <view class="grid__remove-icon" aria-hidden="{{true}}"><ui-icon name="close" size="20" color="white" /></view>
+          </view>
+          <button wx:if="{{images.length === 2 && index === 1}}" class="grid__cover-action" hover-class="u-press"
+            disabled="{{posting || draftExitNavigating || draggingImageIndex >= 0}}" data-index="{{index}}" data-src="{{src}}"
+            aria-label="将第 {{index + 1}} 张照片设为封面" catchtap="onSetImageCover">设为封面</button>
+          <view class="grid__order" wx:elif="{{images.length >= 3 && photoToolsOpen && !draftPreviewOpen}}">
+            <view wx:if="{{index > 0}}" class="grid__order-action" data-index="{{index}}" data-src="{{src}}" data-step="-1"
+              data-tools-version="{{imageOrderVersion}}" data-recovery="{{draftRecoveryVersion}}"
+              data-neighbor="{{images[index - 1]}}" aria-role="button" aria-label="前移第 {{index + 1}} 张照片"
+              catchtap="onStepImage"><text class="grid__order-label">前移</text></view>
+            <view wx:if="{{index < images.length - 1}}" class="grid__order-action" data-index="{{index}}" data-src="{{src}}" data-step="1"
+              data-tools-version="{{imageOrderVersion}}" data-recovery="{{draftRecoveryVersion}}" data-neighbor="{{images[index + 1]}}"
+              aria-role="button" aria-label="后移第 {{index + 1}} 张照片" catchtap="onStepImage"><text class="grid__order-label">后移</text></view>
+          </view>
+        </block>
+      </view>
+      <button wx:if="{{editing && !pendingResult && !existingMomentId && !publishDeleted}}"
+        class="grid__cell grid__cell--add" hover-class="u-press" disabled="{{posting || mediaPickerPending || draftExitNavigating}}" bindtap="onAppendPhotos">
+        <ui-icon class="grid__add-icon" name="plus" size="34" color="muted" aria-hidden="{{true}}" />
+        <text class="grid__cell__hint">追加照片</text>
+      </button>
+    </view>
+    <text wx:if="{{images.length >= 2 && !pendingResult && !existingMomentId && !draftPreviewOpen}}" class="grid-sort-hint">{{images.length >= 3 && !photoToolsOpen ? '长按拖动调顺序，首张为封面 · 点「整理照片」可删图' : '长按拖动调顺序，首张为封面'}}</text>
+    <button wx:if="{{!draftPreviewOpen && failedPhotoPreview && images[failedPhotoPreview.index] === failedPhotoPreview.src}}"
+      class="btn-action btn-action--ghost compose-photo-grid__retry" hover-class="u-press"
+      disabled="{{posting || draftExitNavigating || draggingImageIndex >= 0}}"
+      data-index="{{failedPhotoPreview.index}}" data-src="{{failedPhotoPreview.src}}"
+      data-attempt="{{failedPhotoPreview.attempt}}" bindtap="onPreviewDraftImage">重试预览第 {{failedPhotoPreview.index + 1}} 张照片</button>
+    <view wx:if="{{photoToolsOpen && images.length >= 3 && !pendingResult && !existingMomentId && !draftPreviewOpen}}" class="compose-photo-tools">
+      <view wx:if="{{images.length >= 4}}" class="compose-cover-options">
+        <text class="compose-cover-options__label">{{imageOrderIndex < 0 ? '移动照片 · 保留封面' : '将第 ' + (imageOrderIndex + 1) + ' 张移到第几位？'}}</text>
+        <block wx:for="{{images}}" wx:for-item="src" wx:key="*this">
+          <button wx:if="{{index > 0 && (imageOrderIndex >= 0 || index >= 3 || index <= images.length - 3)}}"
+            class="btn-action btn-action--ghost compose-cover-options__item" hover-class="u-press"
+            disabled="{{posting || draftExitNavigating || draggingImageIndex >= 0 || mediaPickerPending}}"
+            data-index="{{index}}" data-src="{{src}}" data-version="{{imageOrderVersion}}"
+            data-tools-version="{{imageOrderVersion}}" data-recovery="{{draftRecoveryVersion}}" catchtap="onTapImageOrder"
+            aria-label="{{imageOrderIndex < 0 ? '移动第 ' + (index + 1) + ' 张照片' : imageOrderIndex === index ? '取消移动第 ' + (index + 1) + ' 张照片' : '移到第 ' + (index + 1) + ' 位'}}">{{imageOrderIndex === index ? '取消' : '第 ' + (index + 1) + (imageOrderIndex < 0 ? ' 张' : ' 位')}}</button>
+        </block>
+      </view>
+      <view class="compose-cover-options">
+        <text class="compose-cover-options__label">设为封面</text>
+        <button wx:for="{{images}}" wx:for-item="src" wx:key="*this" wx:if="{{index > 0}}"
+          class="btn-action btn-action--ghost compose-cover-options__item" hover-class="u-press"
+          disabled="{{posting || draftExitNavigating || draggingImageIndex >= 0}}" data-index="{{index}}" data-src="{{src}}"
+          data-tools-version="{{imageOrderVersion}}" data-recovery="{{draftRecoveryVersion}}"
+          aria-label="将第 {{index + 1}} 张照片设为封面" catchtap="onSetImageCover">第 {{index + 1}} 张</button>
+      </view>
+      <button wx:if="{{!editing}}" class="compose-photo-grid__clear" hover-class="u-press"
+        disabled="{{posting || draftExitNavigating || mediaPickerPending || draggingImageIndex >= 0}}"
+        data-count="{{images.length}}" data-version="{{imageOrderVersion}}" data-preview="{{draftPreviewRevision}}"
+        data-tools-version="{{imageOrderVersion}}" data-recovery="{{draftRecoveryVersion}}"
+        bindtap="onRemoveAllDraftImages">移除全部照片</button>
     </view>
   </view>
 
-  <view class="grid" wx:if="{{images.length > 0}}">
-    <view
-      class="grid__cell {{draggingImageIndex === index ? 'is-dragging' : ''}}"
-      wx:for="{{images}}"
-      wx:key="*this"
-      wx:for-item="src"
-      wx:for-index="index"
-      data-index="{{index}}"
-      catchtouchmove="onImageTouchMove"
-      catchtouchend="onImageTouchEnd"
-      catchtouchcancel="onImageTouchEnd"
-      bindlongpress="onLongPressImage"
-    >
-      <image src="{{src}}" mode="aspectFill" lazy-load="true"></image>
-      <view class="grid__badge" wx:if="{{src.indexOf('.gif') !== -1 || src.indexOf('.GIF') !== -1}}">动图</view>
-      <view wx:if="{{!editing && !pendingResult}}" class="grid__remove" data-index="{{index}}" catchtap="onRemoveImage">×</view>
+  <view class="media-bar {{editing ? 'media-bar--editing' : video ? 'media-bar--video' : recording ? 'media-bar--recording' : ''}}" wx:if="{{!editingLegacyVideos && !pendingResult && !existingMomentId && !publishDeleted}}">
+    <button wx:if="{{!editing}}" class="media-bar__btn" hover-class="u-press" aria-label="添加照片或视频，从相册或相机选择"
+      disabled="{{!!(draftExitNavigating || posting || recording || recordPending || mediaPickerPending)}}" bindtap="onPickAlbum">
+      <ui-icon name="photo" size="30" color="accent" /><text>照片/视频</text>
+    </button>
+    <button wx:if="{{!editing}}" class="media-bar__btn" hover-class="u-press"
+      disabled="{{!!(draftExitNavigating || posting || recording || recordPending || mediaPickerPending)}}" bindtap="onPickLivePhoto">
+      <ui-icon name="live" size="30" color="accent" /><text>加实况</text>
+    </button>
+    <button wx:if="{{editing || video}}" class="media-bar__btn" hover-class="u-press"
+      aria-label="{{video ? '更换视频' : '添加视频'}}" disabled="{{!!(draftExitNavigating || posting || recording || recordPending || mediaPickerPending)}}" bindtap="onPickVideo">
+      <ui-icon name="video" size="30" color="accent" /><text>{{video ? '更换视频' : '添加视频'}}</text>
+    </button>
+    <button wx:if="{{!editing}}" class="media-bar__btn {{recording ? 'is-recording' : ''}}" hover-class="u-press"
+      disabled="{{!!(draftExitNavigating || recordPending || (!recording && (posting || mediaPickerPending || locationOpening || locationPicking)))}}"
+      bindtap="onToggleRecord">
+      <ui-icon name="mic" size="30" color="accent" /><text>{{recordPending ? (recording ? '正在结束录音' : '正在准备录音') : recording ? '结束录音 · ' + recordSec + ' 秒' : voice ? '重录语音' : '录语音'}}</text>
+    </button>
+  </view>
+  <voice-wave wx:if="{{recording && !recordSystemInterrupted}}" class="recording-wave" recording="{{true}}" elapsed="{{recordSec}}" duration="{{600}}"
+    label="正在录音…" disabled="{{draftExitNavigating || recordPending}}" bind:toggle="onToggleRecord" />
+  <text class="media-hint" wx:if="{{!pendingResult && !existingMomentId && !publishDeleted && mediaRemaining <= 2}}">{{mediaQuotaChecking ? '正在检查媒体名额…' : (mediaRemaining ? '还可添加 ' + mediaRemaining + ' 个媒体文件' : '媒体数量已达上限')}}</text>
+
+  <view id="compose-draft-live" class="live-list" wx:if="{{livePhotos.length > 0}}">
+    <view class="live-list__item card-soft" wx:for="{{livePhotos}}" wx:key="id">
+      <view class="live-list__frame">
+        <live-photo class="compose-live-player" data-index="{{index}}" bind:playbackstart="onLivePlaybackStart"
+          cover="{{item.cover}}" video="{{item.video}}" duration="{{item.duration}}" />
+      </view>
+      <button wx:if="{{editing}}" class="attachment-action" hover-class="u-press" disabled="{{posting || draftExitNavigating}}"
+        data-index="{{index}}" data-attachment-id="{{item.id}}" data-attachment-revision="{{attachmentEditRevision}}"
+        bindtap="onRemoveEditLivePhoto"><ui-icon name="trash" size="26" color="muted" /><text>移除第 {{index + 1}} 张实况</text></button>
+      <view wx:elif="{{!pendingResult && !draftPreviewOpen}}" class="live-list__remove attachment-action" hover-class="u-press" data-id="{{item.id}}"
+        data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" aria-role="button" bindtap="onRemoveLivePhoto"><ui-icon name="trash" size="26" color="muted" /><text>删除实况</text></view>
     </view>
-    <view wx:if="{{!editing && !pendingResult && mediaRemaining > 0}}" class="grid__cell grid__cell--add" bindtap="onPickAlbum">
-      <text class="grid__add-icon">+</text>
-      <text class="grid__cell__hint">{{images.length}} 张 · 继续加</text>
+  </view>
+
+  <view id="compose-draft-video" class="video-list" wx:if="{{editingLegacyVideos && editVideos.length}}">
+    <view class="video-box card-soft" wx:for="{{editVideos}}" wx:key="*this">
+      <text class="video-box__label">视频 {{index + 1}} / {{editVideos.length}}</text>
+      <video id="compose-video-player-{{index}}" class="video-box__player" src="{{item}}"
+        poster="{{index === 0 ? videoCover : ''}}" controls show-center-play-btn bindplay="onVideoPlay"></video>
+      <button class="attachment-action" hover-class="u-press" disabled="{{posting || draftExitNavigating}}"
+        data-index="{{index}}" data-attachment-id="{{item}}" data-attachment-revision="{{attachmentEditRevision}}"
+        bindtap="onRemoveEditVideo"><ui-icon name="trash" size="26" color="muted" /><text>移除第 {{index + 1}} 段视频</text></button>
+    </view>
+  </view>
+  <view id="compose-draft-video" class="video-box card-soft" wx:elif="{{video && !editingLegacyVideos}}">
+    <video id="compose-video-player" class="video-box__player" src="{{video}}" poster="{{videoCover}}"
+      controls show-center-play-btn bindplay="onVideoPlay"></video>
+    <view wx:if="{{!pendingResult && !existingMomentId && !draftPreviewOpen}}" class="video-box__remove attachment-action" hover-class="u-press" data-src="{{video}}"
+      data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" aria-role="button" bindtap="onRemoveVideo"><ui-icon name="trash" size="26" color="muted" /><text>删除视频</text></view>
+  </view>
+
+  <view id="compose-draft-voice" class="voice-list" wx:if="{{editing && editVoices.length}}">
+    <view wx:for="{{editVoices}}" wx:key="fileID" class="voice-box card-soft">
+      <view class="voice-preview">
+        <voice-wave aria-hidden="true" label="{{'录音 ' + (index + 1)}}" duration="{{item.duration}}"
+          loading="{{voicePreviewIndex === index && voiceLoading}}" playing="{{voicePreviewIndex === index && voicePlaying}}"
+          elapsed="{{voicePreviewIndex === index ? voicePreviewElapsed : 0}}" />
+        <button class="voice-preview__control" hover-class="u-press" disabled="{{posting || draftExitNavigating}}"
+          aria-label="{{(voicePreviewIndex === index && voiceLoading ? '取消加载' : voicePreviewIndex === index && voicePlaying ? '暂停' : '试听') + '第 ' + (index + 1) + ' 段录音，' + item.duration + ' 秒'}}"
+          data-voice-index="{{index}}" data-attachment-id="{{item.fileID}}" data-attachment-revision="{{attachmentEditRevision}}"
+          bindtap="onToggleVoicePreview" />
+      </view>
+      <button class="attachment-action" hover-class="u-press" disabled="{{posting || draftExitNavigating}}"
+        data-index="{{index}}" data-attachment-id="{{item.fileID}}" data-attachment-revision="{{attachmentEditRevision}}"
+        bindtap="onRemoveEditVoice"><ui-icon name="trash" size="26" color="muted" /><text>移除第 {{index + 1}} 段录音</text></button>
+    </view>
+  </view>
+  <view id="compose-draft-voice" class="voice-box card-soft" wx:elif="{{voice && !editing}}">
+    <view class="voice-preview">
+      <voice-wave aria-hidden="true" label="{{voiceCandidate ? '原录音' : '语音'}}" duration="{{voice.duration}}"
+        loading="{{voicePreviewSource === 'original' && voiceLoading}}" playing="{{voicePreviewSource === 'original' && voicePlaying}}"
+        elapsed="{{voicePreviewSource === 'original' ? voicePreviewElapsed : 0}}" />
+      <button class="voice-preview__control" hover-class="u-press"
+        aria-label="{{voicePreviewSource === 'original' && voiceLoading ? '加载中…' : voicePreviewSource === 'original' && voicePlaying ? '暂停' : voiceCandidate ? '试听原录音' : '试听'}}"
+        bindtap="onToggleVoicePreview" />
+    </view>
+    <view wx:if="{{!editing && !pendingResult && !existingMomentId && !voiceCandidate && !recording && !recordPending && !draftPreviewOpen}}"
+      class="voice-box__remove attachment-action" hover-class="u-press" data-path="{{voice.path}}" data-preview="{{draftPreviewRevision}}"
+      data-recovery="{{draftRecoveryVersion}}" aria-role="button" bindtap="onRemoveVoice"><ui-icon name="trash" size="26" color="muted" /><text>删除</text></view>
+  </view>
+
+  <view class="voice-box card-soft" wx:if="{{voiceCandidate}}">
+    <view class="voice-preview">
+      <voice-wave aria-hidden="true" label="新录音" duration="{{voiceCandidate.duration}}"
+        loading="{{voicePreviewSource === 'candidate' && voiceLoading}}" playing="{{voicePreviewSource === 'candidate' && voicePlaying}}"
+        elapsed="{{voicePreviewSource === 'candidate' ? voicePreviewElapsed : 0}}" />
+      <button class="voice-preview__control" hover-class="u-press" data-source="candidate"
+        aria-label="{{voicePreviewSource === 'candidate' && voiceLoading ? '加载中…' : voicePreviewSource === 'candidate' && voicePlaying ? '暂停' : '试听新录音'}}"
+        bindtap="onToggleVoicePreview" />
+    </view>
+    <view class="actions">
+      <view class="btn-action" aria-role="button" bindtap="onConfirmVoiceCandidate">{{voice ? '替换原录音' : '保留新录音'}}</view>
+      <view class="btn-action btn-action--ghost" aria-role="button" bindtap="onDiscardVoiceCandidate">{{voice ? '保留原录音' : '丢弃新录音'}}</view>
     </view>
   </view>
 
-  <view class="video-box card-soft" wx:if="{{video}}">
-    <video class="video-box__player" src="{{video}}" poster="{{videoCover}}" controls show-center-play-btn></video>
-    <view wx:if="{{!editing && !pendingResult}}" class="video-box__remove" bindtap="onRemoveVideo">删除视频</view>
+  <view wx:if="{{existingMomentId}}" class="media-hint">
+    <text>回忆已发布，草稿中还有修正内容。</text>
+    <view wx:if="{{correctionMediaPending}}">草稿附件保留在此，可带到新稿继续编辑，也可确认舍弃。</view>
+    <text class="{{openingPublishReceipt ? '' : 'accent'}}" aria-role="button" aria-disabled="{{openingPublishReceipt}}"
+      data-recovery="{{draftRecoveryVersion}}" bindtap="onDiscardPublishCorrection"> 舍弃草稿</text>
   </view>
-
-  <view class="voice-box card-soft" wx:if="{{voice}}">
-    <view class="voice-box__wave" bindtap="onToggleVoicePreview">{{voiceLoading ? '加载中…' : voicePlaying ? '暂停' : '试听'}}</view>
-    <text class="voice-box__dur">{{voice.duration}} 秒语音</text>
-    <view wx:if="{{!editing && !pendingResult}}" class="voice-box__remove" bindtap="onRemoveVoice">删除</view>
+  <view wx:elif="{{publishDeleted}}" class="media-hint">这条回忆已删除。可以用本机草稿开始新稿。</view>
+  <view wx:elif="{{pendingResult && !posting}}" class="media-hint">保存结果待确认</view>
+  <view wx:elif="{{publishCorrection && !pendingResult && !posting}}" class="media-hint">再次保存会先确认发布结果</view>
+  <view wx:if="{{missingDraftMedia}}" class="media-hint">
+    <text>{{pendingResult || existingMomentId ? '部分草稿媒体已失效' : '部分草稿媒体已失效，可重选或跳过'}}</text>
+    <view wx:if="{{missingAttachments.photo || missingAttachments.live || missingAttachments.video || missingAttachments.voice}}">
+      <view wx:if="{{missingAttachments.photo}}">缺 {{missingAttachments.photo}} 张照片</view>
+      <view wx:if="{{missingAttachments.live}}">缺 {{missingAttachments.live}} 张实况</view>
+      <view wx:if="{{missingAttachments.video}}">缺 {{missingAttachments.video}} 段视频附件</view>
+      <view wx:if="{{missingAttachments.voice}}">缺 {{missingAttachments.voice}} 段语音</view>
+      <view wx:if="{{!pendingResult && !existingMomentId && !publishDeleted}}" class="actions">
+        <button wx:if="{{missingAttachments.photo && mediaRemaining > 0}}" class="btn-action btn-action--ghost" disabled="{{posting || mediaPickerPending || draftExitNavigating}}" bindtap="onReplaceMissingPhotos">补选照片</button>
+        <button wx:if="{{missingAttachments.photo && photosForRepair.length}}" class="btn-action btn-action--ghost"
+          disabled="{{posting || mediaPickerPending || draftExitNavigating}}" data-recovery="{{draftRecoveryVersion}}"
+          bindtap="onUseAddedPhotosForRepair">用新添加的照片补齐</button>
+        <button wx:if="{{missingAttachments.live && !editing}}" class="btn-action btn-action--ghost" disabled="{{posting || mediaPickerPending || draftExitNavigating}}" bindtap="onPickLivePhoto">补选实况</button>
+        <button wx:if="{{missingAttachments.video}}" class="btn-action btn-action--ghost" disabled="{{posting || mediaPickerPending || draftExitNavigating}}" bindtap="onPickVideo">补选视频</button>
+        <button wx:if="{{missingAttachments.voice && !editing}}" class="btn-action btn-action--ghost" disabled="{{posting || recordPending || draftExitNavigating || (!recording && (locationOpening || locationPicking))}}" bindtap="onToggleRecord">补录语音</button>
+      </view>
+    </view>
+    <text wx:if="{{!pendingResult && !existingMomentId}}" class="accent" aria-role="button" bindtap="onSkipMissingDraftMedia">跳过失效媒体</text>
   </view>
-
-  <view class="tags card-soft">
+  <view wx:if="{{draftSaveStatus === 'failed'}}" class="media-hint">草稿未能保存</view>
+  <view wx:elif="{{!posting && !pendingResult && videoCoverMissing}}" class="media-hint">
+    <text>视频封面未保存，可重新选择视频</text>
+    <text wx:if="{{draftSaveStatus === 'temporary-media'}}">。部分媒体未保存到本机</text>
+  </view>
+  <view wx:elif="{{!posting && !pendingResult && !missingDraftMedia && draftSaveStatus === 'saved'}}" class="media-hint">草稿已保存到本机</view>
+  <view wx:elif="{{!posting && draftSaveStatus === 'temporary-media'}}" class="media-hint">部分媒体未保存到本机</view>
+  <block wx:if="{{!posting && !pendingResult && !existingMomentId && !publishDeleted}}">
+    <view wx:if="{{draftSaveStatus === 'saving'}}" class="media-hint">正在保存草稿到本机…</view>
+    <button wx:elif="{{draftSaveStatus === 'retrying'}}" class="btn-action btn-action--ghost compose-draft-retry"
+      disabled="{{true}}">正在保存草稿到本机…</button>
+    <button wx:elif="{{draftSaveStatus === 'failed' || draftSaveStatus === 'temporary-media'}}"
+      class="btn-action btn-action--ghost compose-draft-retry" disabled="{{draftExitNavigating}}"
+      hover-class="u-press" bindtap="onRetryDraftSave">重试保存草稿</button>
+  </block>
+  <text wx:if="{{momentDateError && pendingResult}}" class="media-hint">{{momentDateError}}</text>
+  <view id="compose-tags" class="tags">
     <text class="tags__label">标签</text>
     <view class="tags__row">
-      <view
+      <button
         wx:for="{{tagList}}"
         wx:key="key"
         class="tag-chip {{tagSelected === item.key ? 'is-on' : ''}}"
         data-key="{{item.key}}"
-        bindtap="onPickTag">{{item.label}}</view>
+        aria-label="{{tagSelected === item.key ? item.label + '，已选' : item.label}}"
+        disabled="{{draftExitNavigating || posting || pendingResult || !!existingMomentId}}"
+        hover-class="u-press"
+        bindtap="onPickTag">
+        <ui-icon wx:if="{{tagSelected === item.key}}" name="check" size="22" color="accent" />
+        <text>{{item.label}}</text>
+      </button>
     </view>
   </view>
 
-  <view class="meta card-soft">
-    <picker mode="date" disabled="{{pendingResult}}" value="{{momentDate}}" start="{{minMomentDate}}" end="{{maxMomentDate}}" bindchange="onPickMomentDate">
-      <view class="meta__row">
-        <text class="meta__label">回忆日期</text>
-        <text class="meta__val accent">{{momentDateLabel}} →</text>
+  </block>
+  <view class="compose-footer {{textareaFocused || draggingImageIndex >= 0 ? '' : 'compose-footer--sticky'}}">
+    <block wx:if="{{!(draftPreviewOpen && canPost && !pendingResult && !publishCorrection && !existingMomentId && !publishDeleted && !editConflict &&
+      !uploadFailure && !missingDraftMedia && !momentDateError && !posting && !draftExitNavigating && !recording && !recordPending &&
+      !locationPicking && !mediaPickerPending && !voiceCandidate && !textareaFocused && draggingImageIndex < 0)}}">
+      <text class="compose-footer__hint compose-footer__hint--error" wx:if="{{uploadFailure && !posting}}">{{uploadFailure}}</text>
+      <view class="compose-footer__hint compose-footer__notice card-soft" wx:if="{{editConflict}}">回忆已在别处修改。请先核对草稿，再保存。</view>
+      <view wx:if="{{momentDateError && !pendingResult}}" class="compose-footer__action" aria-role="button"
+        hover-class="u-press" bindtap="onUseAllowedMomentDate">
+        <text class="compose-footer__hint">{{momentDateError}}</text>
+        <text wx:if="{{minMomentDate <= maxMomentDate}}">使用 {{momentDate < minMomentDate ? minMomentDate : maxMomentDate}}</text>
+        <text wx:else>当前没有可选日期</text>
       </view>
-    </picker>
-    <view class="meta__row" bindtap="onPickLocation">
-      <text class="meta__label">地点</text>
-      <text class="meta__val">{{location ? location : '选择地点'}}</text>
-    </view>
-    <view class="meta__row" wx:if="{{location}}">
-      <text class="meta__label"></text>
-      <text class="meta__clear" bindtap="onClearLocation">清除</text>
-    </view>
-    <view class="meta__row">
-      <text class="meta__label">记录人</text>
-      <text class="meta__val">我</text>
-    </view>
-  </view>
-
-  <view class="actions">
-    <view class="btn-action btn-action--ghost" hover-class="u-press" bindtap="onCancel">取消</view>
-    <view wx:if="{{existingMomentId}}" class="btn-action" hover-class="u-press" bindtap="onViewPublishedMoment">查看已发布回忆</view>
-    <view wx:else class="btn-action {{(canPost || pendingResult) && !posting ? '' : 'is-disabled'}}" hover-class="u-press" bindtap="onSubmit">
-      {{posting ? '保存中…' : pendingResult ? '重试确认' : '保存'}}
-    </view>
+      <text wx:if="{{locationPicking}}" class="compose-footer__hint">等待地点选择返回…</text>
+      <view class="actions compose-footer__controls">
+        <view class="compose-footer__secondary-actions">
+          <button wx:if="{{!draftPreviewOpen && canPost && !pendingResult && !publishCorrection && !existingMomentId && !publishDeleted && !editConflict &&
+              !uploadFailure && !missingDraftMedia && !momentDateError && !posting && !draftExitNavigating && !recording && !recordPending &&
+              !locationPicking && !mediaPickerPending && !voiceCandidate && draggingImageIndex < 0}}"
+            class="compose-footer__secondary compose-draft-preview__button" hover-class="u-press"
+            data-recovery="{{draftRecoveryVersion}}" bindtap="onOpenDraftPreview"><ui-icon name="book" size="26" color="accent" /><text>{{draftPreviewResumeTop && hasTrimmedContent ? '继续核对正文' : '预览成稿'}}</text></button>
+          <button wx:if="{{!draftPreviewOpen &&
+              (editing || hasContent || images.length || livePhotos.length || video || voice || voiceCandidate || locationFull ||
+              tagSelected || momentDateLabel !== '今天' || draftSaveStatus || missingDraftMedia || pendingResult || existingMomentId)}}"
+            class="compose-footer__secondary compose-exit" hover-class="u-press"
+            disabled="{{openingPublishReceipt || draftExitNavigating || posting || recording || recordPending || locationPicking || (fromFootprint && locationOpening)}}"
+            data-recovery="{{draftRecoveryVersion}}" bindtap="onDraftExitOptions">离开</button>
+        </view>
+        <block wx:if="{{existingMomentId}}">
+          <button class="btn-action compose-footer__receipt" disabled="{{openingPublishReceipt || posting}}"
+            hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onApplyPublishCorrection">修正已发布回忆</button>
+          <view wx:if="{{correctionMediaPending}}" class="btn-action btn-action--ghost {{openingPublishReceipt ? 'is-disabled' : ''}}"
+            aria-role="button" aria-disabled="{{openingPublishReceipt}}" hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onStartFromPublishDraft">用草稿开始新稿</view>
+          <button class="btn-action btn-action--ghost compose-footer__receipt" disabled="{{openingPublishReceipt || posting}}"
+            hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onViewPublishedMoment">查看已发布回忆</button>
+        </block>
+        <view wx:elif="{{publishDeleted}}" class="btn-action" aria-role="button" hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onStartFromPublishDraft">用草稿开始新稿</view>
+        <button wx:else class="btn-action compose-footer__submit"
+          disabled="{{!!(draftExitNavigating || posting || recording || recordPending || locationOpening || locationPicking || mediaPickerPending || voiceCandidate || (!pendingResult && !editConflict && (!canPost || (momentDateError && !publishCorrection))))}}"
+          hover-class="u-press" data-preview="{{draftPreviewRevision}}" bindtap="onSubmit">
+          {{posting ? '保存中…' : editConflict ? '核对草稿' : pendingResult ? '重试确认' : mediaPickerPending ? '等待相册或相机返回…' : capsuleEnabled ? '火漆封存' : '保存'}}
+        </button>
+      </view>
+      <view wx:if="{{publishResultNotFound && pendingResult && !posting}}" class="compose-footer__links">
+        <button class="btn-action btn-action--ghost" disabled="{{draftExitNavigating}}" data-recovery="{{draftRecoveryVersion}}"
+          hover-class="u-press" bindtap="onRetryOriginalPublish">重新确认发布</button>
+      </view>
+    </block>
   </view>
 
   </block>
 
   <view class="upload-mask" wx:if="{{posting}}">
     <view class="upload-panel card-soft">
-      <text class="upload-panel__title">正在保存</text>
-      <text class="upload-panel__hint">{{uploadHint || '请稍候'}}</text>
-      <view class="upload-bar">
-        <view class="upload-bar__fill" style="width: {{uploadProgress}}%;"></view>
-      </view>
-      <text class="upload-panel__pct">{{uploadProgress}}%</text>
-      <view wx:if="{{canCancelUpload}}" class="upload-panel__cancel" hover-class="u-press" bindtap="onCancelUpload">取消上传</view>
+      <text class="upload-panel__title">{{uploadHint === '正在确认保存结果…' ? '正在确认发布结果' : '正在保存'}}</text>
+      <text wx:if="{{!editing}}" class="upload-panel__hint">草稿日期 · {{momentDate}}</text>
+      <text wx:if="{{uploadHint !== '正在确认保存结果…'}}" class="upload-panel__hint">{{uploadHint || '请稍候'}}</text>
+      <block wx:if="{{uploadProgress >= 0}}">
+        <view class="upload-bar">
+          <view class="upload-bar__fill" style="width: {{uploadProgress}}%;"></view>
+        </view>
+        <text class="upload-panel__pct">{{uploadProgress}}%</text>
+      </block>
+      <text wx:if="{{cancelDelayed}}" class="upload-panel__hint">正在收尾处理，请稍候…草稿会保留。</text>
+      <view wx:if="{{canCancelUpload}}" class="upload-panel__cancel" aria-role="button" hover-class="u-press" bindtap="onCancelUpload" data-attempt="{{uploadAttempt}}">取消</view>
     </view>
   </view>
+
+  <bottom-sheet wx:if="{{!draftAccountChanged && !draftLoading && !editLoading && !editError && !draftReadFailed && !recapDraftMonth && !saved && !draftDiscarded &&
+      draftPreviewOpen && canPost && !pendingResult && !publishCorrection && !existingMomentId && !publishDeleted && !editConflict &&
+      !uploadFailure && !missingDraftMedia && !momentDateError && !posting && !draftExitNavigating && !recording && !recordPending &&
+      !locationPicking && !mediaPickerPending && !voiceCandidate && !textareaFocused && draggingImageIndex < 0}}"
+    visible="{{true}}" title="预览成稿" max-height="86vh"
+    data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" bind:close="onCloseDraftPreview">
+    <view class="compose-draft-preview card-soft">
+      <view class="compose-draft-preview__paper">
+        <view wx:if="{{images[0] || livePhotos[0].cover || videoCover}}" class="compose-draft-preview__cover">
+          <button wx:if="{{images.length > 1}}" class="compose-draft-preview__cover-action" hover-class="u-press"
+            data-picker="{{draftCoverPicker}}" data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}"
+            bindtap="onToggleDraftCoverPicker">{{draftCoverPicker ? '取消换封面' : '更换封面'}}</button>
+          <image wx:if="{{images[0]}}" class="compose-draft-preview__image" src="{{images[0]}}" mode="aspectFill" webp="{{true}}"
+            aria-role="button" aria-label="{{previewingImageIndex === 0 ? '正在打开封面照片' : '放大查看封面照片'}}"
+            data-index="{{0}}" data-src="{{images[0]}}" data-picker="{{draftCoverPicker}}" data-preview="{{draftPreviewRevision}}"
+            data-recovery="{{draftRecoveryVersion}}" bindtap="onPreviewDraftImage" />
+          <image wx:elif="{{livePhotos[0].cover || videoCover}}" class="compose-draft-preview__image"
+            src="{{livePhotos[0].cover || videoCover}}" mode="aspectFill" webp="{{true}}" aria-label="当前封面" />
+        </view>
+        <view wx:if="{{draftCoverPicker && images.length > 1}}" class="compose-draft-preview__cover-options">
+          <block wx:for="{{images}}" wx:key="*this">
+            <button wx:if="{{index > 0}}" class="compose-draft-preview__cover-option" hover-class="u-press"
+              aria-label="将第 {{index + 1}} 张照片设为封面" data-index="{{index}}" data-src="{{item}}"
+              data-picker="{{draftCoverPicker}}" data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" bindtap="onChooseDraftCover">
+              <image class="compose-draft-preview__image" src="{{item}}" mode="aspectFill" webp="{{true}}" />
+              <text>第 {{index + 1}} 张</text>
+            </button>
+          </block>
+        </view>
+        <block wx:else>
+          <scroll-view wx:if="{{hasTrimmedContent}}" class="compose-draft-preview__body {{previewBody.long(content) ? 'compose-draft-preview__body--long' : ''}}" scroll-y="{{true}}"
+            enhanced show-scrollbar="{{false}}" scroll-top="{{draftPreviewScrollTop}}" bindscroll="onDraftPreviewScroll"
+            data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" aria-label="成稿正文，可上下滑动">
+            <text>{{previewBody.trim(content)}}</text>
+          </scroll-view>
+          <view class="compose-draft-preview__summary">
+            <picker wx:if="{{minMomentDate < maxMomentDate}}" class="compose-draft-preview__date" mode="date"
+              aria-label="更改回忆日期，当前 {{momentDate}}" value="{{momentDate}}" start="{{minMomentDate}}" end="{{maxMomentDate}}"
+              data-area="preview" data-revision="{{datePickerRevision}}" data-recovery="{{draftRecoveryVersion}}"
+              bindchange="onPickMomentDate" bindcancel="onCancelMomentDate">
+              <text>{{momentDate}} ›</text>
+            </picker>
+            <text wx:else>{{momentDate}}</text>
+            <button class="compose-attachments__view compose-draft-preview__location" hover-class="u-press" aria-label="{{location ? '更改地点，当前 ' + location : '添加地点'}}"
+              data-attachment="location" data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" bindtap="onViewDraftAttachments">
+              <text>{{locationFull ? (locationFull.name || locationFull.address || '已选地点') : (location || '添个地点')}} ›</text>
+              <text wx:if="{{locationFull.name && locationFull.address && locationFull.name !== locationFull.address}}" class="meta__address">{{locationFull.address}}</text>
+            </button>
+            <block wx:for="{{tagList}}" wx:key="key">
+              <text wx:if="{{tagSelected === item.key}}" class="compose-draft-preview__stamp">{{item.label}}</text>
+            </block>
+          </view>
+          <block wx:if="{{images.length > 1}}">
+            <scroll-view class="compose-draft-preview__photos" scroll-x="{{true}}" enhanced show-scrollbar="{{false}}" aria-label="封面之后的照片">
+              <block wx:for="{{images}}" wx:key="*this">
+                <image wx:if="{{index > 0}}" class="compose-draft-preview__image" src="{{item}}" mode="aspectFill" webp="{{true}}"
+                  aria-role="button" aria-label="{{(previewingImageIndex === index ? '正在打开第 ' : '放大查看第 ') + (index + 1) + ' 张照片'}}"
+                  data-index="{{index}}" data-src="{{item}}" data-picker="{{draftCoverPicker}}" data-preview="{{draftPreviewRevision}}"
+                  data-recovery="{{draftRecoveryVersion}}" bindtap="onPreviewDraftImage" />
+              </block>
+            </scroll-view>
+          </block>
+          <view wx:if="{{images.length || livePhotos.length || video || voice}}" class="compose-draft-preview__checks">
+            <button wx:if="{{images.length}}" class="compose-attachments__view" hover-class="u-press"
+              data-attachment="photos" data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" bindtap="onViewDraftAttachments">{{images.length}} 张照片 ›</button>
+            <button wx:if="{{livePhotos.length}}" class="compose-attachments__view" hover-class="u-press"
+              data-attachment="live" data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" bindtap="onViewDraftAttachments">{{livePhotos.length}} 张实况 ›</button>
+            <button wx:if="{{video}}" class="compose-attachments__view" hover-class="u-press"
+              data-attachment="video" data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" bindtap="onViewDraftAttachments">{{editingLegacyVideos ? editVideos.length : 1}} 段视频 ›</button>
+            <button wx:if="{{voice}}" class="compose-attachments__view" hover-class="u-press"
+              data-attachment="voice" data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" bindtap="onViewDraftAttachments">{{editing ? editVoices.length + ' 段录音' : '语音'}} · {{editing ? editVoiceTotalSeconds : voice.duration}} 秒 ›</button>
+          </view>
+        </block>
+      </view>
+      <button wx:if="{{failedPhotoPreview && images[failedPhotoPreview.index] === failedPhotoPreview.src}}"
+        class="btn-action btn-action--ghost compose-draft-preview__button" hover-class="u-press"
+        data-index="{{failedPhotoPreview.index}}" data-src="{{failedPhotoPreview.src}}" data-attempt="{{failedPhotoPreview.attempt}}"
+        data-picker="{{draftCoverPicker}}" data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}"
+        bindtap="onPreviewDraftImage">重试预览第 {{failedPhotoPreview.index + 1}} 张照片</button>
+      <view class="actions compose-draft-preview__actions {{draftCoverPicker ? 'compose-draft-preview__actions--single' : ''}}">
+        <button class="btn-action btn-action--ghost compose-draft-preview__button" hover-class="u-press" data-edit="{{true}}"
+          data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" bindtap="onCloseDraftPreview">继续编辑</button>
+        <button wx:if="{{!draftCoverPicker}}" class="btn-action compose-draft-preview__button compose-draft-preview__publish"
+          disabled="{{locationOpening}}" hover-class="u-press" data-preview="{{draftPreviewRevision}}"
+          data-recovery="{{draftRecoveryVersion}}" data-date="{{datePickerRevision}}" data-cover="{{images[0] || ''}}"
+          bindtap="onSubmitDraftPreview">{{capsuleEnabled ? '火漆封存' : editing ? '保存修改' : '存下这一页'}}</button>
+      </view>
+    </view>
+  </bottom-sheet>
 
 </view>

@@ -19,9 +19,11 @@ async function playwright() {
   } catch { return null; }
 }
 async function appServer(t) {
-  const source = await readFile(new URL('../sync-engine.js', import.meta.url));
+  const modules = new Map(await Promise.all(['sync-engine.js', 'backup.js'].map(async name =>
+    [`/${name}`, await readFile(new URL(`../${name}`, import.meta.url))])));
   const server = createServer((request, response) => {
-    if (request.url === '/sync-engine.js') {
+    const source = modules.get(request.url);
+    if (source) {
       response.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' });
       response.end(source);
     } else {
