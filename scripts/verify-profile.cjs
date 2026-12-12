@@ -4,6 +4,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 
 const source = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../miniprogram/pages/profile/profile.ts'), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -76,6 +77,9 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
   let page
   let calendarTimer
   let refreshes = 0
+  let writeRevision = 0
+  let now = Date.now()
+  let pullStops = 0
   let verifiedSession
   let reuseFreshSession = false
   let nextSessionRead
@@ -123,8 +127,10 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
     if (useAvatarUrlCache && cachedUrls.has(file)) return Promise.resolve(cachedUrls.get(file))
     return new Promise(resolve => requests.push({ file, resolve }))
   }
+  const globalData = {}
   const modules = {
-    '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
+    '../../app': { getAppInstance: () => ({ globalData, waitBoot: async () => {} }) },
+    '../../services/cloud-api': { getHomeWriteRevision: () => writeRevision },
     '../../services/session': {
       getSession: () => session,
       getVerifiedReadySession: () => verifiedSession === session && session.status === 'ready' ? session : null,
@@ -226,8 +232,18 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
       },
     },
   })
+  const sheetTimers = new Map()
+  const sheetEvents = []
+  const sheetModule = loadCuratedSheet({
+    showLoading: () => sheetEvents.push('loading'), hideLoading: () => sheetEvents.push('hidden'),
+    showToast: ({ title }) => sheetEvents.push(title),
+  }, {
+    setTimeout(callback, delay) { sheetTimers.set(delay, callback); return delay },
+    clearTimeout(delay) { sheetTimers.delete(delay) },
+  })
   vm.runInNewContext(source, {
-    exports: {}, Error, require: id => modules[id], Page: value => { page = value },
+    exports: {}, Error, require: id => id === '../../utils/curated-sheet' ? sheetModule : modules[id], Page: value => { page = value },
+    Date: class extends Date { static now() { return now } },
     setTimeout: callback => { calendarTimer = callback; return callback },
     clearTimeout: timer => { if (timer === calendarTimer) calendarTimer = undefined },
     wx: {
@@ -241,6 +257,7 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
       },
       showToast: options => toastOptions.push({ ...options }),
       navigateTo: options => navigations.push(options),
+      stopPullDownRefresh: () => { pullStops++ },
       pageScrollTo: ({ selector, duration }) => pageScrolls.push([selector, duration]),
       previewImage: options => imagePreviews.push(options),
       getFileSystemManager: () => ({
@@ -255,14 +272,19 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
     Object.assign(page.data, patch)
   }
   return {
+    globalData, theme, sheetTimers, sheetEvents,
     page, requests, navigations, writes, cachedUrls, invalidated, modals, toastOptions, saves, uploads, avatarReleases,
     avatarSheets, avatarImages, avatarMedia, imagePreviews, pageScrolls, authorContexts,
     get toasts() { return toastOptions.map(({ title }) => title) },
     get refreshes() { return refreshes },
+    get pullStops() { return pullStops },
+    setWriteRevision: value => { writeRevision = value },
+    advanceTime: ms => { now += ms },
     sessionForces, avatarBatches,
     reuseSession: value => { reuseFreshSession = value },
     get calendarTimer() { return calendarTimer },
-    deferSessionRead() {
+    deferSessionRead({ expireCache = true } = {}) {
+      if (expireCache) now += 15_000
       assert.equal(nextSessionRead, undefined)
       let resolve, reject
       nextSessionRead = new Promise((yes, no) => { resolve = yes; reject = no })
@@ -310,6 +332,7 @@ async function verifyFreshProfileSessionAndAvatarBatch() {
   await first
   page.onHide()
   run.setServer(sessionFor({ ...paired, memberB: { ...memberB, avatarUrl: partnerAvatar }, usage: { momentCount: 12 } }))
+  run.setWriteRevision(1)
   const returned = page.onShow()
   assert.equal(page.data.youAvatarSrc, '/a.png')
   assert.equal(page.data.themAvatarSrc, '/partner.png')
@@ -495,13 +518,138 @@ async function verifyNativeAvatarFailure() {
   }
 }
 
-async function showProfile(run, load = () => run.page.onShow()) {
+async function showProfile(run, load = () => {
+  run.advanceTime(15_000)
+  return run.page.onShow()
+}) {
   const requestCount = run.requests.length
   const showing = load()
   await nextTurn()
   assert.equal(run.requests.length, requestCount + 1)
   run.requests[requestCount].resolve('/old-a.png')
   await showing
+}
+
+async function verifyProfileTabCache() {
+  const run = harness('', true)
+  const { page } = run
+  run.cachedUrls.set(memberA.avatarUrl, '/signed-avatar.png')
+  run.setServer(sessionFor(paired))
+  try {
+    await page.onShow()
+    assert.equal(page.data.profileConfirmation, 'confirmed')
+    const initial = run.refreshes
+    const initialAvatarReads = run.avatarBatches.length
+    page.onHide()
+    run.advanceTime(14_999)
+    const start = run.writes.length
+    await page.onShow()
+    assert.equal(run.refreshes, initial, '有效期内切 Tab 不发 bootstrap')
+    assert.equal(run.avatarBatches.length, initialAvatarReads, '有效期内切 Tab 不重新解析头像')
+    assert.equal(run.writes.slice(start).some(patch => patch.profileConfirmation === 'checking'), false, '切 Tab 不闪回连线状态')
+    assert.equal(page.data.profileConfirmation, 'confirmed')
+
+    page.onHide()
+    run.advanceTime(1)
+    await page.onShow()
+    assert.equal(run.refreshes, initial + 1, '缓存满 15 秒强制刷新')
+    assert.equal(run.sessionForces.at(-1), true)
+
+    page.onHide()
+    run.setWriteRevision(1)
+    await page.onShow()
+    assert.equal(run.refreshes, initial + 2, '其他页面完成写入后强制刷新')
+
+    page.onHide()
+    run.setWriteRevision(undefined)
+    const staleRead = run.deferSessionRead({ expireCache: false })
+    const returning = page.onShow()
+    await nextTurn()
+    run.setWriteRevision(2)
+    staleRead.resolve()
+    await returning
+    assert.equal(run.refreshes, initial + 3, '进行中的写入跳过缓存')
+    page.onHide()
+    await page.onShow()
+    assert.equal(run.refreshes, initial + 4, '写入期间读取的资料不能成为缓存')
+
+    await page.onPullDownRefresh()
+    assert.equal(run.refreshes, initial + 5, '有效缓存内主动下拉仍强制刷新')
+    assert.equal(run.sessionForces.at(-1), true)
+    assert.equal(run.pullStops, 1)
+
+    page.onHide()
+    run.switchSession(sessionFor(paired, 'B'))
+    run.switchSession(sessionFor(paired, 'A'))
+    await page.onShow()
+    assert.equal(run.refreshes, initial + 6, '账号往返即使显示范围相同也必须重新确认')
+  } finally {
+    page.onUnload()
+  }
+  console.log('资料页缓存专项通过（无连线闪烁、TTL 边界、待写入、跨页写入、下拉和会话往返）')
+}
+
+async function verifyPostcardIntent({ render, find }) {
+  const run = harness()
+  const { page, globalData } = run
+  run.switchSession(sessionFor(paired))
+  const title = '相伴第 520 天'
+  globalData.pendingProfilePostcard = { milestoneTitle: title }
+  const slow = run.deferSessionRead()
+  const entering = page.onShow()
+  await nextTurn()
+  assert.equal(globalData.pendingProfilePostcard, undefined)
+  assert.equal(page.data.postcardOpen, false, '缓存尚未确认时不提前打开')
+  slow.resolve()
+  await nextTurn()
+  const sheet = () => find(render(page.data), node => node.tag === 'wx-postcard-sheet')
+  assert.equal(sheet().attr.title, title)
+  assert.equal(sheet().attr.milestoneTitle, title)
+  assert.equal(sheet().attr.mode, 'couple')
+  page.onCuratedSheetReady({ detail: { attempt: page.data.sheetAttempt } })
+  page.onClosePostcard()
+  run.requests[0].resolve('/a.png')
+  await entering
+  page.onHide()
+  await page.onShow()
+  assert.equal(page.data.postcardOpen, false, '返回不重放已消费意图')
+  page.onHide()
+  globalData.pendingProfilePostcard = {}
+  await page.onShow()
+  assert.equal(sheet().attr.title, '双人纪念明信片')
+  assert.equal(run.refreshes, 1, '命中缓存可立即打开')
+  const oldAttempt = page.data.sheetAttempt
+  run.sheetTimers.get(250)()
+  run.sheetTimers.get(8000)()
+  assert.deepEqual(run.sheetEvents, ['loading', 'hidden', '加载失败，请重试'])
+  assert.equal(page.data.postcardOpen, false)
+  assert.equal(run.sheetTimers.size, 0)
+  page.onOpenPostcard()
+  page.onCuratedSheetReady({ detail: { attempt: oldAttempt } })
+  assert.equal(run.sheetTimers.size, 2, '迟到回执不撤销新一轮加载')
+  page.onCuratedSheetReady({ detail: { attempt: page.data.sheetAttempt } })
+  assert.equal(run.sheetTimers.size, 0)
+  assert.equal(page.data.postcardOpen, true)
+  page.onClosePostcard()
+  page.onHide()
+  globalData.pendingProfilePostcard = { milestoneTitle: title }
+  const stale = run.deferSessionRead()
+  const pending = page.onShow()
+  await nextTurn()
+  run.switchSession(sessionFor(paired, 'B'))
+  stale.resolve()
+  await nextTurn()
+  run.requests.at(-1).resolve('/a.png')
+  await pending
+  assert.equal(page.data.postcardOpen, false, '账号变化后丢弃旧题签')
+  page.onUnload()
+  const single = harness()
+  single.globalData.pendingProfilePostcard = { milestoneTitle: title }
+  await showProfile(single)
+  assert.equal(single.page.data.postcardOpen, false)
+  assert.equal(single.globalData.pendingProfilePostcard, undefined)
+  single.page.onUnload()
+  console.log('纪念卡直达通过（慢加载、一次消费、缓存、切账号和单人）')
 }
 
 async function verifyPostcardProfileReturn({ render, find }) {
@@ -516,6 +664,8 @@ async function verifyPostcardProfileReturn({ render, find }) {
   page.onOpenPostcard()
   const sheet = find(render(page.data), node => node.tag === 'wx-postcard-sheet' || node.tag === 'postcard-sheet')
   assert.ok(sheet, '打开双人明信片')
+  assert.equal(sheet.attr['bind:sheetready'], 'onCuratedSheetReady')
+  page.onCuratedSheetReady({ detail: { attempt: page.data.sheetAttempt } })
   assert.equal(sheet.attr.dateLabel, page.data.dateEnd)
   assert.equal(sheet.attr.youAvatar, memberA.avatarUrl)
   assert.equal(sheet.attr.themAvatar, partnerFile)
@@ -532,6 +682,7 @@ async function verifyPostcardProfileReturn({ render, find }) {
   page.onPostcardPreviewStart()
   page.onPostcardPreviewCancel()
   page.onHide()
+  run.advanceTime(15_000)
   const requestCount = run.requests.length
   const returning = page.onShow()
   await nextTurn()
@@ -547,7 +698,7 @@ async function verifyPostcardProfileReturn({ render, find }) {
 }
 
 async function verifyPostcardNativeFallback() {
-  const postcardSource = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../miniprogram/components/postcard-sheet/postcard-sheet.ts'), 'utf8'), {
+  const postcardSource = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../miniprogram/subpages/curated/components/postcard-sheet/postcard-sheet.ts'), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText
   const calls = []
@@ -591,17 +742,26 @@ async function verifyPostcardNativeFallback() {
       invalidateCachedUrl: source => { calls.push('invalidate'); assert.equal(source, fileID) },
     }
   } }
-  vm.runInNewContext(postcardSource + '\nObject.assign(exports, { loadCardPhoto, openAlbumSettings, cancelPreview, previews, wrap })', sandbox)
-  const { loadCardPhoto, openAlbumSettings, cancelPreview, previews, wrap } = sandbox.exports
-  const cellWidths = { measureText: value => ({ width: [...new Intl.Segmenter().segment(value)].length }) }
-  const wrapCells = (value, width, lines) => Array.from(wrap(cellWidths, value, width, lines))
+  const canvasText = {}
+  const typographySource = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../miniprogram/utils/canvas-text.ts'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText
+  vm.runInNewContext(typographySource, { exports: canvasText, require: sandbox.require })
+  vm.runInNewContext(postcardSource + '\nObject.assign(exports, { loadCardPhoto, openAlbumSettings, cancelPreview, previews })', {
+    ...sandbox, require: id => id.endsWith('/canvas-text') ? canvasText : sandbox.require(id),
+  })
+  const { loadCardPhoto, openAlbumSettings, cancelPreview, previews } = sandbox.exports
+  const cellWidth = value => [...new Intl.Segmenter().segment(value)].length
+  const wrapCells = (value, width, lines) => Array.from(canvasText.wrapText(cellWidth, value, width, lines))
   assert.deepEqual(wrapCells('半夜两点半的晚安语音。', 10, 2), ['半夜两点半的晚安语', '音。'])
   assert.deepEqual(wrapCells('甲👩‍❤️‍👩。', 2, 2), ['甲', '👩‍❤️‍👩。'])
-  assert.deepEqual(wrapCells('甲。', 1, 2), ['甲。'])
-  assert.deepEqual(wrapCells('甲乙。', 2, 1), ['甲乙。'])
+  // 共享排印严格限制行宽，不再允许末尾标点多占一个字格。
+  assert.deepEqual(wrapCells('甲。', 1, 2), ['…'], '只容一个字格时不能让标点独占下一行')
+  assert.deepEqual(wrapCells('甲乙。', 2, 1), ['甲…'])
   assert.deepEqual(wrapCells('甲乙。丙', 2, 1), ['甲…'])
-  assert.deepEqual(wrapCells('甲乙，。丙', 3, 2), ['甲乙，。', '丙'])
-  assert.deepEqual(wrapCells('甲乙\n丙丁。', 2, 2), ['甲乙', '丙丁。'])
+  assert.deepEqual(wrapCells('甲乙，。丙', 3, 3), ['甲', '乙，。', '丙'])
+  assert.deepEqual(wrapCells('甲乙，。丙', 3, 2), ['甲', '乙，…'])
+  assert.deepEqual(wrapCells('甲乙\n丙丁。', 2, 2), ['甲乙', '丙…'])
   assert.deepEqual(wrapCells('今天太开心了！！！！！！', 6, 1), ['今天太开心…'], '连续标点应在行宽内使用省略号截断')
   const mediaPreview = () => ({ aborted: false, cancelMedia: new Set() })
   const canvas = { createImage: () => ({ width: 10, height: 10, set src(value) { this.onload() } }) }
@@ -825,8 +985,31 @@ async function verifyAvatarSave() {
   assert.deepEqual(run.toasts, ['头像已更新'])
 }
 
-function compileProfileView() {
-  const profileDir = path.join(__dirname, '../miniprogram/pages/profile')
+function verifySharedViews() {
+  const tab = compileProfileView('custom-tab-bar/index')
+  const tabData = { tabs: [{}, {}, {}], menuOpen: true, hidden: false }
+  const menu = hasDraft => tab.render({ ...tabData, hasDraft })
+  const plus = tab.find(menu(false), node => tab.inClass(node, 'tab-bar__compose'))
+  assert.equal(plus.attr['bind:longpress'], 'onComposeLongPress')
+  assert.equal(plus.attr['bind:tap'], 'onComposeTap')
+  assert.equal(tab.find(menu(false), node => node.attr?.['data-action'] === 'resume'), undefined)
+  assert.equal(tab.find(menu(true), node => node.attr?.['data-action'] === 'resume').attr.bindtap, 'chooseCompose')
+  assert.equal(tab.find(menu(true), node => node.tag === 'wx-picker').attr.bindchange, 'chooseDate')
+  assert.equal(tab.find(tab.render({ ...tabData, hidden: true }), node => tab.inClass(node, 'quick-menu')), undefined)
+  const sheet = compileProfileView('components/bottom-sheet/bottom-sheet')
+  const panel = draggable => sheet.render({ visible: true, draggable, dragY: draggable ? 35 : 0 })
+  assert.equal(sheet.find(panel(false), node => node.attr?.catchtouchmove === 'onGripMove'), undefined)
+  assert.ok(sheet.inClass(sheet.find(panel(true), node => node.attr?.catchtouchmove === 'onGripMove'), 'sheet-handle'))
+  assert.match(sheet.find(panel(true), node => sheet.inClass(node, 'sheet-panel')).attr.style, /translateY\(35px\)/)
+  const empty = compileProfileView('components/empty-state/empty-state')
+  const compact = size => empty.find(empty.render({ size }), node => empty.inClass(node, 'empty-state--compact'))
+  assert.ok(compact('compact'))
+  assert.equal(compact('default'), undefined)
+}
+
+function compileProfileView(relative = 'pages/profile/profile') {
+  const profileDir = path.join(__dirname, '../miniprogram', path.dirname(relative))
+  const filename = `./${path.basename(relative)}.wxml`
   const devToolsCompiler = '/Applications/wechatwebdevtools.app/Contents/Resources/app.asar.unpacked/node_modules/wcc-exec/wcc'
   const bundledCompiler = { darwin: 'mac/wcc', linux: 'linux/wcc', win32: 'windows/wcc.exe' }[process.platform]
   const compiler = process.env.WXML_COMPILER || (process.platform === 'darwin' && fs.existsSync(devToolsCompiler) ?
@@ -835,8 +1018,8 @@ function compileProfileView() {
     fs.chmodSync(compiler, (fs.statSync(compiler).mode & 0o777) | 0o100)
   }
   const view = vm.createContext({ window: {}, console })
-  vm.runInContext(execFileSync(compiler, ['./profile.wxml'], { cwd: profileDir, encoding: 'utf8' }), view)
-  const render = view.$gwx('./profile.wxml')
+  vm.runInContext(execFileSync(compiler, [filename], { cwd: profileDir, encoding: 'utf8' }), view)
+  const render = view.$gwx(filename)
   const find = (node, predicate) => {
     if (!node || typeof node !== 'object') return undefined
     if (predicate(node)) return node
@@ -1775,14 +1958,26 @@ async function verifySettingsJump({ render, find, inClass }) {
 async function verifyThemeControl({ render, find, inClass }) {
   const run = harness('peach')
   const card = (root, id) => find(root, node => inClass(node, 'theme-option') && node.attr['data-theme'] === id)
+  const css = fs.readFileSync(path.join(__dirname, '../miniprogram/pages/profile/profile.wxss'), 'utf8')
+  assert.match(css, /\.theme-auto__switch::after\s*\{[^}]*background: var\(--c-surface\)/)
+  assert.match(css, /\.theme-auto__switch\s*\{[^}]*background: var\(--c-muted\)/)
+  assert.match(css, /\.theme-option__swatch\s*\{[^}]*width: 68rpx;[^}]*height: 82rpx;/)
+  assert.match(css, /@media \(max-width: 340px\)\s*\{\s*\.theme-option__hint \{ display: none; \}\s*\.theme-current-hint \{ display: inline;/)
+  for (const [days, digits] of [[1000, 'digits-four'], [12345, 'digits-five']]) {
+    const number = find(render({ ...run.page.data, hasProfile: true, days }), node => inClass(node, 'hero__days-number'))
+    assert.ok(inClass(number, 'display-num') && inClass(number, digits))
+    assert.equal(Number(number.children[0]), days)
+  }
   const assertPreviews = run => {
     const root = render(run.page.data)
-    for (const { id, swatch } of run.page.data.themes) {
+    for (const { id } of run.page.data.themes) {
       const preview = find(card(root, id), node => inClass(node, 'theme-option__swatch'))
       assert.equal(preview?.attr.ariaHidden, true)
-      assert.equal(inClass(preview, 'theme-option__swatch--darkroom'), id === 'darkroom')
-      assert.equal(preview.attr.style, `background: ${swatch}`)
-      assert.match(swatch, /^linear-gradient\(135deg, #[\dA-F]{6}, #[\dA-F]{6}\)$/)
+      const color = key => run.theme.getThemeColor(`--c-${key}`, id)
+      assert.equal(preview.attr.style, `background: ${color('paper')}; border-color: ${color('paper-edge')}; color: ${color('text')}`)
+      assert.equal(preview.children.filter(node => inClass(node, 'paper-line')).length, 2)
+      assert.ok(find(preview, node => inClass(node, 'paper-line--short')))
+      assert.equal(find(preview, node => inClass(node, 'paper-dot')).attr.style, `background: ${color('accent')}`)
     }
   }
   const assertSelection = (run, id, label) => {
@@ -1807,7 +2002,7 @@ async function verifyThemeControl({ render, find, inClass }) {
       assert.equal(node.attr.ariaChecked, selected)
       assert.equal(node.attr.ariaLabel, `${label}，${hint}`)
       assert.equal(inClass(node, 'is-on'), selected)
-      assert.equal(Boolean(find(node, child => child.attr?.name === 'check' && child.attr.color === 'white')), selected)
+      if (selected) assert.ok(find(header, child => inClass(child, 'theme-current-hint')).children.join('').includes(hint))
     }
   }
   const button = id => {
@@ -2840,6 +3035,8 @@ async function verifyNicknameContinuationOnReturn({ render, find, inClass }) {
     assert.equal(native.content, self.nickname)
     page.onHide()
     run.setServer(sessionFor(updated, role))
+    // Changes from the partner's device are picked up after the local TTL.
+    run.advanceTime(15_000)
     if (mode === 'hidden' || mode === 'switched-back') await native.success(confirm)
     if (isSwitched) run.switchSession(sessionFor(changedSpace, role))
     const read = mode === 'checking' ? run.deferSessionRead() : null
@@ -3034,10 +3231,19 @@ async function verifyPartnerAvatarReturnCase({ render, find, inClass }, mode) {
 
 async function verifyQuickLinksAfterProfile({ render, find, inClass }) {
   const links = [
-    { label: '纪念日', handler: 'onTapAnniversaries', url: '/subpages/anniversaries/anniversaries', failure: '未能打开纪念日，请重试' },
-    { label: '我们的足迹', handler: 'onTapMap', url: '/subpages/map/map', failure: '未能打开足迹，请重试' },
+    { label: '纪念日', subtitle: '重要日子与倒计时', handler: 'onTapAnniversaries', url: '/subpages/anniversaries/anniversaries', failure: '未能打开纪念日，请重试' },
+    { label: '我们的足迹', subtitle: '一起走过的城与地', handler: 'onTapMap', url: '/subpages/map/map', failure: '未能打开足迹，请重试' },
     { label: '未赴之约', subtitle: '一起想做的小事与赴约印记', handler: 'onTapWishes', url: '/subpages/wishes/wishes', failure: '未能打开心愿清单，请重试' },
+    { label: '偏爱手账', subtitle: '记下关于 TA 的小偏好', handler: 'onTapLoverNotes', url: '/subpages/lover-notes/lover-notes', failure: '未能打开偏爱手账，请重试' },
+    { label: '今日签筒', subtitle: '今晚吃什么 · 周末去哪', spokenSubtitle: '今晚吃什么 · 周末去哪，摇一签', handler: 'onTapPicks', url: '/subpages/picks/picks', failure: '未能打开今日签筒，请重试' },
+    { label: '年度特刊', subtitle: '翻阅我们的时光年鉴', handler: 'onTapZine', url: '/subpages/zine/zine', failure: '未能打开年度特刊，请重试' },
   ]
+  const styles = fs.readFileSync(path.join(__dirname, '../miniprogram/pages/profile/profile.wxss'), 'utf8')
+  assert.match(styles, /\.quick-card-row\s*\{[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);[^}]*grid-auto-rows:\s*1fr;/)
+  assert.match(styles, /button\.quick-card\s*\{[^}]*border-radius:\s*24rpx;/)
+  assert.match(styles, /\.theme-options\s*\{[^}]*grid-template-columns:\s*repeat\(5, minmax\(0, 1fr\)\);/)
+  assert.match(styles, /\.theme-option\.is-on .theme-option__swatch::after\s*\{[^}]*inset:\s*-4rpx;[^}]*border:\s*2rpx solid var\(--c-accent\);/)
+  assert.match(styles, /\.theme-auto__switch--on\s*\{[^}]*background:\s*var\(--c-accent\);/)
   const cases = ['A', 'B'].map(async role => {
     const run = harness()
     const { page } = run
@@ -3054,15 +3260,24 @@ async function verifyQuickLinksAfterProfile({ render, find, inClass }) {
         const refresh = find(tree, node => node.attr?.bindtap === 'onRetryProfile')
         assert.equal(refresh?.children[0], feedback)
       }
+      const grid = find(layout, node => inClass(node, 'quick-card-row'))
+      const gridIndex = layout.children.indexOf(grid)
+      assert.ok(gridIndex > heroIndex)
+      assert.deepEqual(Array.from(grid.children, child => child.attr.bindtap), links.map(({ handler }) => handler))
+      assert.ok(grid.children.every(child => inClass(child, 'quick-card')))
+      const eyebrow = layout.children[gridIndex + 1]
+      assert.ok(inClass(eyebrow, 'profile-settings-eyebrow'))
+      assert.equal(eyebrow.children[0], '外观与空间')
+      assert.ok(inClass(layout.children[gridIndex + 2], 'theme-setting'))
       const earlier = []
-      for (const { label, subtitle, handler, url, failure } of links) {
+      for (const { label, subtitle, spokenSubtitle = subtitle, handler, url, failure } of links) {
         const isLink = node => node.attr?.bindtap === handler
         const entry = find(tree, isLink)
         assert.equal(entry.tag, 'wx-button')
-        assert.equal(entry.attr.ariaLabel, subtitle ? `${label}，${subtitle}` : label)
+        assert.equal(entry.attr.ariaLabel, `${label}，${spokenSubtitle}`)
         const title = find(entry, node => inClass(node, 'quick-card__title')).children[0]
-        assert.equal(subtitle ? title.children[0] : title, label)
-        if (subtitle) assert.equal(find(entry, node => inClass(node, 'quick-card__subtitle')).children[0], subtitle)
+        assert.equal(title, label)
+        assert.equal(find(entry, node => inClass(node, 'quick-card__subtitle')).children[0], subtitle)
         const index = layout.children.findIndex(child => find(child, isLink))
         earlier.push(index > heroIndex)
         const result = { state: feedback || state, label, failure }
@@ -4059,6 +4274,7 @@ async function verifyAvatarPreviewSingleOpen({ render, find }) {
 }
 
 async function main() {
+  if (process.argv.includes('--tab-cache')) return verifyProfileTabCache()
   if (process.argv.includes('--memory-navigation')) return verifyMemoryNavigation(compileProfileView())
   if (process.argv.includes('--avatar-preview-single-open')) return verifyAvatarPreviewSingleOpen(compileProfileView())
   if (process.argv.includes('--local-avatar-preview-fallback')) return verifyLocalAvatarPreviewFallback(compileProfileView())
@@ -4083,6 +4299,7 @@ async function main() {
   if (process.argv.includes('--background-feedback')) return verifyBackgroundFeedback(compileProfileView())
   if (process.argv.includes('--theme-control')) return verifyThemeControl(compileProfileView())
   if (process.argv.includes('--settings-jump')) return verifySettingsJump(compileProfileView())
+  await verifyProfileTabCache()
   await verifyThemeCacheAcrossShows()
   await verifyThemeStorageRecovery()
   console.log('我们页主题回归通过（缓存、账号切换、前后台、存储恢复）')
@@ -4100,6 +4317,8 @@ async function main() {
   await verifyNicknameDraftAfterOlderSave()
   await verifyProfileEditRetries()
   const profileView = compileProfileView()
+  verifySharedViews()
+  await verifyPostcardIntent(profileView)
   await verifyPostcardProfileReturn(profileView)
   await verifyPostcardNativeFallback()
   await verifyLocalAvatarPreviewFallback(profileView)

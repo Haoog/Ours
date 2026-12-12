@@ -1,0 +1,36 @@
+<view wx:if="{{visible}}" class="postcard-host {{darkroom ? 'postcard-host--darkroom' : ''}}" style="{{themeStyle}}">
+  <bottom-sheet visible="{{visible}}" title="{{title}}" max-height="82vh" bind:close="onClose">
+    <view class="postcard-stage {{art.passport ? 'postcard-stage--passport' : ''}} {{art.pages > 1 ? 'postcard-stage--paged' : ''}}" aria-role="img" aria-label="{{art.description}}">
+      <view class="postcard-preview {{layout === 'lockscreen' ? 'postcard-preview--lockscreen' : ''}} {{cropLabels.length ? 'postcard-preview--adjust' : ''}}">
+        <canvas id="postcard-canvas" class="postcard" type="2d" aria-hidden="true" />
+        <view wx:if="{{layout === 'lockscreen'}}" class="postcard-clock-guide" aria-hidden="true">上方已为锁屏时钟留白</view>
+        <view wx:if="{{layout === 'lockscreen'}}" class="postcard-bottom-guide" aria-hidden="true" />
+      </view>
+    </view>
+    <view wx:if="{{layout === 'lockscreen' && cropLabels.length}}" class="postcard-crops" aria-label="照片构图">
+      <button wx:for="{{cropLabels}}" wx:key="*this" class="postcard-option {{crop === index ? 'is-selected' : ''}}"
+        hover-class="u-press" data-crop="{{index}}" aria-pressed="{{crop === index}}" bindtap="onCrop" disabled="{{!!busy}}">{{item}}</button>
+    </view>
+    <view wx:if="{{art.pages > 1}}" class="postcard-pages">
+      <button class="postcard-option" hover-class="u-press" data-step="-1" bindtap="onPassportPage" disabled="{{!!busy || art.page === 1}}">上一页</button>
+      <text aria-live="polite">{{art.pageLabel}}</text>
+      <button class="postcard-option" hover-class="u-press" data-step="1" bindtap="onPassportPage" disabled="{{!!busy || art.page === art.pages}}">下一页</button>
+    </view>
+    <view wx:if="{{!art.passport}}" class="postcard-layouts {{art.canLockscreen ? 'postcard-layouts--wallpaper' : ''}}" aria-label="明信片版式">
+      <button hover-class="u-press" class="postcard-layout {{layout === 'classic' ? 'is-selected' : ''}}" data-layout="classic"
+        aria-pressed="{{layout === 'classic'}}" bindtap="onLayoutChange" disabled="{{!!busy}}">相纸留白</button>
+      <button hover-class="u-press" class="postcard-layout {{layout === 'editorial' ? 'is-selected' : ''}}" data-layout="editorial"
+        aria-pressed="{{layout === 'editorial'}}" bindtap="onLayoutChange" disabled="{{!!busy}}">信笺排印</button>
+      <button wx:if="{{art.canLockscreen}}" hover-class="u-press" class="postcard-layout {{layout === 'lockscreen' ? 'is-selected' : ''}}" data-layout="lockscreen"
+        aria-pressed="{{layout === 'lockscreen'}}" bindtap="onLayoutChange" disabled="{{!!busy}}">锁屏壁纸</button>
+    </view>
+    <button wx:if="{{photoFailed}}" hover-class="u-press" class="postcard__retry" bindtap="onRetryPhoto" disabled="{{!!busy}}">图片未加载 · 重试</button>
+    <view class="postcard__actions">
+      <button hover-class="u-press" class="postcard__action postcard__action--secondary" bindtap="onPreview" disabled="{{!!busy}}" loading="{{busy === 'preview'}}">预览大图</button>
+      <button hover-class="u-press" class="postcard__action postcard__action--primary" bindtap="onSave" disabled="{{!!busy}}" loading="{{busy === 'save'}}">
+        <ui-icon wx:if="{{busy !== 'save'}}" name="photo" size="28" color="#FFFFFF" />
+        <text>保存到相册</text>
+      </button>
+    </view>
+  </bottom-sheet>
+</view>

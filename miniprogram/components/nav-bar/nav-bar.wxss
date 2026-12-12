@@ -28,6 +28,16 @@
   opacity: 0.90;
 }
 
+.nav-bar--borderless {
+  border-bottom: 0;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.nav-bar--borderless .nav-bar__paper {
+  background: transparent;
+}
+
 .nav-bar__content {
   position: relative;
   display: flex;

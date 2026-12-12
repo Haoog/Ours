@@ -1,0 +1,11 @@
+{
+  "navigationStyle": "custom",
+  "enablePullDownRefresh": true,
+  "navigationBarTitleText": "今日签筒",
+  "backgroundColor": "#F6F2EC",
+  "usingComponents": {
+    "nav-bar": "/components/nav-bar/nav-bar",
+    "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
+    "ui-icon": "/components/ui-icon/ui-icon"
+  }
+}

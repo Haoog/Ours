@@ -10,7 +10,9 @@
     "preview": "node scripts/serve.mjs dist",
     "verify": "node scripts/verify-backup.mjs",
     "verify:update": "python3 tests/service-worker-update.py",
-    "test": "node scripts/verify-backup.mjs && node --test tests/releases.test.mjs tests/sync-engine.test.mjs tests/wx-prepare.test.mjs"
+    "test:unit": "npm run verify && node --test tests/*.test.mjs",
+    "test:browser": "cd .. && node --test --test-concurrency=1 web/tests/*.browser.mjs",
+    "test": "npm run test:unit && npm run test:browser && npm run verify:update"
   },
-  "engines": { "node": ">=20" }
+  "engines": { "node": ">=22" }
 }

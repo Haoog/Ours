@@ -7,6 +7,9 @@
     "nav-bar": "/components/nav-bar/nav-bar",
     "empty-state": "/components/empty-state/empty-state",
     "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
-    "postcard-sheet": "/components/postcard-sheet/postcard-sheet"
+    "postcard-sheet": "/subpages/curated/components/postcard-sheet/postcard-sheet"
+  },
+  "componentPlaceholder": {
+    "postcard-sheet": "view"
   }
 }

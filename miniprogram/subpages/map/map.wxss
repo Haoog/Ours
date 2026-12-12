@@ -10,7 +10,7 @@
   font-variant-numeric: tabular-nums;
   display: block;
   color: var(--c-text);
-  font-size: 56rpx;
+  font-size: 50rpx;
   line-height: 1.22;
   font-weight: 600;
   letter-spacing: 1rpx;
@@ -68,11 +68,12 @@ button.passport-save {
   min-height: 88rpx;
   margin: 18rpx auto 28rpx;
   padding: 0 30rpx;
-  border-color: var(--c-accent-deep);
-  color: var(--c-surface);
-  background: var(--c-accent-deep);
+  border-color: transparent;
+  color: #FFFFFF;
+  background: var(--c-accent-gradient);
   font-size: 27rpx;
 }
+button.passport-save[disabled] { background: var(--c-surface-soft); color: var(--c-muted); }
 .passport-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -202,19 +203,92 @@ button.map-card__station {
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.map-card__hint {
-  position: absolute;
-  z-index: 2;
-  bottom: 16rpx;
-  right: 16rpx;
-  border: 1rpx solid var(--c-sheet-edge);
-  box-shadow: 0 4rpx 14rpx rgba(var(--c-shadow-rgb), 0.12);
-  background: var(--c-surface);
+.map-card__toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12rpx;
+  padding: 4rpx 18rpx;
+  border-top: 1rpx solid var(--c-divider);
+}
+.map-card__hint { min-width: 0; color: var(--c-muted); font-size: 22rpx; line-height: 1.4; }
+button.map-card__journey, button.city-boarding-pass__clear {
+  box-sizing: border-box;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: auto !important;
+  min-height: 44px;
+  margin: 0;
+  padding: 0 16rpx;
+  border: 0;
   border-radius: var(--r-pill);
-  padding: 6rpx 12rpx;
+  background: transparent;
+  color: var(--c-accent-deep);
+  font-size: 24rpx;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.map-card__journey::after, .city-boarding-pass__clear::after { border: 0; }
+button.map-card__journey { gap: 8rpx; }
+button.map-card__journey.is-on { background: var(--c-accent-soft); }
+.map-card__journey-line { width: 23rpx; border-top: 2rpx dashed currentColor; }
+.city-boarding-pass {
+  box-sizing: border-box;
+  min-width: 0;
+  margin: 4rpx 0 12rpx;
+  padding: 18rpx 22rpx 0;
+  border: 1rpx solid var(--c-sheet-edge);
+  border-radius: 18rpx;
+  background: var(--c-surface);
+  color: var(--c-text);
+}
+.city-boarding-pass__kicker, .city-boarding-pass__city { display: block; }
+.journey-steps { display: flex; justify-content: space-between; align-items: center; gap: 10rpx; }
+.journey-steps text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; font-size: 25rpx; }
+.journey-steps button { width: auto; min-height: 44px; min-width: 44px; margin: 0; padding: 0 18rpx; font-size: 25rpx; line-height: 44px; background: transparent; color: var(--c-accent-deep); }
+.journey-steps button::after { border: 0; }
+.city-boarding-pass__kicker {
+  padding-bottom: 12rpx;
+  border-bottom: 1rpx solid var(--c-divider);
+  color: var(--c-accent-deep);
+  font-size: 20rpx;
+  line-height: 1.4;
+  letter-spacing: .13em;
+}
+.city-boarding-pass__city {
+  margin: 12rpx 0 6rpx;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 54rpx;
+  line-height: 1.2;
+}
+.city-boarding-pass__details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4rpx 18rpx;
+  margin-bottom: 14rpx;
   color: var(--c-muted);
-  font-size: 21rpx;
-  pointer-events: none;
+  font-size: 23rpx;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.city-boarding-pass__stub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12rpx;
+  border-top: 1rpx dashed rgba(var(--c-deep-rgb), .35);
+}
+.city-boarding-pass__barcode {
+  flex: 0 1 120rpx;
+  height: 16rpx;
+  color: var(--c-accent-deep);
+  opacity: .45;
+  background: repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px 3px,
+    currentColor 3px 5px, transparent 5px 8px, currentColor 8px 9px, transparent 9px 13px);
 }
 .places-section { margin-top: 36rpx; }
 .places-section__head, .city-note__head {
@@ -450,9 +524,12 @@ button.place-search__result {
 }
 
 .story-card {
+  --story-radius: 28rpx;
+  --story-padding: 14rpx;
   position: relative;
   overflow: hidden;
-  padding: 14rpx;
+  padding: var(--story-padding);
+  border-radius: var(--story-radius);
 }
 .footprint-loading__map-surface { height: 500rpx; }
 .footprint-loading__heading,
@@ -501,7 +578,7 @@ button.station-menu__item[disabled] { color: var(--c-muted); background: transpa
   position: relative;
   width: 100%;
   height: 340rpx;
-  border-radius: 22rpx;
+  border-radius: calc(var(--story-radius) - var(--story-padding) - 1rpx);
   overflow: hidden;
   background-color: var(--c-surface-soft);
 }

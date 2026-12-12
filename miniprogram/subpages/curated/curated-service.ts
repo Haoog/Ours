@@ -57,7 +57,7 @@ export async function listCandidates(coupleId: string, cursor: MomentsCursor | n
   const page = await callOurs<{ items: Array<Moment & Pick<Entry, 'hasPhoto' | 'mediaLabel'>>; nextCursor?: MomentsCursor | null; timelineChanged?: boolean }>('listMoments',
     { coupleId, cursor, limit: 20, curatedPreview: true, timelineListProjection: true, includeTotal: false }, { fresh: true })
   if (page.timelineChanged) throw new Error('回忆列表已更新，请重新选入')
-  const items: Entry[] = page.items.filter(item => item.systemKind !== 'checkin').map(item => ({
+  const items: Entry[] = page.items.filter(item => item.systemKind !== 'checkin' && !item.capsuleLocked).map(item => ({
     id: item.id, content: item.content, momentDate: item.momentDate, authorRole: item.authorRole,
     location: item.location ? { name: item.location.name, address: item.location.address } : undefined,
     hasPhoto: item.hasPhoto ?? Boolean(item.images?.length || item.livePhotos?.length),

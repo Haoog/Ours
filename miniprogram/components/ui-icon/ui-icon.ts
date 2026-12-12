@@ -55,6 +55,15 @@ const fineLineIcons: Record<string, string> = {
   'play-circle': 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z M10 8.5l6 3.5-6 3.5Z',
 }
 
+const creativeIcons: Record<string, string> = {
+  'book-open': 'M12 7C9 4 6 4 3 5v14c3-1 6-1 9 2 3-3 6-3 9-2V5c-3-1-6-1-9 2v14',
+  ticket: 'M3 6h18v4a2 2 0 0 0 0 4v4H3v-4a2 2 0 0 0 0-4V6Z M15 8v1m0 2.5v1m0 2.5v1',
+  volume: 'M11 5 6 9H3v6h3l5 4V5Z M15.5 9a4 4 0 0 1 0 6 M18 6a8 8 0 0 1 0 12',
+  'volume-off': 'M11 5 6 9H3v6h3l5 4V5Z M16 9l5 6m0-6-5 6',
+  navigation: 'm3 11 18-8-8 18-2-8-8-2Z',
+  shuffle: 'M3 6h2c5 0 9 12 14 12h2m-3-3 3 3-3 3M3 18h2c1.4 0 2.7-1 4-2.5m6-7c1.3-1.4 2.6-2.5 4-2.5h2m-3-3 3 3-3 3',
+}
+
 const iconSources = new Map<string, string>()
 const themeSubscriptions = new WeakMap<object, () => void>()
 const hiddenPages = new WeakSet<object>()
@@ -63,8 +72,9 @@ const semanticColor = (color: string): color is 'text' | 'muted' | 'accent' | 't
   color === 'text' || color === 'muted' || color === 'accent' || color === 'them' || color === 'danger'
 
 function iconSource(name: string, color: string): string {
+  const narrow = Object.prototype.hasOwnProperty.call(creativeIcons, name)
   const fineLine = Object.prototype.hasOwnProperty.call(fineLineIcons, name)
-  if (!fineLine && !Object.prototype.hasOwnProperty.call(icons, name)) return ''
+  if (!narrow && !fineLine && !Object.prototype.hasOwnProperty.call(icons, name)) return ''
   let ink = color.trim()
   if (semanticColor(ink)) ink = getThemeIconColor(ink)
   if (!/^(?:#[0-9a-f]{3,8}|[a-z]+|(?:rgba?|hsla?)\([0-9.,% /+-]+\))$/i.test(ink)) ink = getThemeIconColor('muted')
@@ -72,8 +82,8 @@ function iconSource(name: string, color: string): string {
   const cached = iconSources.get(key)
   if (cached !== undefined) return cached
   const fill = name === 'heart-fill' ? ink : 'none'
-  const path = fineLine ? fineLineIcons[name] : icons[name]
-  const width = fineLine ? 1.65 : 1.6
+  const path = narrow ? creativeIcons[name] : fineLine ? fineLineIcons[name] : icons[name]
+  const width = narrow ? 1.5 : fineLine ? 1.65 : 1.6
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="${fill}" stroke="${ink}" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`
   const src = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`
   iconSources.set(key, src)

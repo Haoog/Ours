@@ -5,13 +5,14 @@ const instances = new WeakMap<object, { observer: WechatMiniprogram.Intersection
 Component({
   properties: {
     sourceId: { type: String, value: '' }, version: { type: Number, value: 0 },
+    refreshKey: { type: Number, value: 0 },
     photo: { type: Boolean, value: false }, lead: { type: Boolean, value: false },
     compact: { type: Boolean, value: false },
     fill: { type: Boolean, value: false },
     hideExcerpt: { type: Boolean, value: false },
   },
   data: { cover: null as CollectionCover | null, photoFailed: false },
-  observers: { 'sourceId, version'() { this.updateCover() } },
+  observers: { 'sourceId, version, refreshKey'() { this.updateCover() } },
   lifetimes: {
     ready() {
       const observer = this.createIntersectionObserver({})
@@ -28,8 +29,8 @@ Component({
     updateCover() {
       const state = instances.get(this)
       if (!state) return
-      const { sourceId, version } = this.properties
-      const key = JSON.stringify([sourceId, version])
+      const { sourceId, version, refreshKey } = this.properties
+      const key = JSON.stringify([sourceId, version, refreshKey])
       if (state.key !== key) {
         state.request++
         state.key = ''
@@ -38,7 +39,7 @@ Component({
       if (!sourceId || !state.visible || state.key === key) return
       state.key = key
       const request = ++state.request
-      void readCollectionCover(sourceId, version).then(cover => {
+      void readCollectionCover(sourceId, refreshKey || version).then(cover => {
         if (instances.get(this) !== state || request !== state.request) return
         if (!cover) state.key = ''
         this.setData({ cover })

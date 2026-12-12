@@ -19,6 +19,14 @@
   <text wx:if="{{saveError}}" class="head__sub">{{saveError}}</text>
 </template>
 
+<template name="anniversary-add-fields">
+  <template is="anniversary-fields" data="{{titleDraft, dateDraft, yearlyDraft, repeatOptions, submitting: submitting || savedDraftCleanup, saveError}}" />
+  <text wx:if="{{saveUnconfirmed}}" class="head__sub">上次保存结果待确认。用原内容重试可确认，修改内容后保存会新增。</text>
+  <button wx:if="{{savedDraftCleanup}}" class="btn-action form-button" hover-class="u-press" bindtap="onRetrySavedDraftCleanup">重试清除草稿</button>
+  <button wx:else class="btn-action form-button" hover-class="u-press" disabled="{{submitting || deletePending}}" bindtap="onSubmitAdd">{{submitting ? '保存中…' : '保存'}}</button>
+  <text class="head__sub">最近的日子会在首页倒计时，暂时没有微信提醒。</text>
+</template>
+
 <template name="anniversary-edit-confirmation">
   <view wx:if="{{savedDraftCleanup}}" class="item__actions item__actions--edit">
     <button class="btn-action" hover-class="u-press" bindtap="onRetrySavedDraftCleanup">重试清除草稿</button>
@@ -116,14 +124,15 @@
     <text class="refresh-status__title">正在等待删除结果…</text>
   </view>
 
-  <view id="anniversary-add-form" class="add-panel anniversary-form card-soft" wx:if="{{showAdd}}">
+  <view id="anniversary-add-form" class="add-panel anniversary-form card-soft" wx:if="{{showAdd && !milestoneDrawerOpen}}">
     <text class="form-title serif">添加纪念日</text>
-    <template is="anniversary-fields" data="{{titleDraft, dateDraft, yearlyDraft, repeatOptions, submitting: submitting || savedDraftCleanup, saveError}}" />
-    <text wx:if="{{saveUnconfirmed}}" class="head__sub">上次保存结果待确认。用原内容重试可确认，修改内容后保存会新增。</text>
-    <button wx:if="{{savedDraftCleanup}}" class="btn-action form-button" hover-class="u-press" bindtap="onRetrySavedDraftCleanup">重试清除草稿</button>
-    <button wx:else class="btn-action form-button" hover-class="u-press" disabled="{{submitting || deletePending}}" bindtap="onSubmitAdd">{{submitting ? '保存中…' : '保存'}}</button>
-    <text class="head__sub">最近的日子会在首页倒计时，暂时没有微信提醒。</text>
+    <template is="anniversary-add-fields" data="{{titleDraft, dateDraft, yearlyDraft, repeatOptions, submitting, savedDraftCleanup, saveUnconfirmed, saveError, deletePending}}" />
   </view>
+  <bottom-sheet wx:if="{{showAdd && milestoneDrawerOpen}}" visible="{{true}}" title="添加纪念日" bind:close="onCloseMilestoneDrawer">
+    <view class="anniversary-form milestone-drawer">
+      <template is="anniversary-add-fields" data="{{titleDraft, dateDraft, yearlyDraft, repeatOptions, submitting, savedDraftCleanup, saveUnconfirmed, saveError, deletePending}}" />
+    </view>
+  </bottom-sheet>
   <view wx:if="{{addedAnniversaryId && !showAdd && !editingId}}" class="add-controls">
     <button class="btn-action btn-action--ghost form-button" hover-class="u-press" data-id="{{addedAnniversaryId}}"
       disabled="{{submitting || deletePending}}" bindtap="onViewAddedAnniversary">查看刚添加的纪念日</button>
@@ -137,6 +146,14 @@
     <text class="head__sub">日期：{{dateDraft || '未选择'}} · {{yearlyDraft ? '每年' : '一次性'}}</text>
     <template wx:if="{{savedDraftCleanup || editPending || editRestart}}" is="anniversary-edit-confirmation" data="{{editPending, editingMissing, listVerified, loading, submitting, editNotice, editStorageRetry, savedDraftCleanup}}" />
     <button wx:else class="btn-action btn-action--ghost form-button edit-button" hover-class="u-press" disabled="{{submitting}}" bindtap="onCancelEdit">关闭编辑</button>
+  </view>
+
+  <view wx:if="{{romanticMilestone}}" class="romantic-milestone">
+    <text class="romantic-milestone__label serif">{{romanticMilestone.label}}</text>
+    <text wx:if="{{romanticMilestone.saved}}" class="romantic-milestone__saved">已收入纪念日 ✓</text>
+    <button wx:else class="romantic-milestone__add" hover-class="u-press" data-date="{{romanticMilestone.date}}"
+      disabled="{{showAdd || editingId || submitting || loading || deletePending || savedDraftCleanup || saveUnconfirmed}}"
+      bindtap="onAddRomanticMilestone">收入纪念日</button>
   </view>
 
   <view class="list" wx:if="{{!empty}}">
@@ -199,7 +216,7 @@
     <text wx:if="{{index === 0 || item.groupKey !== list[index - 1].groupKey}}" id="anniversary-group-{{item.groupKey}}"
       class="list__heading" aria-role="heading">{{item.groupTitle}}</text>
     <text wx:if="{{index === 0 && item.groupKey === 'upcoming'}}" class="head__sub list__upcoming-summary">从今天起 7 天内有 {{upcomingWeekCount}} 个纪念日</text>
-    <view class="item card-soft {{index === 0 && item.groupKey === 'upcoming' && editingId !== item.id ? 'item--hero' : ''}}"
+    <view class="item card-soft {{index === 0 && item.groupKey === 'upcoming' && editingId !== item.id ? 'item--hero' : ''}} {{focusedCard === item.id ? 'item--focused' : ''}}"
       id="{{item.id === addedAnniversaryId ? 'anniversary-just-added' : item.cardId}}">
       <view wx:if="{{nameMatchId === item.id}}" class="item__actions">
         <button class="btn-action btn-action--ghost" hover-class="u-press" data-id="{{item.id}}" data-query="{{nameQuery}}"
@@ -231,29 +248,27 @@
         </view>
       </view>
       <block wx:else>
-        <view class="item__row">
-          <view class="item__main">
-            <text class="item__title">{{item.title}}</text>
+        <view class="item__row item__row--record">
+          <view class="item__tools">
+            <text wx:if="{{index === 0 && item.groupKey === 'upcoming'}}" class="item__month" aria-hidden="true">{{item.stampMonth}}</text>
+            <button class="head__icon item__menu" hover-class="u-press" data-id="{{item.id}}" aria-label="{{item.title}}的更多操作"
+              aria-expanded="{{activeMenuId === item.id}}" bindtap="onOpenCardMenu">
+              <ui-icon name="more" size="34" color="muted" />
+            </button>
+          </view>
+          <text class="item__title">{{item.title}}</text>
+          <view class="item__dates">
             <text class="item__date">{{item.date || '日期未设置'}} · {{item.yearly ? '每年' : '一次性'}}</text>
             <text wx:if="{{item.occurrenceDate && item.occurrenceDate !== item.date}}" class="item__date item__occurrence">{{item.occurrenceLabel}}</text>
             <text wx:if="{{item.elapsedLabel}}" class="item__date item__occurrence">{{item.elapsedLabel}}</text>
           </view>
-          <view class="item__side">
-            <view class="item__tools">
-              <text wx:if="{{index === 0 && item.groupKey === 'upcoming'}}" class="item__month" aria-hidden="true">{{item.stampMonth}}</text>
-              <button class="head__icon item__menu" hover-class="u-press" data-id="{{item.id}}" aria-label="{{item.title}}的更多操作"
-                aria-expanded="{{activeMenuId === item.id}}" bindtap="onOpenCardMenu">
-                <ui-icon name="more" size="34" color="muted" />
-              </button>
-            </view>
-            <view class="item__countdown accent" aria-label="{{item.daysLeft === 0 ? '今天' : item.label}}">
-              <block wx:if="{{index === 0 && item.groupKey === 'upcoming' && item.daysLeft > 1}}">
-                <text class="item__countdown-number">{{item.daysLeft}}</text>
-                <text class="item__countdown-caption">天后</text>
-              </block>
-              <text wx:elif="{{item.daysLeft === 0 || item.daysLeft === 1}}" class="item__countdown-today">{{item.label}} ✦</text>
-              <text wx:else>{{item.label}}</text>
-            </view>
+          <view class="item__countdown accent" aria-label="{{item.daysLeft === 0 ? '今天' : item.label}}">
+            <block wx:if="{{index === 0 && item.groupKey === 'upcoming' && item.daysLeft > 1}}">
+              <text class="item__countdown-number">{{item.daysLeft}}</text>
+              <text class="item__countdown-caption">天后</text>
+            </block>
+            <text wx:elif="{{item.daysLeft === 0 || item.daysLeft === 1}}" class="item__countdown-today">{{item.label}} ✦</text>
+            <text wx:else>{{item.label}}</text>
           </view>
         </view>
         <button wx:if="{{item.daysLeft !== null && dayMemories.id !== item.id}}" class="item__memory-action" hover-class="u-press"

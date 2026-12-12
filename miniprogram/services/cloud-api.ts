@@ -15,6 +15,10 @@ export interface CloudResult<T> {
 /** 单次请求超时（毫秒）。云函数冷启动可能偏慢，留足余量 */
 const TIMEOUT_MS = 20000
 const PAGE_READ_TIMEOUT_MS = 5000
+const HEAVY_READ_TIMEOUT_MS = 11000
+const HEAVY_READ_ACTIONS = new Set([
+  'getAnnualZine', 'listMapPlaces', 'listMomentCollections', 'getYearHeatmap', 'getMomentsStats',
+])
 const RETRY_DELAY_MS = 400
 /** 网络类错误的最大重试次数（业务错误不重试） */
 const MAX_RETRY = 1
@@ -24,11 +28,12 @@ const PAGE_READ_ACTIONS = new Set([
   'listMomentCollections', 'getCollectionCovers', 'getMomentNeighbors', 'getMomentsBriefStats', 'listAnniversaries',
   'getNextAnniversary', 'listMapPlaces', 'listMapPlaceVisits', 'listComments', 'listLatestComments', 'listCommentsPage', 'getCommentDeleteStatus', 'getMomentLikes', 'getMomentInteractions',
   'listRants', 'listNotes', 'getLatestNote', 'listWishes', 'getYearHeatmap', 'getCapsuleSummary',
-  'resolveMediaUrls', 'readCuratedBooks',
+  'resolveMediaUrls', 'readCuratedBooks', 'listLoverNotes', 'listPicks', 'getAnnualZine',
 ])
 const RETRYABLE_ACTIONS = new Set([
   ...PAGE_READ_ACTIONS, 'bootstrap', 'validateMoment', 'getPublishedMoment', 'editCuratedBook',
   'deleteMoment', 'deleteComment', 'deleteAnniversary', 'setMomentLike',
+  'addLoverNote', 'updateLoverNote', 'deleteLoverNote',
 ])
 RETRYABLE_ACTIONS.delete('resolveMediaUrls') // 签名失败由调用方处理。
 RETRYABLE_ACTIONS.delete('listLatestComments') // 末页读取失败由页面显式重试控制。
@@ -46,9 +51,24 @@ const HOME_WRITE_ACTIONS = new Set([
   'updateProfile', 'updateStartDate', 'seedDemoData',
   'addMoment', 'updateMoment', 'updateMomentFields', 'compareAndUpdateMomentFields', 'compareAndRemoveMomentAttachments', 'deleteMoment',
   'addAnniversary', 'addAnniversaryOnce', 'updateAnniversary', 'updateAnniversaryOnce', 'deleteAnniversary',
+  'fulfillWish', 'deleteWish', 'addPick', 'updatePick', 'deletePick',
 ])
 let homeWriteRevision = 0
 let pendingHomeWrites = 0
+const MOMENT_CHANGE_ACTIONS = new Set([
+  'updateMoment', 'updateMomentFields', 'compareAndUpdateMomentFields', 'compareAndRemoveMomentAttachments', 'deleteMoment',
+])
+const momentChangeListeners = new Set<(coupleId: string, momentId: string) => void>()
+
+export function followMomentChanges(listener: (coupleId: string, momentId: string) => void): void {
+  momentChangeListeners.add(listener)
+}
+
+function notifyMomentChange(action: string, { coupleId, momentId }: Record<string, unknown>): void {
+  if (MOMENT_CHANGE_ACTIONS.has(action) && typeof coupleId === 'string' && typeof momentId === 'string') {
+    momentChangeListeners.forEach(listener => listener(coupleId, momentId))
+  }
+}
 
 export function getHomeWriteRevision(): number | undefined {
   return pendingHomeWrites ? undefined : homeWriteRevision
@@ -87,6 +107,7 @@ function delay(ms: number): Promise<void> {
 function actionTimeout(action: string): number {
   if (action === 'resolveMediaUrls') return 4000
   if (action === 'exportBackupPart' || action === 'startBackup') return 120000
+  if (HEAVY_READ_ACTIONS.has(action)) return HEAVY_READ_TIMEOUT_MS
   if (PAGE_READ_ACTIONS.has(action)) return PAGE_READ_TIMEOUT_MS
   return TIMEOUT_MS
 }
@@ -100,7 +121,7 @@ async function invoke<T>(
   try {
     const request = wx.cloud.callFunction({ name: 'ours', data: { action, payload } })
     if (onLateSuccess) {
-      // 客户端超时不会取消云端删除，底层成功回包仍能确认结果。
+      // 客户端超时不会取消云端修改，底层成功回包仍可使缓存失效。
       void request.then(response => {
         if (timedOut && (response as { result?: CloudResult<T> })?.result?.ok === true) onLateSuccess()
       }).catch(() => {})
@@ -152,6 +173,7 @@ function invokePageRead<T>(
 ): Promise<T> {
   if (!RETRYABLE_ACTIONS.has(action)) return invokeWithRetry<T>(action, payload, scope)
 
+  const timeout = actionTimeout(action)
   return new Promise<T>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout>
     let settled = false
@@ -199,7 +221,7 @@ function invokePageRead<T>(
         retryState = 'started'
         timer = setTimeout(() => {
           if (!rejectStale()) finish(() => reject(new Error('网络较慢，请稍后重试')))
-        }, PAGE_READ_TIMEOUT_MS)
+        }, timeout)
         void request()
       }, RETRY_DELAY_MS)
     }
@@ -211,15 +233,16 @@ function invokePageRead<T>(
       if (page && currentPage() === page) {
         wx.showToast?.({ title: '网络较慢，正在加载', icon: 'none' })
       }
-    }, PAGE_READ_TIMEOUT_MS)
+    }, timeout)
     void request()
   })
 }
 
 export function callOurs<T>(
   action: string, payload: Record<string, unknown> = {},
-  { fresh = false, canRetry, onLateDeleteMomentSuccess }: {
+  { fresh = false, readDate, canRetry, onLateDeleteMomentSuccess }: {
     fresh?: boolean
+    readDate?: string
     canRetry?: () => boolean
     onLateDeleteMomentSuccess?: () => boolean
   } = {},
@@ -229,14 +252,18 @@ export function callOurs<T>(
     readsByPage = new WeakMap()
     const homeWrite = HOME_WRITE_ACTIONS.has(action)
     if (homeWrite) pendingHomeWrites++
-    const onLateSuccess = action === 'deleteMoment' && onLateDeleteMomentSuccess
+    const onLateSuccess = MOMENT_CHANGE_ACTIONS.has(action)
       ? () => {
-        if (!onLateDeleteMomentSuccess()) return
+        notifyMomentChange(action, payload)
+        if (action === 'deleteMoment' && onLateDeleteMomentSuccess && !onLateDeleteMomentSuccess()) return
         readsByPage = new WeakMap()
         homeWriteRevision++
       }
       : undefined
-    return invokeWithRetry<T>(action, payload, undefined, canRetry, onLateSuccess).finally(() => {
+    return invokeWithRetry<T>(action, payload, undefined, canRetry, onLateSuccess).then(data => {
+      notifyMomentChange(action, payload)
+      return data
+    }).finally(() => {
       readsByPage = new WeakMap()
       if (homeWrite) {
         pendingHomeWrites--
@@ -251,7 +278,7 @@ export function callOurs<T>(
 
   const serialized = readPayloadKey(payload)
   if (!serialized) return invokePageRead<T>(action, payload, page, scope)
-  const key = JSON.stringify([scope.key, action, serialized])
+  const key = JSON.stringify([scope.key, action, serialized, readDate])
   let reads = readsByPage.get(page)
   if (!reads) {
     reads = new Map()

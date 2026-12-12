@@ -1,0 +1,159 @@
+<view class="zine {{compactLayout ? 'zine--compact' : ''}}" style="{{themeStyle}};padding-bottom:{{safeBottom}}px;--z-folio-height:{{folioHeight + (art.capsuleOnly ? 44 : 0)}}px;">
+  <view class="zine__header" style="padding-top:{{headerTop}}px;padding-right:{{headerRight}}px;">
+    <button class="zine-button zine__back" bindtap="onBack" aria-label="返回">
+      <ui-icon name="chevron-left" size="34" color="text" aria-hidden="true" />
+    </button>
+    <view wx:if="{{status === 'ready'}}" class="zine__page-number" aria-label="第 {{current + 1}} 页，共 {{pageCount}} 页">{{pageNumber}} <text>/</text> 0{{pageCount}}</view>
+    <picker class="zine__year" mode="selector" range="{{yearOptions}}" value="{{yearIndex}}" bindchange="onYearChange">
+      <view class="zine__year-control" aria-label="{{edition}}，切换年份">{{edition}} <view class="zine__caret" aria-hidden="true"></view></view>
+    </picker>
+  </view>
+  <view class="zine__progress" aria-hidden="true"><view wx:if="{{status === 'ready'}}" style="width:{{progress}}%;"></view></view>
+
+  <swiper wx:if="{{status === 'ready'}}" class="zine__book" vertical="{{true}}" disable-touch="{{compactLayout}}" current="{{current}}" duration="360" bindchange="onPageChange">
+    <block wx:for="{{folios}}" wx:for-item="folio" wx:for-index="folioIndex" wx:key="*this">
+      <swiper-item wx:if="{{folioIndex < pageCount}}">
+        <scroll-view wx:if="{{compactLayout}}" class="zine__folio-scroll" scroll-y="{{true}}">
+          <template is="{{folio}}" data="{{art: art, saving: saving}}" />
+        </scroll-view>
+        <view wx:else class="zine-page">
+          <template is="{{folio}}" data="{{art: art, saving: saving}}" />
+        </view>
+      </swiper-item>
+    </block>
+  </swiper>
+
+  <view wx:elif="{{status === 'loading'}}" class="zine-state zine-skeleton" aria-label="正在整理年度特刊" aria-role="status">
+    <view class="folio__kicker">OURS ANNUAL EDITION</view><view class="zine-skeleton__title"></view><view class="zine-skeleton__image"></view><view class="zine-skeleton__line"></view><view class="folio__quiet">正在整理这一期</view>
+  </view>
+  <view wx:else class="zine-state">
+    <view class="folio__kicker">OURS ANNUAL EDITION</view>
+    <block wx:if="{{status === 'empty'}}">
+      <view class="zine-state__symbol" aria-hidden="true">{{yearIndex === 0 ? '∞' : '○'}}</view><view class="folio__title">这一期还没落笔</view><view class="folio__aside">从一张照片或一句话开始，<text>就能写下第一页。</text></view>
+      <button class="zine-button zine-button--primary" bindtap="onCompose">去记一条</button>
+      <picker mode="selector" range="{{yearOptions}}" value="{{yearIndex}}" bindchange="onYearChange"><view class="zine-state__alternate">翻翻其他年份 <view class="zine__caret" aria-hidden="true"></view></view></picker>
+    </block>
+    <block wx:else>
+      <view class="zine-state__symbol" aria-hidden="true">○</view><view class="folio__title">这一期暂未送达</view><view class="folio__aside">稍等片刻，再翻开看看。</view>
+      <button class="zine-button zine-button--primary" bindtap="onRetry">重新加载</button>
+    </block>
+  </view>
+  <view wx:if="{{status === 'ready' && pageCount > 1}}" class="zine__navigation" aria-label="特刊翻页">
+    <button class="zine-button zine__turn" bindtap="onPreviousPage" disabled="{{current === 0}}" aria-label="上一页">
+      <view class="cover__chevron" aria-hidden="true"></view>上一页
+    </button>
+    <button class="zine-button zine__turn zine__turn--next" bindtap="onNextPage" disabled="{{current === pageCount - 1}}" aria-label="下一页">
+      下一页<view class="cover__chevron" aria-hidden="true"></view>
+    </button>
+  </view>
+  <canvas id="zine-export" type="2d" class="zine__export" aria-hidden="true"></canvas>
+</view>
+
+<template name="cover">
+  <view class="folio cover">
+    <view class="cover__binding" aria-hidden="true"></view>
+    <view class="cover__masthead">
+      <view class="folio__kicker">OURS ANNUAL EDITION</view>
+      <view class="cover__number"><text>VOL.</text>{{art.coverNumber}}</view>
+      <view class="cover__title">{{art.title}}</view>
+    </view>
+    <view wx:if="{{art.capsuleOnly}}" class="cover__capsule">
+      <view class="folio__kicker">时光胶囊</view>
+      <view class="cover__capsule-message">{{art.capsuleMessage}}</view>
+    </view>
+    <view wx:else class="cover__image-wrap">
+      <image wx:if="{{art.highlights.length && !art.highlights[0].failed}}" class="cover__image" src="{{art.highlights[0].src}}" mode="aspectFill" webp="{{true}}" data-index="0" data-src="{{art.highlights[0].src}}" binderror="onPhotoError" aria-label="封面高光回忆"></image>
+      <view wx:else class="cover__frontispiece" aria-hidden="true"><text>O</text><text>·</text><text>O</text></view>
+    </view>
+    <view class="cover__byline"><view class="cover__names">{{art.names}}</view><view class="folio__quiet">{{art.together}}</view></view>
+    <button wx:if="{{!art.capsuleOnly}}" class="zine-button cover__next" bindtap="onCoverNext" aria-label="翻到年度数字印记">翻到数字印记 <view class="cover__chevron" aria-hidden="true"></view></button>
+    <button wx:else class="zine-button zine-button--primary cover__save" bindtap="onSave" loading="{{saving}}" disabled="{{saving}}">{{saving ? '正在印制长签…' : '保存年度长签至相册'}}</button>
+  </view>
+</template>
+
+<template name="numbers">
+  <view class="folio folio--reading">
+    <view class="folio__heading"><view class="folio__kicker">NUMBERS</view><view class="folio__title">数字印记</view></view>
+    <view class="numbers">
+      <view class="numbers__cell" wx:for="{{art.metrics}}" wx:key="label">
+        <view class="numbers__value" style="{{item.value.length > 7 ? 'font-size:46rpx;' : ''}}">{{item.value}}<text>{{item.unit}}</text></view>
+        <view class="folio__quiet">{{item.label}}</view>
+      </view>
+    </view>
+    <view class="capsules"><view class="capsules__label">时光胶囊</view><view class="capsules__counts"><text>拆封 <text class="capsules__number">{{art.unlocked}}</text> 枚</text><text>封存 <text class="capsules__number">{{art.pending}}</text> 枚</text></view></view>
+  </view>
+</template>
+
+<template name="voices">
+  <view class="folio folio--reading">
+    <view class="folio__heading"><view class="folio__kicker">VOICES</view><view class="folio__title">两个人的笔迹</view></view>
+    <view class="voices">
+      <view class="voices__key"><view class="voices__person voices__person--a">{{art.aName}}</view><view class="voices__person voices__person--b">{{art.bName}}</view></view>
+      <view class="voices__row" wx:for="{{art.splits}}" wx:key="label">
+        <view class="voices__label">{{item.label}}</view>
+        <view class="voices__track {{item.total ? 'voices__track--filled' : ''}}" aria-hidden="true"><view style="width:{{item.aRatio}}%;"></view></view>
+        <view class="voices__values"><text>{{item.a}} {{item.unit}}</text><text>{{item.b}} {{item.unit}}</text></view>
+      </view>
+    </view>
+    <view class="night"><view class="night__hour">22:00 — 05:00</view><view class="night__title">深夜记录王</view><view class="night__name">{{art.lateTitle}}</view><view class="folio__quiet">{{art.lateDetail}}</view><view wx:if="{{art.lateNote}}" class="night__note">{{art.lateNote}}</view></view>
+  </view>
+</template>
+
+<template name="places">
+  <view class="folio folio--reading">
+    <view class="folio__heading"><view class="folio__kicker">PLACES &amp; MOODS</view><view class="folio__title">足迹与心情</view></view>
+    <view class="places">
+      <view class="folio__subhead">最常记录的城市</view>
+      <block wx:if="{{art.city}}"><view class="places__city">{{art.city}}</view><view class="folio__quiet">在那里写下 {{art.cityCount}} 篇回忆</view></block>
+      <view wx:else class="folio__aside">翻遍这一期，还没有一座城留下名字。</view>
+      <view wx:if="{{art.places.length}}" class="stamps" aria-label="常去的地点">
+        <view class="stamp stamp--place" wx:for="{{art.places}}" wx:key="name"><view class="stamp__name">{{item.name}}</view><view class="stamp__count">{{item.count}} 篇</view></view>
+      </view>
+      <view wx:else class="folio__quiet places__no-place">还没有留下具名的地点。</view>
+    </view>
+    <view class="moods">
+      <view class="folio__subhead">心情标本</view>
+      <view wx:if="{{art.moods.length}}" class="stamps">
+        <view class="stamp stamp--mood" wx:for="{{art.moods}}" wx:key="key"><ui-icon name="{{item.icon}}" size="38" color="accent" aria-hidden="true" /><view class="stamp__name">{{item.label}}</view><view class="stamp__count">{{item.count}} 次</view></view>
+      </view>
+      <view wx:else class="folio__aside">这期的心情，留给以后读到的人。</view>
+    </view>
+  </view>
+</template>
+
+<template name="gallery">
+  <view class="folio folio--reading folio--gallery">
+    <view class="folio__heading"><view class="folio__kicker">HIGHLIGHTS</view><view class="folio__title">高光画廊</view></view>
+    <view wx:if="{{art.highlights.length}}" class="gallery gallery--{{art.highlights.length}}">
+      <button wx:for="{{art.highlights}}" wx:key="id" class="zine-button gallery__frame" data-id="{{item.id}}" bindtap="onHighlight" aria-label="打开回忆 {{item.date}} {{item.caption}}">
+        <view class="gallery__picture"><image wx:if="{{!item.failed}}" src="{{item.src}}" mode="aspectFill" webp="{{true}}" data-index="{{index}}" data-src="{{item.src}}" binderror="onPhotoError" aria-hidden="true"></image><text wx:else>影像待续</text></view>
+        <view class="gallery__caption">{{item.date || '回忆剪影'}}</view>
+      </button>
+    </view>
+    <view wx:else class="gallery-blank"><view class="gallery-blank__mark" aria-hidden="true">∞</view><view class="folio__aside">没有装裱进来的照片，<text>也有值得反复读的回忆。</text></view></view>
+    <view wx:if="{{art.highlights.length}}" class="folio__quiet gallery__hint">轻触照片，翻回那天的回忆</view>
+  </view>
+</template>
+
+<template name="colophon">
+  <view class="folio folio--reading folio--save">
+    <view class="folio__heading"><view class="folio__kicker">COLOPHON</view><view class="folio__title">写在末页</view></view>
+    <view class="colophon__dates">
+      <view><text class="folio__quiet">第一篇</text><text>{{art.first || '日期未落款'}}</text></view><view><text class="folio__quiet">最新一篇</text><text>{{art.latest || '日期未落款'}}</text></view>
+    </view>
+    <view class="longmark" aria-label="年度长签缩略预览">
+      <canvas id="longmark-preview" type="2d" class="longmark__canvas" aria-hidden="true" />
+      <view class="longmark__photos">
+        <view wx:for="{{art.slots}}" wx:key="index" class="longmark__photo" style="{{item.style}}" data-slot="{{index}}"
+          aria-role="{{art.highlights.length > 4 ? 'button' : 'img'}}" aria-label="第 {{index + 1}} 格 {{art.highlights[item.index].date}}{{art.highlights.length > 4 ? '，点按换图' : ''}}" bindtap="onReplaceHighlight">
+          <image wx:if="{{!art.highlights[item.index].failed}}" src="{{art.highlights[item.index].src}}" mode="aspectFill" webp="{{true}}"
+            data-index="{{item.index}}" data-src="{{art.highlights[item.index].src}}" bindload="onLongmarkLoad" binderror="onPhotoError" />
+          <text wx:else>{{art.highlights[item.index].date}}</text>
+        </view>
+      </view>
+    </view>
+    <view wx:if="{{art.highlights.length > 4}}" class="folio__quiet">轻点长签里的照片换一张</view>
+    <view wx:else class="colophon__signature">{{art.names}} <text>敬上</text></view>
+    <button class="zine-button zine-button--primary" bindtap="onSave" loading="{{saving}}" disabled="{{saving}}">{{saving ? '正在印制长签…' : '保存年度长签至相册'}}</button>
+  </view>
+</template>

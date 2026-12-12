@@ -4,9 +4,13 @@
   "navigationBarTextStyle": "black",
   "backgroundColor": "#F6F2EC",
   "usingComponents": {
-    "live-photo": "/components/live-photo/live-photo",
+    "live-photo": "/pages/moment-detail/components/live-photo/live-photo",
     "ui-icon": "/components/ui-icon/ui-icon",
     "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
-    "voice-wave": "/components/voice-wave/voice-wave"
+    "voice-wave": "/pages/moment-detail/components/voice-wave/voice-wave"
+  },
+  "componentPlaceholder": {
+    "live-photo": "view",
+    "voice-wave": "view"
   }
 }

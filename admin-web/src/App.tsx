@@ -504,23 +504,17 @@ function MomentCard({ moment, space }: { moment: AdminMoment; space: Space }) {
   )
 }
 
-function SpaceRecords({ space }: { space: Space }) {
-  const [wishCounts, setWishCounts] = useState<SpaceDetailResult['wishCounts']>()
-  const [wishError, setWishError] = useState('')
+function SpaceRecords({ space, detail, error, onRetry }: {
+  space: Space
+  detail?: SpaceDetailResult
+  error?: string
+  onRetry: () => void
+}) {
   const [notesOpen, setNotesOpen] = useState(false)
   const [notes, setNotes] = useState<AdminNote[]>()
   const [notesError, setNotesError] = useState('')
   const [retry, setRetry] = useState(0)
-
-  useEffect(() => {
-    let active = true
-    callAdmin<SpaceDetailResult>('getSpaceDetail', { coupleId: space.id }).then(detail => {
-      if (active) setWishCounts(detail.wishCounts)
-    }).catch(error => {
-      if (active) setWishError(describeError(error))
-    })
-    return () => { active = false }
-  }, [space.id])
+  const { wishCounts, loverNoteCount, pickCounts } = detail ?? {}
 
   useEffect(() => {
     if (!notesOpen || notes) return
@@ -538,8 +532,19 @@ function SpaceRecords({ space }: { space: Space }) {
     <div className="detail-grid">
       <article className="detail-card">
         <div className="section-title"><span>双人心愿</span></div>
-        {wishError && <p className="form-error" role="alert">{wishError}</p>}
-        {wishCounts && <p>已实现 <strong>{wishCounts.done} / {wishCounts.total}</strong></p>}
+        {error ? <>
+          <p className="form-error" role="alert">{error}</p>
+          <button className="secondary-button" type="button" onClick={onRetry}>重试</button>
+        </> : !detail ? <p role="status">正在读取空间统计…</p> :
+          wishCounts && <p>已实现 <strong>{wishCounts.done} / {wishCounts.total}</strong></p>}
+      </article>
+      <article className="detail-card">
+        <div className="section-title"><span>偏爱手账</span></div>
+        <p><strong>{loverNoteCount ?? '—'}</strong>{loverNoteCount !== undefined && ' 条'}</p>
+      </article>
+      <article className="detail-card">
+        <div className="section-title"><span>今日签筒{pickCounts && `（含 ${pickCounts.photoCount} 张照片）`}</span></div>
+        <p><strong>{pickCounts?.total ?? '—'}</strong>{pickCounts && ' 项'}</p>
       </article>
       <article className="detail-card">
         <div className="section-title">
@@ -569,6 +574,7 @@ function SpaceRecords({ space }: { space: Space }) {
 
 function SpaceDetail({
   space,
+  refreshVersion,
   onBack,
   onResume,
   onQuotaSaved,
@@ -578,6 +584,7 @@ function SpaceDetail({
   deleting,
 }: {
   space: Space
+  refreshVersion: number
   onBack: () => void
   onResume: () => Promise<void>
   onQuotaSaved: (updatedSpace: Space, licenseSynced?: boolean) => Promise<void>
@@ -597,6 +604,21 @@ function SpaceDetail({
   const [editingQuota, setEditingQuota] = useState(false)
   const [savingQuota, setSavingQuota] = useState(false)
   const [quotaForm, setQuotaForm] = useState<QuotaForm>(() => quotaToForm(space.quota))
+  const [recordsRetry, setRecordsRetry] = useState(0)
+  const [recordsResult, setRecordsResult] = useState<{ key: string; detail?: SpaceDetailResult; error?: string }>()
+  const recordsKey = `${refreshVersion}:${recordsRetry}`
+  const records = recordsResult?.key === recordsKey ? recordsResult : undefined
+  const usage = records?.detail?.space.usage ?? space.usage
+
+  useEffect(() => {
+    let active = true
+    callAdmin<SpaceDetailResult>('getSpaceDetail', { coupleId: space.id }).then(detail => {
+      if (active) setRecordsResult({ key: recordsKey, detail })
+    }).catch(error => {
+      if (active) setRecordsResult({ key: recordsKey, error: describeError(error) })
+    })
+    return () => { active = false }
+  }, [space.id, recordsKey])
 
   const requestIdRef = useRef(0)
   const momentsConsumed = useRef(0)
@@ -699,9 +721,9 @@ function SpaceDetail({
       maxMediaPerMoment,
     }
     const warnings: string[] = []
-    if (quota.maxMoments < space.usage.momentCount) warnings.push(`动态当前已使用 ${space.usage.momentCount} 条`)
-    if (quota.maxMediaItems < space.usage.mediaItems) warnings.push(`媒体当前已使用 ${space.usage.mediaItems} 个`)
-    if (quota.maxStorageBytes < space.usage.storageBytes) warnings.push(`存储当前已使用 ${formatBytes(space.usage.storageBytes)}`)
+    if (quota.maxMoments < usage.momentCount) warnings.push(`动态当前已使用 ${usage.momentCount} 条`)
+    if (quota.maxMediaItems < usage.mediaItems) warnings.push(`媒体当前已使用 ${usage.mediaItems} 个`)
+    if (quota.maxStorageBytes < usage.storageBytes) warnings.push(`存储当前已使用 ${formatBytes(usage.storageBytes)}`)
     if (warnings.length > 0 && !window.confirm(`新的额度低于当前用量：\n${warnings.join('\n')}\n\n已有内容不会被删除，但后续新增会受到限制。仍要保存吗？`)) return
 
     setSavingQuota(true)
@@ -776,17 +798,23 @@ function SpaceDetail({
             </div>
           ) : (
             <div className="quota-list">
-              <div><span>动态</span><strong>{space.usage.momentCount} / {space.quota?.maxMoments ?? '∞'}</strong></div>
-              <div><span>媒体文件</span><strong>{space.usage.mediaItems} / {space.quota?.maxMediaItems ?? '∞'}</strong></div>
+              <div><span>动态</span><strong>{usage.momentCount} / {space.quota?.maxMoments ?? '∞'}</strong></div>
+              <div><span>媒体文件</span><strong>{usage.mediaItems} / {space.quota?.maxMediaItems ?? '∞'}</strong></div>
               <div><span>单条动态媒体</span><strong>最多 {space.quota?.maxMediaPerMoment ?? '∞'} 个</strong></div>
-              <div><span>存储空间</span><strong>{formatBytes(space.usage.storageBytes)} / {space.quota ? formatBytes(space.quota.maxStorageBytes) : '∞'}</strong></div>
+              <div><span>存储空间</span><strong>{formatBytes(usage.storageBytes)} / {space.quota ? formatBytes(space.quota.maxStorageBytes) : '∞'}</strong></div>
               <div><span>到期时间</span><strong>{space.expiresAt ? formatDate(space.expiresAt) : '长期'}</strong></div>
             </div>
           )}
         </article>
       </div>
 
-      <SpaceRecords space={space} />
+      <SpaceRecords
+        key={refreshVersion}
+        space={space}
+        detail={records?.detail}
+        error={records?.error}
+        onRetry={() => setRecordsRetry(value => value + 1)}
+      />
 
       <div className="content-heading">
         <div><p className="eyebrow">PRIVATE MEMORIES</p><h3>全部动态与照片 <small>{total} 条</small></h3></div>
@@ -1168,7 +1196,7 @@ export default function App() {
   async function deleteSpace(space: Space) {
     if (signedOutRef.current || mutationRef.current || loading || pageReads.current.has('spaces')) return
     const name = `${space.memberA?.nickname || '成员 A'} & ${space.memberB?.nickname || '等待加入'}`
-    if (!window.confirm(`确定删除「${name}」这个空间吗？\n\n这会永久删除空间内的动态、照片、评论、签到、小纸条、心愿和纪念日，以及授权记录，不能恢复。`)) return
+    if (!window.confirm(`确定删除「${name}」这个空间吗？\n\n这会永久删除空间内的动态、照片、评论、签到、小纸条、心愿、纪念日、偏爱手账、今日签筒及签筒照片，以及授权记录，不能恢复。`)) return
     const session = sessionRevision.current
     mutationRef.current = true
     setMutating(true)
@@ -1345,6 +1373,7 @@ export default function App() {
           selectedSpace ? <SpaceDetail
             key={selectedSpace.id}
             space={selectedSpace}
+            refreshVersion={refreshRevision.current}
             deleting={mutating || loading || loadingPages.includes('spaces')}
             isSessionCurrent={isSessionCurrent}
             onNotice={notify}

@@ -8,6 +8,7 @@ const path = require('node:path')
 const vm = require('node:vm')
 const { execFileSync } = require('node:child_process')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 
 const root = path.resolve(__dirname, '..')
 const clone = value => JSON.parse(JSON.stringify(value))
@@ -15,7 +16,7 @@ const clone = value => JSON.parse(JSON.stringify(value))
 function loadTS(file, imports = {}, globals = {}) {
   const context = vm.createContext({
     exports: {}, console, Date, Error, setTimeout, clearTimeout,
-    require: id => imports[id] || {}, ...globals,
+    require: id => id === '../../utils/curated-sheet' ? loadCuratedSheet(globals.wx) : imports[id] || {}, ...globals,
   })
   vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(root, file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -27,7 +28,7 @@ function loadComposeStore(imports, globals) {
   const mediaUpload = loadTS('miniprogram/services/media-upload.ts', {}, globals).exports
   const store = loadTS('miniprogram/services/store.ts', {
     './cloud-api': imports['../../services/cloud-api'], './session': imports['../../services/session'],
-    './media-upload': mediaUpload,
+    './media-upload': mediaUpload, './date': loadTS('miniprogram/services/date.ts', {}, globals).exports,
   }, globals).exports
   const compose = loadTS('miniprogram/pages/compose/compose-store.ts', {
     ...imports, '../../services/media-upload': mediaUpload, '../../services/store': store,
@@ -51,7 +52,7 @@ async function verifyServer(securityOnly = false) {
   let documents = { couples: {
     space: {
       _id: 'space', memberA: { openid: 'a' }, memberB: { openid: 'b' },
-      startDate: '2026-01-01', usageVersion: 2,
+      startDate: '2026-01-01', usageVersion: 3,
       usage: { momentCount: 0, mediaItems: 0, storageBytes: 0 },
     },
   }, moments: {}, moment_likes: {}, moment_comments: {}, rants: {} }
@@ -70,7 +71,7 @@ async function verifyServer(securityOnly = false) {
   let syntheticFileBytes = 100
   let transactionTail = Promise.resolve()
   let failMomentRead = false
-  let documentReads
+  let documentReads, beforeDocumentRead
   const snapshotContents = new Map()
   const unreadableFiles = new Set()
   let signMediaFiles
@@ -138,7 +139,7 @@ async function verifyServer(securityOnly = false) {
             return 0
           })
           const result = { data: rows.slice(offset, offset + size).map(clone) }
-          if (afterQuery) await afterQuery(name, result, { filter, size })
+          if (afterQuery) await afterQuery(name, result, { filter, size, order, offset })
           return result
         },
         async remove() {
@@ -150,6 +151,7 @@ async function verifyServer(securityOnly = false) {
         doc(id) {
           const read = async fields => {
             documentReads?.push({ name, id, fields })
+            if (beforeDocumentRead) await beforeDocumentRead(name, id)
             if (failMomentRead && name === 'moments') throw new Error('database read unavailable')
             const data = documents[name][id] ? clone(documents[name][id]) : null
             if (!data || !fields) return { data }
@@ -252,6 +254,16 @@ async function verifyServer(securityOnly = false) {
       addComment, addAnniversary, updateStartDate, requestContentLength, listMapPlaces, listMomentCollections };
   `, context)
   const invoke = (action, payload = {}) => context.exports.main({ action, payload: { coupleId: 'space', ...payload } })
+  failTransaction = true
+  documentReads = []
+  for (const action of ['__proto__', 'toString', 'unregisteredWrite', '', null, ['addMoment']]) {
+    const reply = await invoke(action)
+    assert.equal(reply.ok, false)
+    assert.match(reply.error, /^未知 action/)
+  }
+  assert.deepEqual(documentReads, [])
+  documentReads = undefined
+  failTransaction = false
   if (securityOnly) {
     const couple = () => documents.couples.space
     const ownedAvatar = 'cloud://test.bucket/avatars/space/owner.jpg'
@@ -271,10 +283,10 @@ async function verifyServer(securityOnly = false) {
       assert.equal(result.ok, false)
       assert.match(result.error, message)
       assert.equal(Object.hasOwn(result, 'resultUncertain'), false)
-      assert.deepEqual(couple().spaceGate.tickets, {})
+      assert.equal(couple().spaceGate, undefined)
       assert.equal(couple().profileWriteVersions, undefined)
     }
-    console.log('PASS: invalid profile values are definite rejections under a write lease')
+    console.log('PASS: invalid profile values are definite rejections without a lease')
     assert.equal((await profile({ nickname: '  阿甲  ', avatarUrl: ownedAvatar })).ok, true)
     assert.equal(couple().memberA.nickname, '阿甲')
     assert.equal((await profile({ avatarUrl: 'https://example.invalid/avatar.png' })).ok, true)
@@ -347,7 +359,7 @@ async function verifyServer(securityOnly = false) {
     const harmless = path('voices', 'still-here.mp3')
     const live = [{ cover: retainedCover, video: referencedVideo, duration: 2 }]
     const voices = [{ fileID: orphan, duration: 2 }, { fileID: harmless, duration: 3, legacy: 'retain' }]
-    documents = { couples: { space: { _id: 'space', memberA: { openid: 'a' }, usageVersion: 2,
+    documents = { couples: { space: { _id: 'space', memberA: { openid: 'a' }, usageVersion: 3,
       usage: { momentCount: 2, mediaItems: 6, storageBytes: 500 } } }, moments: {
       target: { _id: 'target', coupleId: 'space', authorRole: 'A', kind: 'post', content: 'Keep', images: [retainedCover],
         livePhotos: live, voices, mediaBytes: 400, editVersions: { livePhotos: 'a', voices: 'b' } },
@@ -628,7 +640,10 @@ async function verifyServer(securityOnly = false) {
   await assert.rejects(() => api.updateStartDate('a', { coupleId: 'space', startDate: '2026-02-29' }), /日期格式/)
   await assert.rejects(() => api.addAnniversary('a', { coupleId: 'space', title: '生日', date: '2026-02-29' }), /日期格式/)
   const payload = { coupleId: 'space', requestId: 'request_123456', content: 'first', momentDate: '2026-10-13', images: [image] }
+  documentReads = []
   const first = await api.addMoment('a', payload)
+  assert.equal(documentReads.filter(read => read.name === 'couples' && read.fields).length, 1)
+  documentReads = undefined
   const repeat = await api.addMoment('a', payload)
   assert.equal(first.id, repeat.id)
   assert.equal(documents.couples.space.timelineVersion, 1, 'A publish replay preserves the timeline version')
@@ -694,7 +709,13 @@ async function verifyServer(securityOnly = false) {
   failFiles = true
   const beforeDelete = deleteBatches.length
   const versionBeforeDelete = documents.couples.space.timelineVersion
+  documentReads = []
   await api.deleteMoment('b', { coupleId: 'space', momentId: first.id })
+  assert.equal(documentReads.filter(read => read.name === 'moments' && read.id === first.id).length, 2,
+    'Only lease acquisition and the deletion transaction read the record')
+  assert.equal(documentReads.filter(read => read.name === 'couples' && read.fields).length, 0,
+    'The deletion uses the couple snapshot from the lease transaction')
+  documentReads = undefined
   assert.equal(documents.couples.space.timelineVersion, versionBeforeDelete + 1)
   assert.deepEqual(Object.keys(documents.moments[first.id]).sort(), ['_id', 'deletedRequestScope'])
   for (const action of ['getPublishedMoment', 'addMoment']) {
@@ -920,6 +941,21 @@ async function verifyServer(securityOnly = false) {
       return { fileList: ids.map(fileID => ({ fileID, status: 0, maxAge: 3600, tempFileURL: 'https://example.invalid/signed' })) }
     }
     const detail = payload => invoke('getMomentDetail', { coupleId, ...payload })
+    for (const action of ['getMoment', 'getMomentDetail']) {
+      let release
+      const blocked = new Promise(resolve => { release = resolve })
+      beforeDocumentRead = name => name === 'couples' ? blocked : undefined
+      documentReads = []
+      const reading = invoke(action, { coupleId, momentId: 'foreign' })
+      try {
+        assert.deepEqual(documentReads.map(({ name }) => name), ['couples', 'moments'])
+      } finally {
+        beforeDocumentRead = undefined
+        release()
+        const response = await reading
+        assert.deepEqual(clone(response), { ok: true, data: action === 'getMoment' ? null : { moment: null } })
+      }
+    }
     let momentQueries = 0
     afterQuery = name => { if (name === 'moments') momentQueries++ }
     documentReads = []
@@ -931,7 +967,8 @@ async function verifyServer(securityOnly = false) {
         [['couples', coupleId], ['moments', 'detail'], ['couples', coupleId]])
       assert.deepEqual(clone(documentReads[2].fields), { timelineVersion: true })
       assert.deepEqual(Object.keys(documentReads[0].fields).sort(), ['anniversaryEditReceipts', 'backupCaptures',
-        'backupJobs', 'curatedBooks', 'mapContentEdits', 'mediaCleanup', 'spaceGate', 'wishVersion', 'wishes'])
+        'backupJobs', 'curatedBooks', 'loverNoteVersion', 'loverNotes', 'mapContentEdits', 'mediaCleanup',
+        'pickVersion', 'picks', 'spaceGate', 'wishVersion', 'wishes'])
       assert.ok(Object.values(documentReads[0].fields).every(value => value === false))
       assert.equal(momentQueries, 2)
       assert.equal(result.data.moment.id, 'detail')
@@ -1035,7 +1072,7 @@ async function verifyServer(securityOnly = false) {
     },
     '../../services/cloud-api': { async callOurs(action, body) {
       const saved = await runE2(action, body)
-      if (action === 'registerUploadIntent') intents.push(body.cloudPath)
+      if (action === 'registerUploadIntent') intents.push(...(saved.cloudPaths ?? [saved.cloudPath]))
       if (action === 'addMoment' && loseReply) { loseReply = false; throw new Error('lost response') }
       return saved
     } },
@@ -1455,7 +1492,8 @@ async function verifyServer(securityOnly = false) {
   nextResponse = { statusCode: 200, headers: { 'content-length': '300' } }
   context.restoreMediaMeasurements()
   for (const [caseName, usageVersion, targetBytes] of [
-    ['current-usage', 2, undefined],
+    ['current-usage', 3, undefined],
+    ['pre-pick-usage', 2, undefined],
     ['legacy-usage', undefined, undefined],
     ['legacy-usage-with-target-bytes', undefined, 600],
   ]) {
@@ -1502,7 +1540,7 @@ async function verifyServer(securityOnly = false) {
     assert(documents.moments[remainingId])
     const expected = { momentCount: 1, mediaItems: 2, storageBytes: 600 }
     assert.deepEqual(documents.couples[coupleId].usage, expected)
-    assert.equal(documents.couples[coupleId].usageVersion, 2)
+    assert.equal(documents.couples[coupleId].usageVersion, 3)
     const [queued] = Object.values(documents.couples[coupleId].mediaCleanup)
     assert.equal(queued.momentId, targetId)
     assert.deepEqual(queued.fileIDs, [missing, shared])
@@ -1519,7 +1557,7 @@ async function verifyServer(securityOnly = false) {
   await verifyLegacyMediaEdit()
 
   async function verifyLegacyMediaEdit() {
-    for (const usageVersion of [undefined, 2]) {
+    for (const usageVersion of [undefined, 2, 3]) {
       const coupleId = `legacy-edit-${usageVersion ?? 'unmetered'}`
       const target = `${coupleId}-target`
       const other = `${coupleId}-other`
@@ -1573,7 +1611,7 @@ async function verifyServer(securityOnly = false) {
       assert.equal(documents.moments[target].mediaBytes, 300)
       assert.equal(documents.moments[other].mediaBytes, 700)
       assert.deepEqual(documents.couples[coupleId].usage, { momentCount: 2, mediaItems: 3, storageBytes: 1300 })
-      assert.equal(documents.couples[coupleId].usageVersion, 2)
+      assert.equal(documents.couples[coupleId].usageVersion, 3)
       assert.equal(documents.couples[coupleId].spaceGate.backup, null)
       assert.deepEqual(Object.values(documents.couples[coupleId].mediaCleanup).flatMap(task => task.fileIDs), [bad])
       assert.equal((await invoke('runMediaCleanup', { coupleId })).ok, true)
@@ -1583,7 +1621,7 @@ async function verifyServer(securityOnly = false) {
       unreadableFiles.delete(otherBad)
       currentOpenid = 'a'
     }
-    console.log('PASS: two legacy media edit cases preserve second-member ownership, other charges, rollback and lease exclusion')
+    console.log('PASS: legacy media edits preserve second-member ownership, other charges, rollback and lease exclusion')
   }
 
   const migrationId = 'legacy-dates'
@@ -1646,7 +1684,7 @@ async function verifyServer(securityOnly = false) {
   const repaired = await invoke('addMoment', { ...text, requestId: 'read-loss-text-2' })
   assert.equal(repaired.ok, true, repaired.error)
   assert.deepEqual(documents.couples[usageId].usage, { momentCount: 5, mediaItems: 1, storageBytes: 300 })
-  assert.equal(documents.couples[usageId].usageVersion, 2)
+  assert.equal(documents.couples[usageId].usageVersion, 3)
   unreadableFiles.delete(lostFile)
   console.log('PASS: unreadable legacy media permits text without zeroing unknown storage and reuses recorded bytes')
 
@@ -1679,6 +1717,26 @@ async function verifyServer(securityOnly = false) {
   console.log('PASS: scheduled cleanup removes an expired upload with no returned file ID after verifying the storage prefix')
 
   currentOpenid = 'a'
+  const extraPaths = [plannedPath, plannedPath.replace('/images/', '/picks/'), plannedPath.replace('/images/', '/voices/')]
+  const registerBatch = cloudPaths => invoke('registerUploadIntent', { coupleId: cleanupSpace, cloudPaths })
+  const beforeBatch = clone(documents.couples[cleanupSpace].mediaCleanup)
+  failRegistration = true
+  assert.match((await registerBatch(extraPaths)).error, /registration unavailable/)
+  failRegistration = false
+  assert.deepEqual(documents.couples[cleanupSpace].mediaCleanup, beforeBatch)
+  assert.match((await registerBatch([...extraPaths, 'moments/other/images/1796740000000_injected.jpg'])).error, /上传路径无效/)
+  assert.match((await registerBatch(Array(25).fill(plannedPath))).error, /24/)
+  assert.deepEqual(documents.couples[cleanupSpace].mediaCleanup, beforeBatch)
+  documentReads = []
+  const batch = await registerBatch([...extraPaths, plannedPath])
+  assert.deepEqual(clone(batch), { ok: true, data: { cloudPaths: extraPaths } })
+  assert.deepEqual(documentReads.map(read => [read.name, read.id, read.fields]), [['couples', cleanupSpace, undefined]])
+  documentReads = undefined
+  const queue = clone(documents.couples[cleanupSpace].mediaCleanup)
+  assert.deepEqual(clone(await registerBatch(extraPaths)), clone(batch))
+  assert.deepEqual(documents.couples[cleanupSpace].mediaCleanup, queue)
+  assert.deepEqual(Object.values(queue).map(task => task.cloudPath).sort(), [...extraPaths].sort())
+  console.log('PASS: upload intent batch uses one document read, validates atomically, and retries without adding queue entries')
   await verifyLargeCleanup()
 
   async function verifyLargeCleanup() {
@@ -1786,7 +1844,7 @@ async function verifyServer(securityOnly = false) {
     assert.match(reply.error, message)
   }
   const coupleRow = { _id: 'space', memberA: { openid: 'a', nickname: '小琴' }, memberB: { openid: 'b', nickname: '小记' },
-    startDate: '2020-01-01', momentOrderVersion: 3, momentTimeVersion: 1, usageVersion: 2,
+    startDate: '2020-01-01', momentOrderVersion: 3, momentTimeVersion: 1, usageVersion: 3,
     usage: { momentCount: 0, mediaItems: 0, storageBytes: 0 } }
   documents = { couples: { space: coupleRow }, moments: {}, moment_likes: {}, moment_comments: {}, rants: {}, notes: {}, anniversaries: {} }
   currentOpenid = 'a'
@@ -1896,8 +1954,15 @@ async function verifyServer(securityOnly = false) {
     assert.equal(Object.keys(documents.moment_comments).length, 0)
     assert.equal(Object.keys(documents.moment_likes).length, 0)
     const linked = await data('addWish', { wishId: 'sealed', title: '等到那天', category: 'ritual' })
-    await data('fulfillWish', { wishId: 'sealed', momentId, version: linked.version })
-    assert.equal((await data('listWishes')).items[0].coverUrl, undefined)
+    const linkCapsule = { wishId: 'sealed', momentId, version: linked.version }
+    assert.deepEqual(clone(await invoke('fulfillWish', linkCapsule)), {
+      ok: false, error: '关联回忆不可用或不属于当前空间',
+    })
+    assert.equal(documents.couples.space.wishVersion, linked.version)
+    const sealedWish = (await data('listWishes')).items[0]
+    assert.equal(sealedWish.fulfilled, false)
+    assert.equal(sealedWish.momentId, undefined)
+    assert.equal(sealedWish.coverUrl, undefined)
     assert.deepEqual(await data('getCollectionCovers', { ids: [momentId], signUrls: true }), [])
     assert(!JSON.stringify(await data('listMapPlaces')).includes('封存地址'))
     await reject('startBackup', {}, /尚未解锁/)
@@ -1919,7 +1984,48 @@ async function verifyServer(securityOnly = false) {
     const neighbors = await data('getMomentNeighbors', { ...filters, momentId, versioned: true })
     assert.equal(neighbors.nextId, secondId)
     assert.deepEqual(JSON.parse(neighbors.filterKey).at(-1), filters)
-    delete documents.moments[secondId]
+    const beforeId = 'visible-before-capsule'
+    documents.moments[beforeId] = { ...documents.moments[secondId], _id: beforeId, momentDate: '2023-03-02' }
+    const expectedPosition = { prevId: beforeId, nextId: null, index: 2, total: 2 }
+    const lockedPosition = { prevId: null, nextId: null, index: 0, total: 2 }
+    const contentFilters = [{ keyword: secret }, { locationName: '封存地址' },
+      { locationKey: '30.0000,120.0000', mediaFilter: 'image', keyword: secret }]
+    for (const filters of contentFilters) {
+      const detailPayload = { filters, includeNeighbors: true, commentLimit: 0, includeLikes: false }
+      assert.deepEqual(await data('getMomentNeighbors', { ...filters, momentId: secondId }), expectedPosition)
+      assert.deepEqual(await data('getMomentNeighbors', { ...filters, momentId }), lockedPosition)
+      for (const [id, expected] of [[secondId, expectedPosition], [momentId, lockedPosition]]) {
+        const detail = await data('getMomentDetail', { ...detailPayload, momentId: id })
+        const { timelineVersion, filterKey, ...position } = detail.neighbors
+        assert.deepEqual(position, expected)
+        assert.equal(timelineVersion, documents.couples.space.timelineVersion)
+        assert.equal(typeof filterKey, 'string')
+      }
+      const versioned = await data('getMomentNeighbors', { ...filters, momentId: secondId, versioned: true })
+      const { timelineVersion, filterKey } = versioned
+      const positionHint = { timelineVersion, filterKey, direction: 'next', fromId: beforeId, index: 2, total: 3 }
+      assert.deepEqual(await data('getMomentNeighbors', { ...filters, momentId: secondId, versioned: true, positionHint }),
+        { ...expectedPosition, timelineVersion, filterKey })
+    }
+    const partition = documents.couples.space
+    const versions = { momentOrderVersion: partition.momentOrderVersion, momentQueryVersion: partition.momentQueryVersion }
+    Object.assign(partition, { momentOrderVersion: 0, momentQueryVersion: 0 })
+    const fillers = Array.from({ length: 101 }, (_, i) => `legacy-visible-${i}`)
+    for (const id of fillers) documents.moments[id] = { ...documents.moments[secondId], _id: id, momentDate: '2022-01-01' }
+    const legacy = await data('getMomentDetail', { momentId: secondId, filters: contentFilters.at(-1),
+      includeNeighbors: true, commentLimit: 0, includeLikes: false })
+    assert.equal(legacy.neighbors.total, 103)
+    assert.equal(legacy.neighbors.index, 2)
+    assert.equal(legacy.neighbors.prevId, beforeId)
+    assert.ok(fillers.includes(legacy.neighbors.nextId))
+    assert.equal(partition.momentOrderVersion, 0)
+    assert.equal(partition.momentQueryVersion, 0)
+    Object.assign(partition, versions)
+    afterQuery = name => { if (name === 'moments') throw new Error('neighbor query unavailable') }
+    assert.equal((await data('getMomentDetail', { momentId: secondId, filters: contentFilters[0],
+      includeNeighbors: true, commentLimit: 0, includeLikes: false })).neighbors, null)
+    afterQuery = undefined
+    for (const id of [beforeId, secondId, ...fillers]) delete documents.moments[id]
     const draw = await data('listMoments', { randomOldPreview: true, today: '2099-01-01', limit: 6 })
     assert.equal(draw.total, 1)
     assert.deepEqual(draw.items.map(row => row.id), [ordinary.id])
@@ -1929,7 +2035,40 @@ async function verifyServer(securityOnly = false) {
     assert.equal(summary.nextLocked.id, momentId)
     assert.equal(summary.nextLocked.daysLeft, 1)
     assert.deepEqual(summary.unlockedToday, [])
+
+    const expectedDate = '2024-03-01'
+    const timelineVersion = documents.couples.space.timelineVersion
+    const versionPayload = { versioned: true, expectedTimelineVersion: timelineVersion }
+    afterQuery = name => { if (name === 'moments') assert.fail('same-day validation must avoid reading moments') }
+    assert.deepEqual(await data('listMoments', { ...versionPayload, expectedDate, cursor: null }),
+      { items: [], hasMore: false, timelineVersion, timelineUnchanged: true })
+    assert.deepEqual(await data('listMomentCollections', { ...versionPayload, expectedDate, coverSources: true }),
+      { timelineVersion, timelineUnchanged: true })
+    assert.deepEqual(await data('listMapPlaces', { ...versionPayload, expectedDate }), { timelineVersion, unchanged: true })
+    assert.deepEqual(await data('listMapPlaces', { ...versionPayload, validateVersionOnly: true }), { timelineVersion, unchanged: false })
+    documents.couples.space.mapContentEdits = [{ id: ordinary.id, version: timelineVersion, date: '2024-02-29', content: '今天的更新' }]
+    const mapDelta = { versioned: true, mapProtocol: 2, expectedMapProtocol: 2, acceptContentEdits: true, expectedTimelineVersion: timelineVersion - 1 }
+    assert.deepEqual(await data('listMapPlaces', { ...mapDelta, expectedDate }), { timelineVersion, mapProtocol: 2,
+      contentEdits: [{ id: ordinary.id, content: '今天的更新' }] })
+    afterQuery = undefined
+    assert.equal((await data('listMapPlaces', mapDelta)).contentEdits, undefined)
+    for (const action of ['listMoments', 'listMomentCollections', 'listMapPlaces']) {
+      await reject(action, { ...versionPayload, expectedDate: '2025-02-29' }, /缓存日期格式/)
+      const old = await data(action, { ...versionPayload, ...(action === 'listMoments' && { cursor: null }) })
+      assert.equal(old.timelineUnchanged ?? old.unchanged, undefined)
+    }
     now += 1000
+    assert.equal((await data('listMapPlaces', { ...mapDelta, expectedDate })).contentEdits, undefined)
+    const afterMidnight = { ...versionPayload, expectedDate }
+    const timelineAfterMidnight = await data('listMoments', { ...afterMidnight, cursor: null })
+    assert.equal(timelineAfterMidnight.timelineUnchanged, undefined)
+    assert.equal(timelineAfterMidnight.items.find(row => row.id === momentId).capsuleUnlocked, true)
+    const collectionsAfterMidnight = await data('listMomentCollections', { ...afterMidnight, coverSources: true })
+    assert.equal(collectionsAfterMidnight.timelineUnchanged, undefined)
+    assert.equal(collectionsAfterMidnight.places.find(place => place.name === '封存地址').coverId, momentId)
+    const mapAfterMidnight = await data('listMapPlaces', afterMidnight)
+    assert.equal(mapAfterMidnight.unchanged, undefined)
+    assert.equal(mapAfterMidnight.places.find(place => place.name === '封存地址').latestMomentId, momentId)
     const unlocked = await data('getMomentDetail', { momentId })
     assert.equal(unlocked.moment.capsuleLocked, false)
     assert.equal(unlocked.moment.capsuleUnlocked, true)
@@ -1937,6 +2076,10 @@ async function verifyServer(securityOnly = false) {
     assert.equal((await data('readCuratedBooks'))[0].coverId, momentId)
     assert.equal((await data('readCuratedBooks', { bookId })).items[0].content, secret)
     assert.equal(unlocked.signedMediaUrls[capsuleImage], 'https://example.invalid/capsule.jpg')
+    const linkedAfterUnlock = await data('fulfillWish', linkCapsule)
+    assert.equal(linkedAfterUnlock.item.momentId, momentId)
+    assert.equal(linkedAfterUnlock.version, linked.version + 1)
+    assert.deepEqual(await data('fulfillWish', linkCapsule), linkedAfterUnlock)
     assert.equal((await data('listWishes')).items[0].coverUrl, 'https://example.invalid/capsule.jpg')
     assert.deepEqual((await data('listMoments', { cursor: null, expectedTimelineVersion: list.timelineVersion })).items
       .filter(row => row.id === momentId).map(row => row.capsuleUnlocked), [true])
@@ -1957,11 +2100,42 @@ async function verifyServer(securityOnly = false) {
     documents.moments.system = { _id: 'system', coupleId: 'space', kind: 'system', momentDate: '2024-02-28' }
     documents.anniversaries.leap = { _id: 'leap', coupleId: 'space', title: '相遇', date: '2020-02-29', yearly: true }
     documents.anniversaries.once = { _id: 'once', coupleId: 'space', title: '纪念', date: '2024-03-02', yearly: false }
+    const heatmapPages = []
+    let removedDuringScan
+    afterQuery = (name, result, { filter, order, offset }) => {
+      if (name !== 'moments' || !filter.momentDate) return
+      assert.deepEqual(clone(order), [['_id', 'asc']])
+      assert.equal(offset, 0)
+      assert.equal(filter._id?.gt, heatmapPages.at(-1))
+      heatmapPages.push(result.data.at(-1)._id)
+      if (heatmapPages.length === 1) {
+        removedDuringScan = documents.moments[result.data[0]._id]
+        delete documents.moments[removedDuringScan._id]
+      }
+    }
     assert.deepEqual(await data('getYearHeatmap'), { year: 2024, totalMoments: 107, activeDays: 4, longestStreak: 3, days: [
       { date: '2024-02-28', count: 2, level: 2 }, { date: '2024-02-29', count: 1, level: 1, anniversaryTitle: '相遇' },
       { date: '2024-03-01', count: 3, level: 3 }, { date: '2024-03-02', count: 0, level: 0, anniversaryTitle: '纪念' },
       { date: '2024-03-04', count: 101, level: 4 },
     ] })
+    afterQuery = null
+    assert.equal(heatmapPages.length, 2)
+    documents.moments[removedDuringScan._id] = removedDuringScan
+    const extraCapsules = Object.values(documents.moments).filter(row => row.momentDate === '2024-03-04')
+    for (const row of extraCapsules) row.unlockDate = capsuleInput.unlockDate
+    const capsulePages = []
+    afterQuery = (name, result, { filter, order, offset }) => {
+      if (name !== 'moments' || !filter.unlockDate) return
+      assert.deepEqual(clone(order), [['_id', 'asc']])
+      assert.equal(offset, 0)
+      assert.equal(filter._id?.gt, capsulePages.at(-1))
+      capsulePages.push(result.data.at(-1)._id)
+    }
+    const pagedCapsules = await data('getCapsuleSummary')
+    afterQuery = null
+    assert.equal(capsulePages.length, 2)
+    assert.deepEqual(pagedCapsules.unlockedToday.map(row => row.id), [...extraCapsules.map(row => row._id).sort().reverse(), momentId])
+    for (const row of extraCapsules) delete row.unlockDate
     assert.deepEqual((await data('getYearHeatmap', { year: 2025 })).days,
       [{ date: '2025-02-28', count: 0, level: 0, anniversaryTitle: '相遇' }])
     await reject('getYearHeatmap', { year: 2101 }, /年份/)
@@ -2176,14 +2350,20 @@ async function verifyClient() {
     },
     wx: { getSystemInfoSync: () => ({ windowWidth: 390, windowHeight: 720 }) },
   })
-  const page = { ...definition, data: { ...definition.data, fabLeft: 300, fabTop: 500 }, setData(data) { Object.assign(this.data, data) } }
-  const touch = (x, y) => ({ touches: [{ clientX: x, clientY: y }], changedTouches: [] })
-  page.onFabTouchStart(touch(300, 500))
-  page.onFabTouchMove(touch(150, 350))
-  assert.equal(page.data.fabLeft, 300)
-  dragFrame()
-  assert.equal(page.data.fabLeft, 150)
-  assert.equal(page.data.fabTop, 350)
+  const homeTemplate = fs.readFileSync(path.join(root, 'miniprogram/pages/home/home.wxml'), 'utf8')
+  if (homeTemplate.includes('onFabTouchStart')) {
+    const page = { ...definition, data: { ...definition.data, fabLeft: 300, fabTop: 500 }, setData(data) { Object.assign(this.data, data) } }
+    const touch = (x, y) => ({ touches: [{ clientX: x, clientY: y }], changedTouches: [] })
+    page.onFabTouchStart(touch(300, 500))
+    page.onFabTouchMove(touch(150, 350))
+    assert.equal(page.data.fabLeft, 300)
+    dragFrame()
+    assert.equal(page.data.fabLeft, 150)
+    assert.equal(page.data.fabTop, 350)
+  } else {
+    assert.match(homeTemplate, /data-new-draft="\{\{true\}\}"[^>]*bind(?:tap|:action)="onTapCompose"/)
+    assert.equal(typeof definition.onTapCompose, 'function')
+  }
   assert(context)
   const dstCheck = `
     const fs = require('node:fs'), vm = require('node:vm'), ts = require('typescript');
@@ -2198,7 +2378,7 @@ async function verifyClient() {
     if (daysBetween('2024-03-09', new Date(NaN)) !== 0) process.exit(1);
   `
   execFileSync(process.execPath, ['-e', dstCheck], { cwd: root, env: { ...process.env, TZ: 'America/New_York' } })
-  console.log('PASS: write retry policy and live + drag coordinates')
+  console.log('PASS: write retry policy, home compose entry and time-zone date arithmetic')
 }
 
 async function verifyMomentsHandoffTimeout() {
@@ -2634,13 +2814,16 @@ async function verifyAdminSafety() {
   assert.equal((await api.readDocument('couples', 'space'))._id, 'space')
   assert.equal(await api.readDocument('couples', 'missing'), null)
   await assert.rejects(() => api.resumeSpace({ coupleId: 'space' }), /无法恢复/)
-  space = { status: 'active', usageVersion: 2, usage: { momentCount: 3 }, startDate: '2020-01-01', wishes: [
+  space = { status: 'active', usageVersion: 3, usage: { momentCount: 3, mediaItems: 1, storageBytes: 17 },
+    startDate: '2020-01-01', loverNotes: [{ id: 'note' }], picks: [{ id: 'pick' }], wishes: [
     { id: 'trip', title: '去看山', category: 'travel', fulfilled: true, note: '不进预览' },
     { id: 'meal', title: '做顿饭', category: 'food', fulfilled: false },
   ] }
   const detail = await api.getSpaceDetail({ coupleId: 'space' })
-  assert.equal(detail.space.usage.momentCount, 3)
+  assert.deepEqual(clone(detail.space.usage), { momentCount: 3, mediaItems: 1, storageBytes: 17 })
   assert.equal(detail.space.startDate, '2020-01-01')
+  assert.equal(detail.loverNoteCount, 1)
+  assert.deepEqual(clone(detail.pickCounts), { total: 1, photoCount: 0 })
   assert.deepEqual(clone(detail.wishCounts), { total: 2, open: 1, done: 1 })
   assert.deepEqual(clone(detail.wishes[0]), { id: 'trip', title: '去看山', category: 'travel', fulfilled: true })
   failWrite = true

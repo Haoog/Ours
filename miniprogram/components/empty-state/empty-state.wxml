@@ -1,4 +1,4 @@
-<view class="empty-state" style="{{themeStyle}}">
+<view class="empty-state {{size === 'compact' ? 'empty-state--compact' : ''}}" style="{{themeStyle}}">
   <image class="empty-state__art" src="{{illustrationSrc}}" mode="aspectFit" aria-hidden="true" />
   <text class="empty-state__title">{{title}}</text>
   <text wx:if="{{subtitle}}" class="empty-state__subtitle">{{subtitle}}</text>

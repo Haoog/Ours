@@ -1,5 +1,6 @@
 // pages/moment-detail/moment-detail.ts —— 回忆详情 + 评论/爱心
 
+import { cancelCuratedSheet, onCuratedSheetReady, openCuratedSheet } from '../../utils/curated-sheet'
 import {
   getMoment,
   getMomentDetail,
@@ -27,11 +28,11 @@ import { Moment, MomentFilters, MomentLocation, MomentNeighbors, MomentTag, type
 import { ensureCloudReadyState } from '../../services/page-boot'
 import { captureCoupleWriteSession } from '../../services/session'
 import { dateKeyFromTs, momentDateOf, UNKNOWN_MOMENT_DATE } from '../../utils/moment-time'
-import { MomentComment } from '../../services/types'
+import { MomentComment, type CommentStampId } from '../../services/types'
 import { tagLabel } from '../../utils/tags'
 import { invalidateCachedUrl, peekCachedUrl, resolveCloudUrl as resolveCachedCloudUrl, resolveCloudUrls } from '../../utils/cloud-url-cache'
 import { followMomentEdits, markMomentsListStale, openMomentsContext, peekMomentsListStale, prepareAnniversaryDateDraft, prepareFootprintVisit, consumeFreshPublishPolaroid } from '../../services/moments-list-state'
-import { lightHaptic } from '../../utils/haptics'
+import { lightHaptic, mediumHaptic } from '../../utils/haptics'
 import { getThemeStyle, syncTheme, getThemeId } from '../../services/theme'
 
 const moodStamps = {
@@ -40,6 +41,21 @@ const moodStamps = {
   cozy: { label: '慵懒', icon: 'coffee' }, tipsy: { label: '微醺', icon: 'wine' },
   heart: { label: '心动', icon: 'heart' }, healing: { label: '治愈', icon: 'sparkles' },
 }
+const commentStamps = {
+  hug: { label: '抱抱', icon: 'heart' },
+  pretty: { label: '太好看了', icon: 'sparkles' },
+  again: { label: '下次还去', icon: 'compass' },
+  noted: { label: '记小本本', icon: 'note' },
+  cuddle: { label: '贴贴', icon: 'rings' },
+  yummy: { label: '馋了', icon: 'coffee' },
+  miss: { label: '想你', icon: 'envelope' },
+  perfect: { label: '满分', icon: 'seal' },
+} satisfies Record<CommentStampId, { label: string; icon: string }>
+
+function isCommentStampId(value: unknown): value is CommentStampId {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(commentStamps, value)
+}
+
 const CAPSULE_OPENED_STORAGE = 'ours_capsule_opened_v1'
 const openedCapsules = new Set<string>()
 
@@ -171,7 +187,7 @@ interface DetailVO {
   searchMatch: CaptionSearchMatch | null
   livePhotos: { cover: ImageView; video: string; duration: number }[]
   images: (ImageView & { position: number; isGif: boolean; photoRatio?: number; awaitingRecovery?: boolean })[]
-  photoSlots: { position: number; imageIndex: number; height?: number }[]
+  photoSlots: { position: number; imageIndex: number; liveIndex?: number; height?: number }[]
   videos: MediaView[]
   videoCover: MediaView
   voices: MomentVoice[]
@@ -184,6 +200,7 @@ interface DetailVO {
   voiceNotice: VoiceNotice
   imgCount: number
   photoCount: number
+  filmPhotoCount: number
   availableImageCount: number
   role: 'A' | 'B'
   author: string
@@ -319,6 +336,7 @@ interface CommentVO {
   canDelete: boolean
   canCopy: boolean
   responsePreview: string
+  stamp?: { label: string; icon: string }
   replyToCommentId?: string
   replyOriginStatus?: 'available' | 'unloaded' | 'missing'
   replyOriginRole?: MomentComment['authorRole']
@@ -347,6 +365,7 @@ interface CommentRequest {
   content: string
   requestId: string
   attempts: number
+  stampId?: CommentStampId
   replyToCommentId?: string
   replyPreview?: string
 }
@@ -460,20 +479,22 @@ function saveCommentDraft(key: string, draft: CommentDraft) {
   }
 }
 
-function matchesCommentDraft(request: CommentRequest, text: string, replyToCommentId?: string) {
-  return request.content.trim() === text && request.replyToCommentId === replyToCommentId
+function matchesCommentDraft(request: CommentRequest, text: string, replyToCommentId?: string, stampId?: CommentStampId) {
+  return request.stampId === stampId && request.content.trim() === text && request.replyToCommentId === replyToCommentId
 }
 
 function commentDraftView(draft: CommentDraft) {
   const text = draft.text.trim()
   const retry = draft.pending.some(request => matchesCommentDraft(request, text, draft.responseOrigin?.id))
+  const unconfirmed = draft.pending[0]
   return {
     commentDraft: draft.text,
     commentCanSend: !!text,
-    commentUnconfirmed: draft.pending.length > 0,
-    commentUnconfirmedText: draft.pending[0]?.content ?? '',
-    commentUnconfirmedReplyPreview: draft.pending[0]?.replyPreview ?? '',
-    commentUnconfirmedRequestId: draft.pending[0]?.requestId ?? '',
+    commentUnconfirmed: !!unconfirmed,
+    commentUnconfirmedText: unconfirmed?.content ?? '',
+    commentUnconfirmedStamp: unconfirmed?.stampId ? commentStamps[unconfirmed.stampId] : null,
+    commentUnconfirmedReplyPreview: unconfirmed?.replyPreview ?? '',
+    commentUnconfirmedRequestId: unconfirmed?.requestId ?? '',
     commentRetryDraft: retry,
     commentSendError: text && !retry ? draft.rejection ?? '' : '',
   }
@@ -543,7 +564,9 @@ interface PendingLikeWrite {
 }
 
 Page({
+  onCuratedSheetReady,
   data: {
+    sheetAttempt: 0,
     themeStyle: getThemeStyle(),
     darkroom: false,
     found: false,
@@ -551,10 +574,11 @@ Page({
     loadedImgs: {} as Record<string, boolean>,
     item: null as DetailVO | null,
     albumOriginalPhotoPosition: 0,
-    galleryIndex: 0,
+    galleryIndex: 0, filmInitialIndex: 0,
+    mutualLikeGlow: false,
     polaroidDeveloping: false,
     moodLabel: '', moodIcon: '',
-    capsuleCover: false, capsuleOpening: false, capsuleRevealed: false,
+    capsuleCover: false, capsuleOpening: false, capsuleRevealed: false, capsuleBurst: false,
     placeMemories: EMPTY_PLACE_MEMORIES,
     sameDayMemories: null as SameDayMemories | null,
     sameDayRevision: 0,
@@ -565,6 +589,9 @@ Page({
     moreScrollTarget: '' as '' | 'detail-same-day' | 'detail-place-memories',
     postcardOpen: false,
     postcardImageUrl: '',
+    filmPhotos: [] as { fileID: string; url: string }[],
+    commentStampOpen: false,
+    commentStampOptions: Object.entries(commentStamps).map(([id, stamp]) => ({ id, ...stamp })),
     hasNeighborContext: false,
     curatedBookTitle: '',
     fromSameDayTimeline: false,
@@ -587,6 +614,7 @@ Page({
     commentSubmitting: false,
     commentUnconfirmed: false,
     commentUnconfirmedText: '',
+    commentUnconfirmedStamp: null as (typeof commentStamps)[CommentStampId] | null,
     commentUnconfirmedReplyPreview: '',
     commentUnconfirmedRequestId: '',
     expandedCommentRequestId: '',
@@ -643,7 +671,9 @@ Page({
   audioCtx: null as WechatMiniprogram.InnerAudioContext | null,
   playingVideoKey: 0,
   capsuleTimer: undefined as ReturnType<typeof setTimeout> | undefined,
-  capsuleHapticTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  capsuleBurstTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  mutualLikeTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  capsuleRun: 0,
   voiceAttempt: 0,
   voicePausePending: false,
   pendingSeekSeconds: null as number | null,
@@ -793,8 +823,7 @@ Page({
     }
     this.openerChannel?.on('timelineLikeChanged', this.timelineLikeListener)
     syncTheme(this)
-    const darkroom = getThemeId?.() === 'darkroom'
-    if (this.data.darkroom !== darkroom) this.setData({ darkroom })
+    this.onThemeBoundary()
     if (!this.momentId) {
       this.setData({ found: false, loading: false, loadError: '' })
       return
@@ -838,7 +867,11 @@ Page({
       this.albumOriginalPhotoListener = (id, fileID, isCurrent) => {
         if (this.albumOriginalPhoto || id !== this.momentId || !fileID || !isCurrent()) return
         this.albumOriginalPhoto = { id, fileID, isCurrent }
-        this.setData({ albumOriginalPhotoPosition: this.albumPhotoPosition(this.currentMedia(), id) })
+        const albumOriginalPhotoPosition = this.albumPhotoPosition(this.currentMedia(), id)
+        if (albumOriginalPhotoPosition) {
+          this.stopLivePlayback()
+          this.setData({ albumOriginalPhotoPosition, galleryIndex: albumOriginalPhotoPosition - 1 })
+        }
       }
       this.openerChannel.on('albumOriginalPhoto', this.albumOriginalPhotoListener)
     }
@@ -873,13 +906,17 @@ Page({
     return this.loadPage()
   },
 
+  onThemeBoundary() {
+    const darkroom = getThemeId?.() === 'darkroom'
+    if (this.data.darkroom !== darkroom) this.setData({ darkroom })
+  },
+
   async onShow(): Promise<void> {
-    const returningFromPreview = this.previewingImage || this.data.postcardOpen || this.savingPhotoDialog
+    const returningFromPreview = this.previewingImage || this.data.postcardOpen || this.data.filmPhotos.length > 0 || this.savingPhotoDialog
     this.previewingImage = false
     if (this.bootState === 'unloaded') return
     syncTheme(this)
-    const darkroom = getThemeId?.() === 'darkroom'
-    if (this.data.darkroom !== darkroom) this.setData({ darkroom })
+    this.onThemeBoundary()
     const returning = this.refreshOnShow || (returningFromPreview &&
       (this.previewDeletionRevision !== momentDeletionRevision || !!this.pendingEditRefresh))
     const sameDayCompose = returning ? this.sameDayCompose : null
@@ -914,7 +951,8 @@ Page({
           this.stopFollowingComment?.()
           this.commentState = null
           if (this.curatedBookListener) this.clearCuratedBook()
-          this.setData({ postcardOpen: false, postcardImageUrl: '' })
+          cancelCuratedSheet(this)
+          this.setData({ postcardOpen: false, postcardImageUrl: '', filmPhotos: [], commentStampOpen: false })
           this.bootState = 'pending'
           this.resetPlaceMemories()
           this.updateSameDayMemories(null, false)
@@ -1179,6 +1217,8 @@ Page({
     const deletion = this.followMomentDeletion(commentState)
     if (scopeChanged) this.pendingLikeWrites.clear()
     const resetLikes = scopeChanged || this.likeState?.momentId !== id
+    if (switching) this.clearCapsuleBurst()
+    if (resetLikes) this.clearMutualLikeGlow()
     const pendingLike = this.pendingLikeWrites.get(id)
     if (!this.likeState || resetLikes) {
       this.likeState = pendingLike?.state ?? {
@@ -1204,7 +1244,7 @@ Page({
         navTotal: keepMonthPosition ? navTotal : 0, outsideTag: false,
       } : {}),
       ...(switching ? {
-        postcardOpen: false, postcardImageUrl: '',
+        postcardOpen: false, postcardImageUrl: '', filmPhotos: [],
         found: false, item: null, canEdit: false, canInteract: false, loadedImgs: {}, mediaError: '', mediaRetryKey: '',
         commentReadingReturn: null, commentResponseLink: null, commentResponseLinkVisible: false,
       } : {}),
@@ -1478,9 +1518,12 @@ Page({
       const openAtAlbumDayPlayer = this.albumDayPlayerId === id && this.dayMemoryContext?.ids.includes(id)
       const returnToSameDayPanel = switching && !!selectedMoment && !!this.data.sameDayMemories?.expanded &&
         this.data.sameDayMemories.originId === id && !this.data.sameDayRelated
+      if (this.data.item?.capsuleKey !== capsuleKey || !capsuleUnlocked) this.clearCapsuleBurst()
       const openingSameCapsule = this.data.capsuleOpening && this.data.item?.capsuleKey === capsuleKey && capsuleUnlocked
-      const capsuleCover = capsuleUnlocked && (openingSameCapsule ||
-        (!openedCapsules.has(capsuleKey) && !readOpenedCapsules().includes(capsuleKey)))
+      const capsuleCover = capsuleUnlocked && (openingSameCapsule || this.data.capsuleBurst
+        ? this.data.capsuleCover
+        : !openedCapsules.has(capsuleKey) && !readOpenedCapsules().includes(capsuleKey))
+      const albumOriginalPhotoPosition = this.albumPhotoPosition(media, id)
       const canInteract = !isSystem && !capsuleLocked && !capsuleCover
       const freshPolaroid = !previousItem && !capsuleLocked && !capsuleCover && !!media.images.length &&
         typeof consumeFreshPublishPolaroid === 'function' && consumeFreshPublishPolaroid(item.id)
@@ -1492,8 +1535,8 @@ Page({
         moreOpen: showHomeDay || returnToSameDayPanel,
         moreScrollTarget: '',
         found: true, loading: false, loadError: '', item, canInteract,
-        albumOriginalPhotoPosition: this.albumPhotoPosition(media, id),
-        galleryIndex: switching ? 0 : Math.min(this.data.galleryIndex, Math.max(0, item.photoCount - 1)),
+        albumOriginalPhotoPosition,
+        galleryIndex: switching ? Math.max(0, albumOriginalPhotoPosition - 1) : Math.min(this.data.galleryIndex, Math.max(0, item.photoCount - 1)),
         // Button positions from the pending read still refer to the old recording list.
         voiceControlRevision: this.data.voiceControlRevision + 1,
         canEdit: !isSystem && m.authorRole === this.myRole,
@@ -1824,6 +1867,7 @@ Page({
     const origin = draft.responseOrigin
     this.setData({
       commentActionRevision: this.loadRevision,
+      commentStampOpen: false,
       ...commentDraftView(draft),
       ...(origin && (state !== previous || this.data.commentResponseOrigin?.id !== origin.id) ? {
         commentResponseOrigin: { ...origin, revision: ++this.commentScrollRevision, viewportTop: null },
@@ -1850,7 +1894,7 @@ Page({
 
   likeView({ liked, likeCount, partnerLiked }: LikeState['confirmed'], couple = readAuthorCouple()) {
     const partnerRole = this.myRole === 'A' ? 'B' : 'A'
-    const likeEcho = !partnerLiked ? '' : liked ? '你们都喜欢' : `${resolveAuthorName(couple, partnerRole, this.myRole)} 喜欢了`
+    const likeEcho = !partnerLiked ? '' : liked ? '彼此都喜欢' : `${resolveAuthorName(couple, partnerRole, this.myRole)} 喜欢了`
     return { liked, likeCount, partnerLiked, likeEcho }
   },
 
@@ -2032,11 +2076,36 @@ Page({
     })
   },
 
+  gallerySources(media: MediaState) {
+    return [...media.images, ...media.livePhotos.map(photo => photo.cover)]
+  },
+
+  liveAlbumOrigin(id: string) {
+    // Older album pages omit the event for live covers. Only trust this exact viewer visit.
+    if (typeof getCurrentPages !== 'function' || this.dayMemoryEvent || this.fromCurated) return null
+    const stack = getCurrentPages()
+    const album = stack[stack.length - 2] as unknown as {
+      route: string
+      data: { albumViewer?: { attempt: number; photo: { id: string; original: string; live: boolean } } }
+      albumReturn?: { owner: string; photoId: string; attempt: number; dayPanel?: unknown }
+      currentLikeOwner?: () => string
+    } | undefined
+    if (album?.route !== 'pages/moments/moments') return null
+    const saved = album.albumReturn
+    const viewer = album.data.albumViewer
+    if (!saved?.owner || saved.dayPanel || saved.photoId !== id || !viewer?.photo.live || viewer.photo.id !== id ||
+        viewer.attempt !== saved.attempt || !viewer.photo.original || saved.owner !== album.currentLikeOwner?.()) return null
+    const fileID = viewer.photo.original
+    return { id, fileID, isCurrent: () => album.albumReturn === saved && album.currentLikeOwner?.() === saved.owner &&
+      album.data.albumViewer?.attempt === saved.attempt && album.data.albumViewer.photo.original === fileID }
+  },
+
   albumPhotoPosition(media: MediaState | null, id: string) {
-    const origin = this.albumOriginalPhoto
-    if (!origin || origin.id !== id || !origin.isCurrent() || !media || media.images.length < 2) return 0
+    const origin = this.albumOriginalPhoto ?? this.liveAlbumOrigin(id)
+    if (!origin || origin.id !== id || !origin.isCurrent() || !media) return 0
     // The partner may have reordered the record after the album loaded.
-    return media.images.findIndex(image => image.fileID === origin.fileID) + 1
+    const sources = this.gallerySources(media)
+    return sources.length < 2 ? 0 : sources.findIndex(image => image.fileID === origin.fileID) + 1
   },
 
   canChangeGalleryPage(index: number, momentRevision: number) {
@@ -2048,6 +2117,7 @@ Page({
   onGalleryChange(e: WechatMiniprogram.CustomEvent<{ current: number; source: string }>) {
     const { current, source } = e.detail
     if (source === 'touch' && this.canChangeGalleryPage(current, e.currentTarget.dataset.momentRevision)) {
+      this.stopLivePlayback()
       this.setData({ galleryIndex: current })
     }
   },
@@ -2056,6 +2126,7 @@ Page({
     const { index, momentRevision } = e.currentTarget.dataset
     if (!this.canChangeGalleryPage(index, momentRevision)) return
     lightHaptic()
+    this.stopLivePlayback()
     this.setData({ galleryIndex: index })
   },
 
@@ -2065,11 +2136,12 @@ Page({
     if (this.refreshOnShow || this.data.loading || this.neighborNavigation || !item || item.id !== momentId ||
         momentRevision !== this.data.neighborMomentRevision ||
         photoPosition !== this.albumPhotoPosition(this.currentMedia(), item.id) ||
-        !item.images.some(image => image.position === photoPosition)) return
+        !item.photoSlots.some(slot => slot.position === photoPosition)) return
+    this.stopLivePlayback()
     this.commentScrollRevision++
     this.setData({ galleryIndex: photoPosition - 1 }, () => {
       if (momentRevision !== this.data.neighborMomentRevision || this.data.galleryIndex !== photoPosition - 1) return
-      wx.pageScrollTo({ selector: `#detail-photo-${photoPosition}`, duration: 0 })
+      wx.pageScrollTo({ selector: '#detail-photo-gallery', duration: 0 })
     })
   },
 
@@ -2592,7 +2664,7 @@ Page({
     const view = ({ src, key }: MediaSource): MediaView => ({ src, key })
     const imageView = (image: MediaSource): ImageView => ({ ...view(image), failed: image.failed })
     const images: DetailVO['images'] = []
-    const photoSlots = media.images.map((image, index) => {
+    const photoSlots: DetailVO['photoSlots'] = media.images.map((image, index) => {
       const position = index + 1
       // Keep each swipe position stable as signed URLs arrive out of order.
       if (!image.src) return { position, imageIndex: -1 }
@@ -2602,13 +2674,17 @@ Page({
         isGif: /\.gif(?:[?#]|$)/i.test(image.fileID) || /\.gif(?:[?#]|$)/i.test(image.src),
         ...(!image.failed && image.src === image.failedImageSrc ? { awaitingRecovery: true } : {}),
       })
-      const height = image.photoRatio ? Math.min(840, Math.max(440, 670 * image.photoRatio / 100)) : undefined
+      const height = image.photoRatio ? Math.min(900, Math.max(440, 670 * image.photoRatio / 100)) : undefined
       return { position, imageIndex, height }
+    })
+    media.livePhotos.forEach((_, liveIndex) => {
+      photoSlots.push({ position: photoSlots.length + 1, imageIndex: -1, liveIndex, height: 520 })
     })
     return {
       images, photoSlots,
       imgCount: images.length,
-      photoCount: media.images.length,
+      photoCount: photoSlots.length,
+      filmPhotoCount: media.images.filter(image => image.fileID).length + media.livePhotos.filter(photo => photo.cover.fileID).length,
       availableImageCount: imageAlbumUrls(media.images).length,
       videos: media.video.src || (media.video.fileID && media.video.failed) ? [view(media.video)] : [],
       videoCover: view(media.videoCover),
@@ -2743,23 +2819,33 @@ Page({
 
   onOpenCapsule(e: WechatMiniprogram.BaseEvent) {
     const { item, capsuleCover, capsuleOpening, neighborMomentRevision, loading } = this.data
-    if (!item?.capsuleUnlocked || !capsuleCover || capsuleOpening || loading || this.neighborNavigation ||
+    const replay = e.currentTarget.dataset.replay === true
+    if (!item?.capsuleUnlocked || item.capsuleLocked || replay === capsuleCover || capsuleOpening || this.data.capsuleBurst ||
+        loading || this.neighborNavigation || this.refreshOnShow || this.bootState === 'unloaded' ||
         e.currentTarget.dataset.momentRevision !== neighborMomentRevision) return
     const { capsuleKey } = item
-    const isCurrent = () => this.bootState !== 'unloaded' && this.data.item?.capsuleKey === capsuleKey && this.data.capsuleOpening
-    openedCapsules.add(capsuleKey)
-    try {
-      wx.setStorageSync(CAPSULE_OPENED_STORAGE, [...new Set([...readOpenedCapsules(), capsuleKey])])
-    } catch { /* 同一小程序会话内仍记住拆封。 */ }
-    this.setData({ capsuleOpening: true })
+    this.clearCapsuleBurst()
+    const run = ++this.capsuleRun
+    const isCurrent = () => run === this.capsuleRun && this.bootState !== 'unloaded' && !this.refreshOnShow &&
+      this.data.item?.capsuleKey === capsuleKey && this.data.item.capsuleUnlocked
+    this.setData({ capsuleOpening: true, capsuleRevealed: false })
     lightHaptic?.()
-    this.capsuleHapticTimer = setTimeout(() => {
-      if (isCurrent() && !this.refreshOnShow) lightHaptic?.()
-    }, 140)
     this.capsuleTimer = setTimeout(() => {
       if (!isCurrent()) return
       const canInteract = !item.isSystem
-      this.setData({ capsuleCover: false, capsuleOpening: false, capsuleRevealed: true, canInteract })
+      this.setData({ capsuleCover: false, capsuleOpening: false, capsuleRevealed: true, capsuleBurst: true, canInteract }, () => {
+        if (!isCurrent()) return
+        this.capsuleBurstTimer = setTimeout(() => {
+          if (!isCurrent()) return
+          this.setData({ capsuleBurst: false })
+          if (replay) return
+          openedCapsules.add(capsuleKey)
+          try {
+            wx.setStorageSync(CAPSULE_OPENED_STORAGE, [...new Set([...readOpenedCapsules(), capsuleKey])])
+          } catch { /* 本次会话仍记住拆封。 */ }
+        }, 640)
+      })
+      if (replay) return
       const { commentState, likeState, loadRevision } = this
       if (!canInteract || !commentState || !likeState || !this.isActiveCommentState(commentState)) return
       const changes = new Map<string, CommentVO | null>()
@@ -2768,12 +2854,29 @@ Page({
       void this.loadCommentAuthors(commentState, loadRevision).catch(() => undefined)
       void this.loadComments(commentState, loadRevision, changes)
       void this.loadInteractions(likeState, loadRevision, { likes: true, neighbors: false })
-    }, 260)
+    }, 420)
+  },
+
+  likeFeedbackRevision: 0,
+  clearMutualLikeGlow() {
+    this.likeFeedbackRevision++
+    if (this.mutualLikeTimer !== undefined) clearTimeout(this.mutualLikeTimer)
+    this.mutualLikeTimer = undefined
+    if (this.data.mutualLikeGlow) this.setData({ mutualLikeGlow: false })
+  },
+
+  clearCapsuleBurst() {
+    this.capsuleRun++
+    if (this.capsuleTimer !== undefined) clearTimeout(this.capsuleTimer)
+    if (this.capsuleBurstTimer !== undefined) clearTimeout(this.capsuleBurstTimer)
+    this.capsuleTimer = this.capsuleBurstTimer = undefined
+    if (this.data.capsuleOpening || this.data.capsuleBurst) this.setData({ capsuleOpening: false, capsuleBurst: false })
   },
 
   onUnload() {
-    if (this.capsuleTimer !== undefined) clearTimeout(this.capsuleTimer)
-    if (this.capsuleHapticTimer !== undefined) clearTimeout(this.capsuleHapticTimer)
+    cancelCuratedSheet(this)
+    this.clearCapsuleBurst()
+    this.clearMutualLikeGlow()
     this.cancelSavePhotoLoading()
     this.moreScrollRevision++
     if (this.commentState) flushCommentDraft(this.commentState.draftKey)
@@ -2829,9 +2932,12 @@ Page({
   },
 
   onHide() {
+    cancelCuratedSheet(this, true)
+    this.clearCapsuleBurst()
+    this.clearMutualLikeGlow()
     this.moreScrollRevision++
     if (this.commentState) flushCommentDraft(this.commentState.draftKey)
-    if (this.previewingImage || this.data.postcardOpen || this.savingPhotoDialog) {
+    if (this.previewingImage || this.data.postcardOpen || this.data.filmPhotos.length > 0 || this.savingPhotoDialog) {
       // 相册接口可能在 onShow 之前完成，保留这次系统弹窗的返页标记。
       if (this.savingPhotoDialog) this.previewingImage = true
       this.imagePreview = null
@@ -2848,7 +2954,7 @@ Page({
     this.hideRevision++
     this.cancelSavePhotoLoading()
     this.refreshOnShow = true
-    this.setData({ moreOpen: false, moreScrollTarget: '',
+    this.setData({ moreOpen: false, moreScrollTarget: '', commentStampOpen: false,
       commentDraft: this.data.commentDraft, commentInputRevision: this.data.commentInputRevision + 1 })
     this.retireSameDayActions()
     const panel = this.data.placeMemories
@@ -3433,8 +3539,8 @@ Page({
     const item = this.moreActionMoment(e)
     const media = this.currentMedia()
     const scope = this.commentState
-    const image = media?.images[this.data.galleryIndex]
-    if (!item?.imgCount || this.data.savingPhoto || !scope || !this.isActiveCommentState(scope) || !media) return
+    const image = media && this.gallerySources(media)[this.data.galleryIndex]
+    if (!item?.photoCount || this.data.savingPhoto || !scope || !this.isActiveCommentState(scope) || !media) return
     if (!image?.fileID) {
       wx.showToast({ title: '当前照片还没加载好，请稍后再试', icon: 'none' })
       return
@@ -3534,12 +3640,36 @@ Page({
     const isUsable = (source: MediaSource) => source.fileID && !source.failed &&
       (!source.failedImageSrc || source.src !== source.failedImageSrc) &&
       (!source.failedPreviewSrc || imagePreviewUrl(source) !== source.failedPreviewSrc)
-    const selected = media?.images[this.data.galleryIndex]
+    const selected = covers[this.data.galleryIndex]
     const cover = selected && isUsable(selected) ? selected : covers.find(isUsable)
     // 原始文件由明信片组件解析，避免把列表缩略图拉伸进高清存图。
     lightHaptic()
     this.previewDeletionRevision = momentDeletionRevision
-    this.setData({ moreOpen: false, moreScrollTarget: '', postcardOpen: true, postcardImageUrl: cover?.fileID ?? '' })
+    this.setData({ moreOpen: false, moreScrollTarget: '', postcardOpen: true, postcardImageUrl: cover?.fileID ?? '',
+      sheetAttempt: openCuratedSheet(this, () => this.onClosePostcard()) })
+  },
+
+  onOpenFilmStrip(e: WechatMiniprogram.BaseEvent) {
+    const item = this.visibleMoment()
+    const { momentId, momentRevision } = e.currentTarget.dataset
+    if (!this.data.moreOpen || !item || !this.data.canInteract || item.capsuleLocked || this.data.capsuleCover ||
+        item.id !== momentId || momentRevision !== this.data.neighborMomentRevision || this.data.loading ||
+        this.refreshOnShow || this.neighborNavigation) return
+    const media = this.currentMedia()
+    if (!media) return
+    const sources = this.gallerySources(media)
+    const filmInitialIndex = sources.slice(0, this.data.galleryIndex).filter(photo => photo.fileID).length
+    const filmPhotos = sources
+      .filter(photo => photo.fileID)
+      .map(photo => ({ fileID: photo.fileID, url: imagePreviewUrl(photo) || photo.fileID }))
+    if (filmPhotos.length < 2) return
+    lightHaptic()
+    this.previewDeletionRevision = momentDeletionRevision
+    this.setData({ moreOpen: false, moreScrollTarget: '', filmPhotos, filmInitialIndex })
+  },
+
+  onCloseFilmStrip() {
+    this.setData({ filmPhotos: [] })
   },
 
   onPostcardPreviewStart() {
@@ -3553,6 +3683,7 @@ Page({
   },
 
   onClosePostcard() {
+    cancelCuratedSheet(this)
     this.onPostcardPreviewCancel()
     this.setData({ postcardOpen: false, postcardImageUrl: '' })
   },
@@ -4301,9 +4432,13 @@ Page({
     const pending = { state, optimistic: { liked: nextLiked, likeCount, partnerLiked: state.confirmed.partnerLiked } }
     state.writeRevision++
     this.pendingLikeWrites.set(state.momentId, pending)
+    this.clearMutualLikeGlow()
+    const feedback = this.likeFeedbackRevision
+    const started = Date.now()
     this.setData({
-      liking: true, likePopRevision: nextLiked ? this.data.neighborMomentRevision : -1,
+      liking: true, likePopRevision: nextLiked && !fromCaption ? this.data.neighborMomentRevision : -1,
       captionLikeRevision: fromCaption ? this.data.neighborMomentRevision : -1, ...this.likeView(pending.optimistic),
+      ...(nextLiked ? { likeEcho: this.data.likeEcho } : {}),
     })
     if (nextLiked) lightHaptic()
     try {
@@ -4320,6 +4455,19 @@ Page({
       state.hasConfirmed = true
       const partnerLiked = likes.summaryUnavailable ? state.confirmed.partnerLiked : role === 'A' ? likes.likedByB : likes.likedByA
       state.confirmed = { liked, likeCount: count, partnerLiked }
+      if (nextLiked && !likes.summaryUnavailable && likes.likedByA === true && likes.likedByB === true &&
+          likes.count === 2 && feedback === this.likeFeedbackRevision) {
+        const resonate = () => {
+          if (feedback !== this.likeFeedbackRevision || this.likeState !== state || !this.isActiveCommentState(scope) ||
+              this.refreshOnShow || this.neighborNavigation || !state.confirmed.liked || !state.confirmed.partnerLiked) return
+          this.setData({ mutualLikeGlow: true })
+          mediumHaptic?.()
+          this.mutualLikeTimer = setTimeout(() => this.clearMutualLikeGlow(), 550)
+        }
+        const delay = (fromCaption ? 460 : 270) - (Date.now() - started)
+        if (delay > 0) this.mutualLikeTimer = setTimeout(resonate, delay)
+        else resonate()
+      }
       const failed = this.failedInteractions
       if (!likes.summaryUnavailable) failed.likes = false
       this.setData({
@@ -4334,6 +4482,7 @@ Page({
     } catch (err) {
       const failure = err as { business?: boolean; resultUncertain?: boolean }
       const active = () => state === this.likeState && this.isCommentOwner(scope)
+      if (active()) this.clearMutualLikeGlow()
       if (failure?.business && !failure.resultUncertain) {
         if (active()) {
           this.setData(this.likeView(state.confirmed))
@@ -4396,6 +4545,7 @@ Page({
       canDelete: c.authorRole === this.myRole && (!c.authorOpenid || c.authorOpenid === this.myOpenid),
       canCopy: Boolean(preview),
       responsePreview,
+      ...(isCommentStampId(c.stampId) ? { stamp: commentStamps[c.stampId] } : {}),
       ...(typeof c.replyToCommentId === 'string' && c.replyToCommentId ? { replyToCommentId: c.replyToCommentId } : {}),
       actionLabel: preview ? `评论操作：${preview}` : '评论操作',
       createdAt,
@@ -4438,7 +4588,9 @@ Page({
     const draft = readCommentDraft(state.draftKey)
     const request = draft.pending.find(pending => pending.requestId === requestId)
     if (!request || request.attempts !== attempt) return false
-    const matchesDraft = draft.revision === revision && matchesCommentDraft(request, draft.text.trim(), draft.responseOrigin?.id)
+    const matchesDraft = draft.revision === revision && (request.stampId
+      ? 'sent' in result && !draft.text.trim() && request.replyToCommentId === draft.responseOrigin?.id
+      : matchesCommentDraft(request, draft.text.trim(), draft.responseOrigin?.id))
     if (matchesDraft) {
       if ('sent' in result) {
         draft.text = ''
@@ -4489,18 +4641,41 @@ Page({
     return this.submitComment({ requestId })
   },
 
-  async submitComment({ keyboardValue, requestId }: { keyboardValue?: string; requestId?: string } = {}) {
+  onToggleCommentStamps(e: WechatMiniprogram.BaseEvent) {
+    if (e.currentTarget.dataset.revision !== this.data.commentActionRevision || !this.data.canInteract ||
+      this.data.item?.capsuleLocked || this.data.commentSubmitting || this.data.loading ||
+      this.refreshOnShow || this.neighborNavigation) return
+    const commentStampOpen = !this.data.commentStampOpen
+    this.setData({ commentStampOpen })
+    if (commentStampOpen) wx.hideKeyboard?.({ fail: () => {} })
+  },
+
+  onCommentFocus(e: WechatMiniprogram.BaseEvent) {
+    if (e.currentTarget.dataset.commentInputRevision !== this.data.commentInputRevision || !this.data.commentStampOpen) return
+    this.setData({ commentStampOpen: false })
+  },
+
+  onSubmitCommentStamp(e: WechatMiniprogram.BaseEvent) {
+    const { stampId, revision } = e.currentTarget.dataset
+    if (!this.data.commentStampOpen || revision !== this.data.commentActionRevision || this.data.loading ||
+      !isCommentStampId(stampId)) return
+    return this.submitComment({ stampId })
+  },
+
+  async submitComment({ keyboardValue, requestId, stampId }: {
+    keyboardValue?: string; requestId?: string; stampId?: CommentStampId
+  } = {}) {
     const state = this.commentState
-    if (!state || this.data.item?.id !== state.momentId || !this.data.canInteract ||
+    if (!state || this.data.item?.id !== state.momentId || !this.data.canInteract || this.data.item.capsuleLocked ||
       this.refreshOnShow || this.neighborNavigation || !this.isActiveCommentState(state)) return
     const submitting = this.data.commentSubmitting || commentSubmissions.has(state.draftKey)
     if (submitting && keyboardValue === undefined) return
     const draft = readCommentDraft(state.draftKey)
-    const text = (keyboardValue ?? draft.text).trim()
-    const matching = draft.pending.find(request => matchesCommentDraft(request, text, draft.responseOrigin?.id))
+    const text = stampId ? commentStamps[stampId].label : (keyboardValue ?? draft.text).trim()
+    const matching = draft.pending.find(request => matchesCommentDraft(request, text, draft.responseOrigin?.id, stampId))
     const previous = requestId ? draft.pending[0] : matching
     // 旧页面上的重试操作可能已由另一个页面确认。
-    const usesDisplayedDraft = keyboardValue === undefined || text === this.data.commentDraft.trim()
+    const usesDisplayedDraft = !stampId && (keyboardValue === undefined || text === this.data.commentDraft.trim())
     if (requestId ? requestId !== previous?.requestId : usesDisplayedDraft && this.data.commentRetryDraft !== !!matching) {
       this.setData(commentDraftView(draft))
       return
@@ -4512,6 +4687,7 @@ Page({
       delete draft.rejection
     }
     const content = requestId ? previous?.content : text
+    const selectedStampId = previous ? previous.stampId : stampId
     const replyToCommentId = previous ? previous.replyToCommentId : draft.responseOrigin?.id
     const replyPreview = previous ? previous.replyPreview : draft.responseOrigin?.preview
     const tooLong = !previous && [...text].length > 500
@@ -4519,6 +4695,7 @@ Page({
       content,
       requestId: previous?.requestId ?? `${Date.now()}_${Math.random().toString(36).slice(2, 12)}`,
       attempts: (previous?.attempts ?? 0) + 1,
+      ...(selectedStampId ? { stampId: selectedStampId } : {}),
       ...(replyToCommentId ? { replyToCommentId } : {}),
       ...(replyPreview ? { replyPreview } : {}),
     } : null
@@ -4551,7 +4728,8 @@ Page({
     let comment: MomentComment | undefined
     try {
       // 只换发送按钮的版本，不重建正在编辑的输入框。
-      this.setData({ ...view, commentSubmitting: true, commentSendRevision: this.data.commentSendRevision + 1 })
+      this.setData({ ...view, ...(request.stampId ? { commentStampOpen: false } : {}),
+        commentSubmitting: true, commentSendRevision: this.data.commentSendRevision + 1 })
       comment = await this.sendCommentRequest(state, request, draft)
       if (comment && originId && comment.replyToCommentId === originId && revision === this.loadRevision && this.isActiveCommentState(state)) {
         const rows = [...this.data.comments, ...this.data.commentsAfterGap]
@@ -4589,13 +4767,18 @@ Page({
     state.deletedDuringSubmit = deletedDuringSubmit
     this.pendingCommentWrites.set(state.draftKey, state)
     try {
-      const c = await addComment(state.momentId, request.content, requestId, request.replyToCommentId)
+      const c = await addComment(state.momentId, request.content, requestId, request.replyToCommentId, request.stampId)
       markMomentsListStale()
       this.finishCommentDraft(state, requestId, attempts, draft.revision, { sent: true })
       const deleted = deletedDuringSubmit.has(c.id) || state.pendingDeletes.has(c.id)
       if (this.isActiveCommentState(state)) {
         wx.vibrateShort({ type: 'light' })
-        if (!deleted) this.applyCommentReceipt(state, c)
+        if (!deleted) {
+          this.applyCommentReceipt(state, c)
+          if (request.stampId && !isCommentStampId(c.stampId) && !this.refreshOnShow) {
+            wx.showToast({ title: '已按文字留言发送', icon: 'none' })
+          }
+        }
       }
       if (!deleted) return c
     } catch (err) {
@@ -4608,7 +4791,7 @@ Page({
         // 旧云可能在查幂等记录前就拒绝。超长内容从未通过长度校验。
         const matchesDraft = this.finishCommentDraft(state, requestId, attempts, draft.revision, { rejected: msg })
         if (!matchesDraft && !this.refreshOnShow && this.isActiveCommentState(state)) {
-          wx.showToast({ title: '上一条留言未发送，当前草稿已保留', icon: 'none' })
+          wx.showToast({ title: request.stampId ? msg : '上一条留言未发送，当前草稿已保留', icon: 'none' })
         }
         return
       } else if (state !== this.commentState) {

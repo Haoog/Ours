@@ -41,6 +41,16 @@ The Mini Program currently has three tabs: **Home (首页) / Memories (回忆) /
 
 Shared collections support adding memories from their detail page and rearranging entries together. Sealed capsules can be added once they open. Postcards are also available from Us and monthly recaps.
 
+### Five creative features
+
+| Feature | Where to find it |
+| --- | --- |
+| Partner’s Favorites (偏爱手账) | In Us, record small preferences by person and category, and pin entries for quick access. |
+| Today’s Draw (今日签筒) | From Home or Us, draw dinner ideas, weekend plans, or unfulfilled wishes. Dinner and weekend entries can include a photo. |
+| Darkroom Contact Sheets | In a memory’s details, choose photos and save a 2, 3, 4, 6, or 9-frame sheet. |
+| Our Annual Issue | From Memories → Recaps or Us, browse annual stats and memory highlights. |
+| Paper Comment Stamps and Screening Room Sound | Send a stamp in a memory’s comments. In a memory reel, choose silence, light rain, or vinyl ambience. |
+
 ## Technology
 
 | Component | Technology |
@@ -57,17 +67,19 @@ Shared collections support adding memories from their detail page and rearrangin
 .
 |-- miniprogram/               # WeChat Mini Program
 |   |-- pages/                # Home, memories, profile, composer, details, activation, invites
+|   |   `-- moment-detail/components/film-strip-sheet/
 |   |-- custom-tab-bar/       # Custom bottom navigation
 |   |-- subpages/             # Anniversaries, places map, backup, and other subpages
-|   |   |-- curated/          # Shared collections
+|   |   |-- curated/components/ # memory-reel, postcard-sheet
+|   |   |-- lover-notes/       # Partner’s Favorites
+|   |   |-- picks/             # Today’s Draw
+|   |   |-- zine/              # Our Annual Issue
 |   |   `-- wishes/           # Shared wishes
 |   |-- components/           # Shared components (also includes Live Photo and the places map)
 |   |   |-- bottom-sheet/
 |   |   |-- collection-cover/
 |   |   |-- empty-state/
-|   |   |-- memory-reel/
 |   |   |-- nav-bar/
-|   |   |-- postcard-sheet/
 |   |   |-- thumbnail-image/
 |   |   |-- ui-icon/
 |   |   `-- voice-wave/
@@ -78,6 +90,9 @@ Shared collections support adding memories from their detail page and rearrangin
 |-- cloudfunctions/
 |   |-- ours/                 # Mini Program application backend
 |   |   |-- curated.js        # Shared collection operations
+|   |   |-- lover-notes.js    # Shared preferences
+|   |   |-- picks.js          # Draw entries and photo quotas
+|   |   |-- annual-zine.js    # Annual issue
 |   |   `-- wishes.js         # Shared wish operations
 |   |-- admin-api/            # Web admin console backend
 |   `-- cos-trial/            # COS trial backend
@@ -90,7 +105,7 @@ Shared collections support adding memories from their detail page and rearrangin
 `-- README.en.md              # English README
 ```
 
-The nine subpackages are `pages/moment-detail`, `pages/compose`, `pages/bind`, `subpages/curated`, `subpages/map`, `subpages/anniversaries`, `subpages/wishes`, `subpages/backup`, and the independent `cos-trial` package. See [`miniprogram/app.json`](./miniprogram/app.json). Wishes use `couples.wishes` and `couples.wishVersion`. Memories store optional `moments.mood` and `moments.unlockDate`.
+The twelve subpackages are `pages/moment-detail`, `pages/compose`, `pages/bind`, `subpages/curated`, `subpages/map`, `subpages/anniversaries`, `subpages/wishes`, `subpages/backup`, `subpages/lover-notes`, `subpages/picks`, `subpages/zine`, and the independent `cos-trial` package. See [`miniprogram/app.json`](./miniprogram/app.json). Wishes use `couples.wishes` and `couples.wishVersion`. Memories store optional `moments.mood` and `moments.unlockDate`. Preferences and draw entries use `couples.loverNotes` and `couples.picks`, respectively. Draw photos use `moments/{coupleId}/picks/*`, and comment stamps use `moment_comments.stampId`.
 
 ## Getting started
 
@@ -208,7 +223,8 @@ Run these commands from the **repository root**:
 | `npm run typecheck` | Check Mini Program TypeScript types. |
 | `npm run verify:core` | Verify core workflows with a local mock database and WeChat APIs, without connecting to production data. |
 | `npm run verify:frontend` | Run regressions for page interactions, lifecycle, and accessibility. |
-| `npm run verify:features` | Verify features such as search, media, uploads, and backups. |
+| `npm run verify:features` | Verify search, media, uploads, backups, and creative features. |
+| `cd web && npm run build && npm test` | Build the standalone web app and run unit, browser, and Service Worker regressions. Requires Node.js 22, Chrome/Chromium, and Playwright for Node and Python. |
 | `npm run verify:curated` | Verify curated collections and collection covers. |
 | `npm --prefix admin-web ci` | Install admin console dependencies. |
 | `npm run admin:dev` | Start the admin development server; configure `admin-web/.env` first. |
@@ -241,5 +257,6 @@ Run these commands from the **repository root**:
 - [Cloud deployment: database, indexes, functions, and quotas](./cloud/README.md) (Chinese)
 - [Admin console: local development, initial authorization, and deployment](./admin-web/README.md) (Chinese)
 - [Product documentation: design, historical features, and change history](./docs/产品功能说明.md) (Chinese)
+- [Pre-delivery adversarial checklist](./docs/交付自检清单.md) (Chinese)
 
 Questions and suggestions are welcome through [GitHub Issues](https://github.com/Haoog/Ours/issues). Pull requests are welcome too.

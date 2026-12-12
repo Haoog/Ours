@@ -41,7 +41,7 @@ test('stable IDs use source and original ID, and survive .ours round trip', asyn
 test('imports real moment media counters and skips inconsistent counters without losing media', async () => {
   const normal = await prepareWxMemories(input([moment({
     images: [photo], videos: [video], videoCover: cover,
-    hasImage: true, hasVoice: false, hasLivePhoto: false,
+    hasImage: true, hasVideo: true, hasVoice: false, hasLivePhoto: false,
     mediaItems: 3, mediaBytes: jpeg.size + mp4.size + png.size,
   })]));
   assert.equal(normal.ready.length, 1);
@@ -99,6 +99,8 @@ test('keeps text, photos and playable live tracks while reporting omitted tracks
     moment({ images: [photo], livePhotos: [{ cover, video }], voices: [{ fileID: voice }],
       hasImage: true, hasLivePhoto: true, hasVoice: true, mediaItems: 4,
       mediaBytes: jpeg.size + png.size + mp4.size + voiceBlob.size }),
+    moment({ _id: 'live-only', hasImage: true, hasLivePhoto: true, hasVideo: false,
+      livePhotos: [{ cover, video }], mediaItems: 2, mediaBytes: png.size + mp4.size }),
     moment({ _id: 'cover-only', livePhotos: [{ cover }] }),
     moment({ _id: 'bad-clip', livePhotos: [{ cover, video: badClip }] }),
     moment({ _id: 'voice-only', content: '', voices: [{ fileID: voice }] }),
@@ -106,10 +108,11 @@ test('keeps text, photos and playable live tracks while reporting omitted tracks
   ], { space: { curatedBooks: [{ id: 'one' }, { id: 'two' }] } });
   prepared.mediaByFileID = new Map([...media, [voice, voiceBlob], [badClip, badClipBlob]]);
   const result = await prepareWxMemories(prepared);
-  assert.equal(result.ready.length, 4);
+  assert.equal(result.ready.length, 5);
   assert.equal(result.ready[0].memory.text, '原文');
   assert.deepEqual(result.ready.map(item => item.memory.media.map(file => file.type)), [
-    ['image/jpeg', 'image/png', 'video/mp4'], ['image/png'], ['image/png'], Array(9).fill('image/jpeg'),
+    ['image/jpeg', 'image/png', 'video/mp4'], ['image/png', 'video/mp4'],
+    ['image/png'], ['image/png'], Array(9).fill('image/jpeg'),
   ]);
   assert.equal(result.skipped.length, 1);
   assert.match(result.skipped[0].reason, /语音/);
@@ -123,6 +126,8 @@ test('skips whole records with invalid or oversized standard media', async () =>
   await skip(moment({ images: [photo], videos: [video], attachments: ['elsewhere'] }), /其他媒体/);
   await skip(moment({ images: ['cloud://test/missing'], hasImage: true }), /缺失/);
   await skip(moment({ hasImage: true }), /其他媒体/);
+  await skip(moment({ hasVideo: true }), /其他媒体/);
+  await skip(moment({ videos: [video], hasVideo: video }), /其他媒体/);
   await skip(moment({ images: [photo], hasImage: photo }), /其他媒体/);
   await skip(moment({ images: [video] }), /格式/);
   const unknown = input([moment({ images: [photo] })]);

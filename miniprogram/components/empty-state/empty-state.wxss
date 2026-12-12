@@ -49,4 +49,11 @@ button.empty-state__action {
 }
 
 .empty-state__action::after { border: 0; }
-.u-press { opacity: 0.84; transform: scale(0.985); }
+.empty-state--compact { gap: 6rpx; padding: 18rpx 20rpx; }
+.empty-state--compact .empty-state__art { width: 136rpx; height: 136rpx; }
+.empty-state--compact .empty-state__title { font-size: 30rpx; }
+.empty-state--compact .empty-state__action { margin-top: 8rpx; }
+.u-press { opacity: 0.84; transform: scale(0.978); }
+@media (prefers-reduced-motion: reduce) {
+  .u-press { transform: none; }
+}

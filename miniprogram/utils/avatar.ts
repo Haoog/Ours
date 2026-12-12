@@ -71,7 +71,3 @@ export function pickLocalAvatar(): Promise<string> {
     })
   })
 }
-
-export function canEditAvatarSlot(slot: 'A' | 'B', myRole: 'A' | 'B'): boolean {
-  return slot === myRole
-}

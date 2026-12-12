@@ -1,16 +1,34 @@
-import { callOurs } from './cloud-api'
+import { callOurs, followMomentChanges } from './cloud-api'
 import { captureCoupleWriteSession, getSession } from './session'
 import { resolveCloudUrls, seedCachedUrls } from '../utils/cloud-url-cache'
 
 type Source = { id: string; excerpt: string; src: string; original?: string; fileID?: string }
-export type CollectionCover = { excerpt: string; src: string; original: string; stored: boolean }
+export type CollectionCover = { excerpt: string; src: string; original: string; stored: boolean; readonly fileID?: string }
 type Waiter = (value: CollectionCover | null) => void
 type PendingCover = { id: string; waiters: Waiter[] }
-const cache = new Map<string, { value: CollectionCover; until: number }>()
+const cache = new Map<string, { id: string; value: CollectionCover; until: number }>()
 let scope = ''
 let activeCapture: ReturnType<typeof captureCoupleWriteSession> | null = null
 let pending = new Map<string, PendingCover>()
-let inFlight = new Map<string, Waiter[]>()
+let inFlight = new Map<string, PendingCover>()
+
+export function invalidateCollectionCover(momentId?: string): void {
+  for (const [key, entry] of cache) {
+    if (momentId === undefined || entry.id === momentId) cache.delete(key)
+  }
+  for (const queue of [pending, inFlight]) {
+    for (const [key, entry] of queue) {
+      if (momentId !== undefined && entry.id !== momentId) continue
+      queue.delete(key)
+      for (const finish of entry.waiters) finish(null)
+    }
+  }
+  if (!pending.size) pending = new Map()
+}
+
+followMomentChanges?.((coupleId, momentId) => {
+  if (activeCapture?.coupleId === coupleId) invalidateCollectionCover(momentId)
+})
 
 export function readCollectionCover(id: string, version: number): Promise<CollectionCover | null> {
   const session = getSession()
@@ -30,48 +48,60 @@ export function readCollectionCover(id: string, version: number): Promise<Collec
   const running = inFlight
   const capture = activeCapture
   return new Promise(resolve => {
-    const same = queue.get(key)?.waiters || running.get(key)
-    if (same) { same.push(resolve); return }
+    const same = queue.get(key) || running.get(key)
+    if (same) { same.waiters.push(resolve); return }
     queue.set(key, { id, waiters: [resolve] })
     if (queue.size !== 1) return
     setTimeout(async () => {
       if (pending === queue) pending = new Map()
       const keysById = new Map<string, string[]>()
-      for (const [key, { id, waiters }] of queue) {
-        running.set(key, waiters)
-        const keys = keysById.get(id)
+      for (const [key, entry] of queue) {
+        running.set(key, entry)
+        const keys = keysById.get(entry.id)
         if (keys) keys.push(key)
-        else keysById.set(id, [key])
+        else keysById.set(entry.id, [key])
       }
+      const current = (id: string) => running === inFlight && capture.getCurrent() &&
+        keysById.get(id)?.some(key => running.get(key) === queue.get(key))
       const ids = [...keysById.keys()]
       for (let start = 0; start < ids.length; start += 20) {
         const batch = ids.slice(start, start + 20)
         const values = new Map<string, CollectionCover>()
         try {
-          if (running === inFlight && capture.getCurrent()) {
-            const rows = await callOurs<Source[]>('getCollectionCovers', { coupleId: capture.coupleId, ids: batch, signUrls: true })
-            const current = running === inFlight && capture.getCurrent()
-            const unresolved = current ? rows.filter(row => row.src.startsWith('cloud://')).map(row => row.src) : []
-            const signed = current ? rows.flatMap(row => row.fileID && row.src.startsWith('https://')
-              ? [{ fileID: row.fileID, url: row.src }] : []) : []
+          const requested = batch.filter(current)
+          if (requested.length) {
+            const response = await callOurs<Source[]>('getCollectionCovers', {
+              coupleId: capture.coupleId, ids: requested, signUrls: true,
+            }, { fresh: true })
+            const rows = response.filter(row => current(row.id))
+            const unresolved = rows.filter(row => row.src.startsWith('cloud://')).map(row => row.src)
+            const signed = rows.flatMap(row => row.fileID && row.src.startsWith('https://')
+              ? [{ fileID: row.fileID, url: row.src }] : [])
             if (signed.length) seedCachedUrls(signed)
             const urls = unresolved.length ? await resolveCloudUrls(unresolved) : {}
             for (const row of rows) {
               const stored = Boolean(row.original && (!row.src.startsWith('cloud://') || urls[row.src]))
-              values.set(row.id, { excerpt: row.excerpt, src: urls[row.src] || (stored ? row.src : row.original || row.src),
-                stored, original: stored ? row.original! : '' })
+              const src = urls[row.src] || (stored ? row.src : row.original || row.src)
+              const value: CollectionCover = { excerpt: row.excerpt, src, stored, original: stored ? row.original! : '' }
+              // Preserve the cover's serialized fields. Print callers explicitly copy the ID matching src.
+              const sourceID = src.startsWith('cloud://') ? src :
+                src === row.src || src === urls[row.src] ? (row.fileID || row.src) : ''
+              if (sourceID.startsWith('cloud://')) Object.defineProperty(value, 'fileID', { value: sourceID })
+              values.set(row.id, value)
             }
           }
         } catch { /* The group remains accessible when a cover is unavailable. */ }
         for (const id of batch) {
-          const value = running === inFlight && capture.getCurrent() ? values.get(id) : undefined
+          const value = current(id) ? values.get(id) : undefined
           for (const key of keysById.get(id)!) {
+            const entry = queue.get(key)!
+            if (running.get(key) !== entry) continue
             running.delete(key)
             if (value) {
               if (cache.size >= 128) cache.delete(cache.keys().next().value!)
-              cache.set(key, { value, until: Date.now() + 60_000 })
+              cache.set(key, { id, value, until: Date.now() + 60_000 })
             }
-            for (const finish of queue.get(key)!.waiters) finish(value ?? null)
+            for (const finish of entry.waiters) finish(value ?? null)
           }
         }
       }

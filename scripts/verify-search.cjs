@@ -4,6 +4,7 @@ const fs = require('fs')
 const path = require('node:path')
 const vm = require('vm')
 const ts = require('../node_modules/typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 
 const pending = []
 const calls = []
@@ -220,7 +221,7 @@ async function main() {
   }
   const newPage = (overrides = {}, pageWx = wx) => {
     let definition
-    vm.runInNewContext(source, { require: id => overrides[id] ?? modules[id], exports: {}, Page: page => { definition = page }, wx: pageWx, console, Promise, Date: Clock, Math, Number, Error, Set, setTimeout: schedule, clearTimeout: cancelTimer })
+    vm.runInNewContext(source, { require: id => id === '../../utils/curated-sheet' ? loadCuratedSheet(pageWx) : overrides[id] ?? modules[id], exports: {}, Page: page => { definition = page }, wx: pageWx, console, Promise, Date: Clock, Math, Number, Error, Set, setTimeout: schedule, clearTimeout: cancelTimer })
     definition.setData = function (values, rendered) {
       for (const [key, value] of Object.entries(values)) {
         const albumPhoto = /^feedAlbumPhotos\[(\d+)\]$/.exec(key)
@@ -2032,14 +2033,22 @@ async function main() {
   assert.match(textOf(placeView(node => node.attr?.bindtap === 'onOpenMapPlace')), /本站所有月份/)
   placeTap('onOpenMapPlace')
   await finishPlaceQuery('30,121', undefined, ['park-june', 'park-july'])
-  const picker = () => placeView(node => node.tag === 'wx-picker' && node.attr?.fields === 'month')
+  const picker = () => {
+    if (placeMonth.data.viewMode === 'timeline' && !placeMonth.data.timelineFiltersOpen) placeTap('onToggleTimelineFilters')
+    return placeView(node => node.tag === 'wx-picker' && node.attr?.fields === 'month')
+  }
   const changePlaceMonth = (value, node = picker()) => {
     assert.ok(node, '本站全部回忆应提供月份筛选入口')
     assert.equal(node.attr.mode, 'date')
-    return placeMonth[node.attr.bindchange]({
-      currentTarget: { dataset: { pickerRevision: node.attr['data-picker-revision'] } },
+    const draftRevision = node.attr['data-draft-revision']
+    const change = placeMonth[node.attr.bindchange]({
+      currentTarget: { dataset: { pickerRevision: node.attr['data-picker-revision'], draftRevision } },
       detail: { value },
     })
+    if (draftRevision && placeMonth.data.timelineFiltersOpen && draftRevision === placeMonth.data.filterDraftRevision) {
+      return placeTap('onApplyTimelineFilters')
+    }
+    return change
   }
   const expectIgnoredPicker = async (node, value, month) => {
     const queryCount = calls.length
@@ -2333,6 +2342,9 @@ async function main() {
     if (reason === 'context') {
       if (!placeMonth.data.timelineFiltersOpen) placeTap('onToggleTimelineFilters')
       placeTap('onTogglePhotos')
+      assert.equal(pending.length, 0)
+      assert.equal(placeMonth.data.filterDraft.mediaFilter, 'image')
+      placeTap('onApplyTimelineFilters')
       await finishPlaceQuery('31,121', 6, ['pier-june'], { mediaFilter: 'image' })
     }
     enterPlaceKeyword('桥边')
@@ -2832,13 +2844,15 @@ async function main() {
     } else if (action === 'hide') {
       paged.onHide()
     } else {
+      const photoTab = findNode(pagedView(), node => node.attr?.['data-mode'] === 'photos')
+      assert.equal(photoTab.attr.ariaSelected, true, 'the photo segment owns the saved search anchor')
       tapPaged('onSwitchView', attr => attr['data-mode'] === 'collections')
       assert.equal(measurements.length, 2, 'switching to collections captures its own anchor')
       measurements.pop()()
       collections.resolve({ tags: [], places: [] })
       await tick()
       restoreTimers = []
-      tapPaged('onSwitchView', attr => attr['data-mode'] === 'timeline')
+      tapPaged('onSwitchView', attr => attr['data-mode'] === photoTab.attr['data-mode'])
       assert.equal(restoreTimers.length, 1, 'returning from collections schedules its own restore')
       restoreTimers.shift()()
       restoreTimers = undefined
@@ -3566,7 +3580,20 @@ async function main() {
   ]
   const visibleIds184 = ({ page }) => Array.from(page.data.rows, row => row.key)
   const monthStep = (fixture, offset) => fixture.find(attr => attr.bindtap === 'onStepTimelineMonth' && attr['data-month-offset'] === offset)
-  const pickMonth184 = (fixture, value) => fixture.dispatch(fixture.find(attr => attr.bindchange === 'onPickPlaceMonth'), 'bindchange', { value })
+  const openFilters = fixture => {
+    if (!fixture.page.data.timelineFiltersOpen) fixture.dispatch(fixture.button('onToggleTimelineFilters'))
+    assert.ok(fixture.page.data.filterDraft)
+  }
+  const applyFilters = fixture => {
+    assert.equal(pending.length, 0, '抽屉内调整条件不应提前请求')
+    fixture.dispatch(fixture.button('onApplyTimelineFilters'))
+    assert.equal(fixture.page.data.timelineFiltersOpen, false)
+  }
+  const pickMonth184 = (fixture, value) => {
+    openFilters(fixture)
+    fixture.dispatch(fixture.find(attr => attr.bindchange === 'onPickPlaceMonth'), 'bindchange', { value })
+    applyFilters(fixture)
+  }
   const take184 = async expected => {
     await tick()
     assert.equal(pending.length, 1)
@@ -3599,14 +3626,17 @@ async function main() {
     const shown = show184(fixture)
     await resolve184({ locationKey: '32,121' })
     await shown
-    if (!fixture.page.data.timelineFiltersOpen) fixture.dispatch(fixture.button('onToggleTimelineFilters'))
+    openFilters(fixture)
     fixture.dispatch(fixture.tag('travel'))
-    await resolve184({ tag: 'travel', locationKey: '32,121' })
+    assert.equal(fixture.page.data.filterDraft.filterTag, 'travel')
+    assert.equal(fixture.page.data.filterDraft.locationKey, '32,121')
     pickMonth184(fixture, '2026-12')
     await resolve184(round184Scope)
     assert.equal(monthStep(fixture, 1)?.attr.ariaLabel, '查看下个月的回忆')
     if (photoSearch) {
+      openFilters(fixture)
       fixture.dispatch(fixture.button('onTogglePhotos'))
+      applyFilters(fixture)
       await resolve184({ ...round184Scope, mediaFilter: 'image' })
       fixture.enter('  码头  ')
       fixture.dispatch(fixture.find(attr => attr.bindconfirm === 'onSearchConfirm'), 'bindconfirm')
@@ -3690,11 +3720,12 @@ async function main() {
       fixture.dispatch(next)
       actions = 1
     } else {
-      // The compiled picker is the open control; its native selection/confirm is simulated by bindchange.
+      // 打开抽屉、打开原生选择器、选月确认、提交整组条件。
+      openFilters(fixture)
       const picker = fixture.find(attr => attr.bindchange === 'onPickPlaceMonth')
       assert.equal(picker.attr.value, '2026-12')
       pickMonth184(fixture, '2027-01')
-      actions = 2
+      actions = 4
     }
     await resolve184({ ...scope, year: 2027, month: 1 })
     assert.deepEqual(visibleIds184(fixture), ['pier-jan-photo'])
@@ -3720,6 +3751,7 @@ async function main() {
       fixture.dispatch(beforeHide)
       await tick()
       assert.equal(pending.length, 0, 'a queued tap from before hiding cannot change the restored month')
+      openFilters(fixture)
       assert.equal(fixture.find(attr => attr.bindchange === 'onPickPlaceMonth').attr.value, '1970-01')
     }
     fixture.page.onUnload()
@@ -3731,13 +3763,13 @@ async function main() {
   assert.deepEqual(returnMetrics184.map(({ before, after, reads }) => ({ offset: after - before, reads })), [
     { offset: 0, reads: 1 }, { offset: 0, reads: 1 }, { offset: 0, reads: 2 }, { offset: 0, reads: 1 }, { offset: 0, reads: 0 },
   ])
-  assert.deepEqual(picker184, { actions: 2, reads: 1, ids: ['pier-jan-photo'] })
+  assert.deepEqual(picker184, { actions: 4, reads: 1, ids: ['pier-jan-photo'] })
   assert.deepEqual(shortcut184, { actions: 1, reads: 1, ids: ['pier-jan-photo'] })
   const measureAdjacentCollectionMonth = async preferShortcut => {
     const fixture = await open184()
     const next = monthStep(fixture, 1)
     const before = calls.length
-    let actions = 2
+    let actions = 4
     if (preferShortcut && next) {
       assert.equal(next.attr.ariaLabel, '查看下个月的回忆')
       fixture.dispatch(next)
@@ -3763,7 +3795,7 @@ async function main() {
   const picker256 = await measureAdjacentCollectionMonth(false)
   const shortcut256 = await measureAdjacentCollectionMonth(true)
   console.log(`第256轮全类型地点合辑跨年月份 ${JSON.stringify({ picker256, shortcut256 })}`)
-  assert.deepEqual(picker256, { actions: 2, reads: 1, ids: ['pier-jan-photo', 'jan-text', 'jan-wrong-word'] })
+  assert.deepEqual(picker256, { actions: 4, reads: 1, ids: ['pier-jan-photo', 'jan-text', 'jan-wrong-word'] })
   assert.deepEqual(shortcut256, { ...picker256, actions: 1 })
   await round192(renderMoments)
   await round204(renderMoments)
@@ -3775,16 +3807,21 @@ async function main() {
     const notice = fixture.find(attr => attr.class?.split(/\s+/).includes('filter-undo__summary'))
     return notice ? textOf(notice) : null
   }
+  const select197 = fixture => {
+    openFilters(fixture)
+    fixture.dispatch(fixture.tag('travel'))
+    assert.equal(fixture.page.data.filterDraft.filterTag, 'travel')
+    fixture.dispatch(fixture.button('onTogglePhotos'))
+    assert.equal(fixture.page.data.filterDraft.mediaFilter, 'image')
+    pickMonth184(fixture, '2026-12')
+  }
   const open197 = async () => {
     const fixture = filterFixture()
+    fixture.page.setData({ timelineFiltersOpen: false })
     const shown = show184(fixture)
     await resolve184({})
     await shown
-    fixture.dispatch(fixture.tag('travel'))
-    await resolve184({ tag: 'travel' })
-    fixture.dispatch(fixture.button('onTogglePhotos'))
-    await resolve184({ tag: 'travel', mediaFilter: 'image' })
-    pickMonth184(fixture, '2026-12')
+    select197(fixture)
     await resolve184(round197Scope)
     fixture.enter(draft184)
     return fixture
@@ -3806,12 +3843,8 @@ async function main() {
       fixture.dispatch(undo)
       fixture.dispatch(undo)
     } else {
-      fixture.dispatch(fixture.tag('travel'))
-      await resolve184({ tag: 'travel' })
-      fixture.dispatch(fixture.button('onTogglePhotos'))
-      await resolve184({ tag: 'travel', mediaFilter: 'image' })
-      pickMonth184(fixture, '2026-12')
-      actions += 4 // Two taps plus opening and confirming the native month picker.
+      select197(fixture)
+      actions += 6 // 打开抽屉、标签、照片、选月和确认、提交。
     }
     const restore = await take184(round197Scope)
     if (!fixture.page.data.timelineFiltersOpen) fixture.dispatch(fixture.button('onToggleTimelineFilters'))
@@ -3835,9 +3868,11 @@ async function main() {
   }
   const stalePhotoControls197 = async () => {
     const fixture = await open197()
+    openFilters(fixture)
     const oldPhoto = fixture.button('onTogglePhotos')
     const oldPicker = fixture.find(attr => attr.bindchange === 'onPickPlaceMonth')
     fixture.dispatch(oldPhoto)
+    applyFilters(fixture)
     const withoutPhotos = { tag: 'travel', year: 2026, month: 12 }
     await resolve184(withoutPhotos)
     const undoBeforeScene = undo197(fixture)
@@ -3849,7 +3884,9 @@ async function main() {
     if (afterChange) await resolve184(round197Scope)
     // Use the compiled scene tabs. The secondary request is completed locally.
     const tab = mode => fixture.find(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === mode)
+    openFilters(fixture)
     const photoBeforeScene = fixture.button('onTogglePhotos')
+    fixture.dispatch(fixture.button('onToggleTimelineFilters'))
     fixture.dispatch(tab('map'))
     map.resolve({ places: [], cities: [] })
     await tick()
@@ -3890,7 +3927,8 @@ async function main() {
     assert.equal(fixture.button('onRetry'), undefined)
     restored.resolve({ items: december, total: december.length, hasMore: false })
     await tick()
-    const measured = { actions: undo ? 1 : 2, reads: calls.length - start, duringRead,
+    openFilters(fixture)
+    const measured = { actions: undo ? 1 : 4, reads: calls.length - start, duringRead,
       staleToasts: toasts.length - toastStart, month: fixture.find(attr => attr.bindchange === 'onPickPlaceMonth').attr.value,
       cards: visibleIds184(fixture), draft: fixture.find(attr => attr.bindinput).attr.value,
       submitted: fixture.page.data.submittedKeyword }

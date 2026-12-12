@@ -1,6 +1,18 @@
 import { MapPlace } from '../../services/types'
 import { getMapTheme, ThemeId } from '../../services/theme'
 
+declare global {
+  namespace WechatMiniprogram {
+    // The installed API typings omit the native <map> polyline property.
+    interface MapPolyline {
+      points: Array<{ latitude: number; longitude: number }>
+      color: string
+      width: number
+      dottedLine: boolean
+    }
+  }
+}
+
 type MarkerState = {
   nextId: number
   ids: Map<string, number>
@@ -24,6 +36,7 @@ function calloutStyle(selected: boolean, colors: MarkerState['colors']) {
 Component({
   properties: {
     places: { type: Array, value: [] },
+    polyline: { type: Array, value: [] as WechatMiniprogram.MapPolyline[] },
     selectedId: { type: String, value: '' },
     overview: { type: Boolean, value: true },
     themeId: { type: String, value: 'lavender' },

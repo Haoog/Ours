@@ -1697,7 +1697,9 @@ test('第164轮：搜索三页回包投影保留游标、媒体和旧协议', as
   assert.equal(action, 'listMoments')
   assert.equal(Object.hasOwn(request, 'searchListProjection'), false)
   assert.ok(ordinary.items[0].imagePreviews.length > 0)
-  assert.deepEqual(await current.cloud.call(action, { ...request, searchListProjection: true }), structuredClone(ordinary))
+  const { cachedDate, ...ordinaryWireFields } = structuredClone(ordinary)
+  assert.match(cachedDate, /^\d{4}-\d{2}-\d{2}$/)
+  assert.deepEqual(await current.cloud.call(action, { ...request, searchListProjection: true }), ordinaryWireFields)
 })
 
 function recapPosts(month, count, firstSixTextOnly = false) {
@@ -1943,7 +1945,7 @@ test('第470批 首页主题使用原有摘要读取，覆盖聚合、投影回�
     const recent = await cloud.call('listMoments', homePublication)
     assert.deepEqual(recent.items.map(row => row.tag), ['travel', 'daily', 'rant', undefined, undefined])
     const queryTypes = cloud.queries.filter(query => query.name === 'moments').map(query => query.type)
-    assert.deepEqual(queryTypes, fallback ? ['aggregateError', 'get', 'aggregateError', 'get', 'get'] : ['aggregate', 'aggregate', 'get'])
+    assert.deepEqual(queryTypes, fallback ? ['aggregateError', 'get', 'get'] : ['aggregate', 'get'])
     const plain = await cloud.call('listMoments', { limit: 5, recentPreview: true })
     assert.ok(plain.items.every(row => !Object.hasOwn(row, 'tag')))
   }
@@ -1975,6 +1977,7 @@ test('第357轮及第375轮 首页地点投影提供精准站点，聚合和回�
       const signedFiles = []
       let reads = 0
       const cloud = loadCloud(source, [], {
+        momentTimeVersion: mode === 'missing-index' ? 0 : 1,
         aggregate: aggregate(mode === 'aggregate' ? [] : ['moments'], projected => {
           assert.ok(projected.every(row => !Object.hasOwn(row, 'location')))
         }),
@@ -2108,11 +2111,12 @@ test('第314轮 首页发布五条补记时返回发生日首条投影', async (
 test('第314轮 首页发生日投影失败或无有效首条时照常返回发布列表', async () => {
   const rows = publicationFixture()
   const signingCalls = []
-  const expected = await loadCloud(rows, [], { aggregate: aggregate(), sign: signing([]) }).call('listMoments', homePublication)
+  const options = { momentTimeVersion: 0, aggregate: aggregate() }
+  const expected = await loadCloud(rows, [], { ...options, sign: signing([]) }).call('listMoments', homePublication)
   assert.ok(expected.latestOccurrence)
   delete expected.latestOccurrence
   for (const message of ['query requires an index: index not found', 'database connection timed out']) {
-    const cloud = loadCloud(rows, [], { aggregate: aggregate(), sign: signing(signingCalls), failRead(name) {
+    const cloud = loadCloud(rows, [], { ...options, sign: signing(signingCalls), failRead(name) {
       if (name === 'moments') throw new Error(message)
     } })
     assert.deepEqual(await cloud.call('listMoments', homePublication), expected)
@@ -2123,12 +2127,12 @@ test('第314轮 首页发生日投影失败或无有效首条时照常返回发�
 
   const first = rows.find(row => row._id === 'missing-time')
   const invalid = loadCloud([...rows, { ...first, _id: 'invalid-head', momentDate: '2026-11-29x' },
-    { ...first, _id: 'invalid-calendar-day', momentDate: '2026-11-31' }], [], { aggregate: aggregate(), sign: signing([]) })
+    { ...first, _id: 'invalid-calendar-day', momentDate: '2026-11-31' }], [], { ...options, sign: signing([]) })
   assert.deepEqual(await invalid.call('listMoments', homePublication), expected)
   assert.deepEqual(invalid.queries.filter(query => query.name === 'moments' && query.type === 'get').map(query => query.ids),
     [['invalid-calendar-day']])
 
-  const undated = loadCloud(rows.map(row => ({ ...row, momentDate: undefined })), [], { aggregate: aggregate(), sign: signing([]) })
+  const undated = loadCloud(rows.map(row => ({ ...row, momentDate: undefined })), [], { ...options, sign: signing([]) })
   const reply = await undated.call('listMoments', homePublication)
   assert.equal(Object.hasOwn(reply, 'latestOccurrence'), false)
   assert.equal(reply.recentPreviewOrder, 'published')
@@ -2164,19 +2168,48 @@ test('第313轮 首页按发布顺序：同一数据对照旧预览和时间线�
   assert.deepEqual(cloud.queries.filter(query => query.name === 'moments').map(query => [query.type, query.count ?? query.limit]),
     [['aggregate', 2], ['aggregate', 5], ['get', 1]], 'home adds only the one-record occurrence projection')
 
-  const projection = loadCloud(publicationFixture(), [], { aggregate: aggregate(['moments']), sign: signing([]) })
+  const projection = loadCloud(publicationFixture(), [], { momentTimeVersion: 0, aggregate: aggregate(['moments']), sign: signing([]) })
   assert.deepEqual(await projection.call('listMoments', homePublication), published)
   assert.deepEqual(projection.queries.filter(query => query.name === 'moments' && query.type === 'get')
     .map(query => [query.limit, query.ids]), [
-      [5, ['date-b', 'date-a']], [5, ['backdated', 'nov-5', 'nov-4', 'nov-3', 'nov-2']], [1, ['missing-time']],
+      [5, ['date-b', 'date-a']], [1, ['missing-time']], [5, ['backdated', 'nov-5', 'nov-4', 'nov-3', 'nov-2']],
     ])
   console.log(`  补记旧预览 0/5 → 发布预览 1/5；两类候选 2 + 5，最终签名 ${signedFiles.length} 个`)
+})
+
+test('已迁移首页跳过 BSON Date 查询，发布时间与发生日首条同时发出', async () => {
+  const aggregates = aggregate()
+  let releasePublication
+  const blocked = new Promise(resolve => { releasePublication = resolve })
+  const rows = [samplePost('published', { createdAt: publicationFixtureTime, momentDate: '2021-05-03' }),
+    samplePost('occurred', { createdAt: publicationFixtureTime - 1000, momentDate: '2026-11-30' }),
+    samplePost('legacy-sentinel', { createdAt: new Date(publicationFixtureTime + 1000), momentDate: '2021-05-01' })]
+  const cloud = loadCloud(rows, [], { aggregate: { operators: aggregates.operators, create(...args) {
+    const pipeline = aggregates.create(...args)
+    const end = pipeline.end
+    pipeline.end = async () => {
+      const result = await end()
+      await blocked
+      return result
+    }
+    return pipeline
+  } } })
+  const reading = cloud.call('listMoments', homePublication)
+  try {
+    await delay(0)
+    assert.deepEqual(cloud.queries.filter(query => query.name === 'moments').map(query => query.type), ['aggregate', 'get'])
+  } finally {
+    releasePublication()
+    const result = await reading
+    assert.deepEqual(result.items.map(item => item.id), ['published', 'occurred'])
+    assert.deepEqual(result.latestOccurrence, { id: 'occurred', momentDate: '2026-11-30' })
+  }
 })
 
 test('第313轮 首页按发布顺序：缺索引降级，其他错误透出，未知时间不冒充发布时间', async () => {
   const rows = publicationFixture()
   let reads = 0
-  const missingIndex = loadCloud(rows, [], { aggregate: aggregate(['moments']), async failRead(name) {
+  const missingIndex = loadCloud(rows, [], { momentTimeVersion: 0, aggregate: aggregate(['moments']), async failRead(name) {
     if (name === 'moments' && ++reads === 1) throw new Error('query requires an index: index not found')
   } })
   const degraded = await missingIndex.call('listMoments', homePublication)
@@ -2184,7 +2217,7 @@ test('第313轮 首页按发布顺序：缺索引降级，其他错误透出，�
   assert.deepEqual(degraded.items.map(item => item.id), ['missing-time', 'nov-5', 'nov-4', 'nov-3', 'nov-2'])
   assert.equal(reads, 2)
 
-  const timeout = loadCloud(rows, [], { aggregate: aggregate(['moments']), async failRead(name) {
+  const timeout = loadCloud(rows, [], { momentTimeVersion: 0, aggregate: aggregate(['moments']), async failRead(name) {
     if (name === 'moments') throw new Error('database connection timed out')
   } })
   const failed = await timeout.invoke('listMoments', homePublication)

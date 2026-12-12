@@ -8,6 +8,7 @@ const test = require('node:test')
 const { isDeepStrictEqual } = require('node:util')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 const { chooseComposeExit, exitBinding, mockComposeExitSheets } = require('./compose-exit-fixture.cjs')
 const { loadCloud, post } = require('./verify-map-boundaries.cjs')
 
@@ -107,6 +108,7 @@ function mount({
     vm.runInNewContext(sources.get(file), {
       exports, wx, Date: clock, ...globals,
       require(id) {
+        if (id === '../../utils/curated-sheet') return loadCuratedSheet(wx)
         assert.ok(Object.hasOwn(modules, id), `Unexpected dependency ${id} in ${file}`)
         return modules[id]
       },
@@ -158,7 +160,7 @@ function mount({
   const store = invokeCloud && load('services/store.ts', {
     './cloud-api': cloudApi,
     './session': session, './media-upload': mediaUpload,
-    './upload-cleanup': {}, '../utils/cloud-url-cache': mediaCache, '../utils/async-pool': {}, './date': {},
+    './upload-cleanup': {}, '../utils/cloud-url-cache': mediaCache, '../utils/async-pool': {}, './date': dates,
     '../utils/truncate-text': load('utils/truncate-text.ts', {}),
   }, { Error })
   const composeStore = invokeCloud && load('pages/compose/compose-store.ts', {
@@ -227,6 +229,7 @@ function mount({
     load('pages/moments/moments.ts', {
       '../../utils/haptics': { lightHaptic() {} },
       '../../services/store': { ...store, getIdentity, getCouple, ...timelineStore },
+      '../../services/cloud-api': { getHomeWriteRevision: () => 0 },
       '../../utils/cloud-url-cache': mediaCache,
       '../../services/session': session, '../../services/page-boot': pageBoot,
       '../../services/moments-list-state': listState,
@@ -1873,6 +1876,11 @@ function openTimelineFilters(page, render) {
   return render(page.data)
 }
 
+function applyTravelFilter(page, render) {
+  tap(page, openTimelineFilters(page, render), 'onPickFilter', 'key', 'travel')
+  return tap(page, render(page.data), 'onApplyTimelineFilters')
+}
+
 function dispatchCompiled(page, node, binding, detail) {
   const dataset = Object.fromEntries(Object.entries(node.attr).filter(([attr]) => attr.startsWith('data-'))
     .map(([attr, value]) => [attr.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value]))
@@ -1917,7 +1925,7 @@ test('第283轮、第307轮 搜索结果打开详情，定位首处并标出每�
   await list.onShow()
   t.after(() => { list.onUnload(); f.page.onUnload() })
   const listTree = () => renderList(list.data)
-  tap(list, openTimelineFilters(list, renderList), 'onPickFilter', 'key', 'travel')
+  applyTravelFilter(list, renderList)
   await flush()
   const enter = value => dispatchCompiled(list, findTap(listTree(), 'onSearchInput', undefined, undefined, 'bindinput'), 'bindinput', { value })
   enter(' A+b ')
@@ -3419,7 +3427,7 @@ for (const scenario of ['旧重算成功', '旧重算断网', '手动重算成�
     const timeline = f.mountTimeline()
     f.launch().resolve({ ...ready, couple: { ...ready.couple, startDate: '2024-01-01' } })
     await timeline.onShow()
-    await tap(timeline, openTimelineFilters(timeline, renderTimeline), 'onPickFilter', 'key', 'travel')
+    await applyTravelFilter(timeline, renderTimeline)
     await flush()
     const routeOfLastNavigation = () => Object.fromEntries(new URL(f.edits.at(-1), 'https://local.test').searchParams)
     async function openDetail(id, page) {
@@ -3593,7 +3601,7 @@ for (const heldAction of ['getMoment', 'getMomentNeighbors']) {
     const { page } = f
     f.launch().resolve({ ...ready, couple: { ...ready.couple, startDate: '2024-01-01' } })
     await timeline.onShow()
-    await tap(timeline, openTimelineFilters(timeline, renderTimeline), 'onPickFilter', 'key', 'travel')
+    await applyTravelFilter(timeline, renderTimeline)
     await flush()
     tap(timeline, renderTimeline(timeline.data), 'onTapScene', 'id', anchor)
     timeline.onHide()
@@ -4891,14 +4899,17 @@ test('第116轮 甲站切乙站再回甲站，两个迟到回执不覆盖结果�
 
 async function openPlaceMonthFixture() {
   const { page, root, reads, navigations, keys } = await openFootprintRefreshFixture()
-  await tap(page, root(), 'onToggleTimelineFilters')
   const picker = () => {
+    if (!page.data.timelineFiltersOpen) tap(page, root(), 'onToggleTimelineFilters')
     const node = findTap(root(), 'onPickPlaceMonth', undefined, undefined, 'bindchange')
     assert.ok(node, 'compiled place month picker')
     return node
   }
   async function pick(value, node = picker()) {
+    const before = reads.length
     dispatchCompiled(page, node, 'bindchange', { value })
+    assert.equal(reads.length, before, '选择月份时尚未提交')
+    if (page.data.timelineFiltersOpen) tap(page, root(), 'onApplyTimelineFilters')
     await flush()
   }
   async function settle(read = reads.at(-1)) {
@@ -5675,7 +5686,7 @@ test('#268 筛选分页返回只移除已确认删除的回忆', async t => {
       const timeline = f.mountTimeline()
       f.launch().resolve({ ...ready, couple: { ...ready.couple, startDate: '2024-01-01' } })
       await timeline.onShow()
-      tap(timeline, openTimelineFilters(timeline, renderTimeline), 'onPickFilter', 'key', 'travel')
+      applyTravelFilter(timeline, renderTimeline)
       await flush()
       await timeline.onReachBottom()
       assert.equal(queries.at(-1).tag, 'travel')
@@ -6564,6 +6575,8 @@ test('第358轮 详情标签一次切页，回忆只查该标签，结果和回�
   const listTree = () => renderList(list.data)
   const oldFilter = findTap(openTimelineFilters(list, renderList), 'onPickFilter', 'key', 'daily')
   dispatchCompiled(list, oldFilter, 'bindtap')
+  assert.ok(findTap(listTree(), 'onTapScene', 'id', 'tag-target'), '提交前保留原列表')
+  await tap(list, listTree(), 'onApplyTimelineFilters')
   await flush()
   assert.ok(findTap(listTree(), 'onTapScene', 'id', 'tag-other'))
   assert.equal(findTap(listTree(), 'onTapScene', 'id', 'tag-target'), undefined)
@@ -6592,6 +6605,8 @@ test('第358轮 详情标签一次切页，回忆只查该标签，结果和回�
   assert.equal(findTap(openTimelineFilters(list, renderList), 'onPickFilter', 'key', 'travel').attr.ariaChecked, true)
   assert.equal(findTap(listTree(), 'onTapScene', 'id', 'tag-other'), undefined)
   dispatchCompiled(list, oldFilter, 'bindtap')
+  assert.equal(list.data.filterDraft.filterTag, 'travel')
+  await tap(list, listTree(), 'onApplyTimelineFilters')
   assert.equal(list.data.filterTag, 'travel')
   assert.ok(f.scrolls.some(({ scrollTop }) => scrollTop === 0))
 
@@ -7564,7 +7579,7 @@ test('第371轮 编译搜索经同日另一条原文往返，保留搜索词、�
   await list.onShow()
   const listTree = () => renderList(list.data)
   const input = value => dispatchCompiled(list, findTap(listTree(), 'onSearchInput', undefined, undefined, 'bindinput'), 'bindinput', { value })
-  tap(list, openTimelineFilters(list, renderList), 'onPickFilter', 'key', 'travel')
+  applyTravelFilter(list, renderList)
   await flush()
   input('合成搜索命中')
   confirmTimelineSearch(list, listTree())

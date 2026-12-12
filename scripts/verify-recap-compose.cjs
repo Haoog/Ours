@@ -6,6 +6,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 const { chooseComposeExit, exitBinding, mockComposeExitSheets } = require('./compose-exit-fixture.cjs')
 
 function compile(path) {
@@ -19,7 +20,7 @@ const moments = compile('miniprogram/pages/moments/moments.ts')
 const compose = compile('miniprogram/pages/compose/compose.ts')
 const momentsListState = compile('miniprogram/services/moments-list-state.ts')
 const momentDetail = compile('miniprogram/pages/moment-detail/moment-detail.ts')
-const livePhoto = compile('miniprogram/components/live-photo/live-photo.ts')
+const livePhoto = compile('miniprogram/pages/moment-detail/components/live-photo/live-photo.ts')
 const thumbnail = compile('miniprogram/components/thumbnail-image/thumbnail-image.ts')
 const profile = compile('miniprogram/pages/profile/profile.ts')
 const home = compile('miniprogram/pages/home/home.ts')
@@ -75,13 +76,14 @@ if (process.platform !== 'win32' && !(fs.statSync(compiler).mode & 0o100)) {
   fs.chmodSync(compiler, (fs.statSync(compiler).mode & 0o777) | 0o100)
 }
 const templates = ['moments', 'compose', 'moment-detail', 'profile', 'home'].map(page => `pages/${page}/${page}.wxml`)
-templates.push('components/live-photo/live-photo.wxml', 'components/thumbnail-image/thumbnail-image.wxml')
+templates.push('pages/moment-detail/components/live-photo/live-photo.wxml', 'components/thumbnail-image/thumbnail-image.wxml')
 const view = vm.createContext({ window: {}, console })
 vm.runInContext(execFileSync(compiler, ['-d', '-cc', '0', ...templates], { cwd: mini, encoding: 'utf8' }), view)
 const [renderMoments, renderCompose, renderDetail, renderProfile, renderHome, renderLivePhoto, renderThumbnail] =
   templates.map(template => view.$gwx(template))
 const nodes = node => typeof node === 'object' ? [node, ...node.children.flatMap(nodes)] : []
 const withClass = (node, name) => node.attr?.class?.split(/\s+/).includes(name)
+const recapCoverOpen = cover => nodes(cover).find(node => withClass(node, 'recap-cover__open'))
 function text(node) {
   if (typeof node === 'string') return node
   if (node.tag === 'wx-empty-state') return [node.attr.title, node.attr.subtitle, node.attr.actionText].filter(Boolean).join('')
@@ -228,7 +230,9 @@ function scenario({
     get couple() { return { id: this.coupleId, startDate, memberA: { openid: this.openid } } },
   }
   let sessionGeneration = 0
+  let homeWriteRevision = 0
   const modules = {
+    '../../services/cloud-api': { getHomeWriteRevision: () => homeWriteRevision },
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {}, resolvePendingInvite: async () => null }) },
     '../../services/page-boot': { ensureCloudReady: async () => true, ensureCloudReadyState: async () => 'ready' },
     '../../services/session': {
@@ -242,7 +246,7 @@ function scenario({
       getIdentity: () => session, getCouple: () => ({ id: session.coupleId, startDate }),
       getRelationshipMembers: () => ({ me: { nickname: '测试账号' } }),
       daysBetween: () => 0, listHomeRecentMoments: async () => ({ items: [], order: 'occurred' }), getNextAnniversary: async () => null,
-      updateStartDate: async value => { startDateWrites.push(value); startDate = value },
+      updateStartDate: async value => { startDateWrites.push(value); startDate = value; homeWriteRevision++ },
       getMoment: async id => {
         detailReads.push(id)
         return readDetail(recordsBySpace[session.coupleId] ? records().find(record => record.id === id) : savedMoment)
@@ -436,7 +440,8 @@ function scenario({
   function page(script) {
     let definition
     script.runInNewContext({
-      Page: value => { definition = value }, require: name => modules[name] || {}, exports: {}, Date: Clock,
+      Page: value => { definition = value },
+      require: name => name === '../../utils/curated-sheet' ? loadCuratedSheet(wx) : modules[name] || {}, exports: {}, Date: Clock,
       wx, getCurrentPages: () => pages,
       setTimeout(callback, delay) {
         if (delay === 1500 || (onRecapWarmupScheduled && delay > 120 && delay < 10_000)) {
@@ -466,7 +471,7 @@ function scenario({
     const { cover, 'cover-key': coverKey, video, duration } = attributes
     let definition
     livePhoto.runInNewContext({
-      Component: value => { definition = value }, require: name => modules[name], exports: {},
+      Component: value => { definition = value }, require: name => modules[name.slice(6)], exports: {},
       wx, setTimeout, clearTimeout,
     })
     const properties = { cover, coverKey, video, duration }
@@ -1403,7 +1408,7 @@ const cases = {
       const cover = frame().find(node => withClass(node, 'recap-cover') && node.attr['data-key'] === '2026-11')
       return {
         count: nodes(cover).some(node => withClass(node, 'recap-cover__number')),
-        disabled: Boolean(cover.attr.disabled),
+        disabled: Boolean(recapCoverOpen(cover).attr.disabled),
         empty: /本月没有回忆|该月还没有回忆|这个月还很安静/.test(text(renderMoments(list.data))),
         all: frame().some(node => node.attr?.bindtap === 'onOpenRecap'),
       }
@@ -1411,7 +1416,7 @@ const cases = {
     const failed = state()
     const cover = frame().find(node => withClass(node, 'recap-cover') && node.attr['data-key'] === '2026-11')
     if (!failed.disabled) {
-      tapMomentsControl(list, cover)
+      tapMomentsControl(list, recapCoverOpen(cover))
       await tick()
       failed.openedMonth = list.data.viewMode === 'timeline' ? list.data.dateMonth : null
       if (failed.openedMonth) {
@@ -1674,7 +1679,7 @@ const cases = {
     for (const legacy of [false, true]) {
       const rows = [
         { ...base, id: 'pure', ...(legacy ? { voices: [null, { fileID: voice }] } : { hasVoice: true }) },
-        { ...base, id: 'mixed', coverUrl: 'https://fixture.test/video.jpg',
+        { ...base, id: 'mixed', content: '第一句摘录\n第二句正文', coverUrl: 'https://fixture.test/video.jpg',
           ...(legacy ? { videos: ['cloud://fixture/video.mp4'], videoCover: 'https://fixture.test/video.jpg', voices: [{ fileID: voice }] }
             : { hasVideo: true, hasVideoCover: true, hasVoice: true }) },
         { ...base, id: 'unknown', ...(legacy ? { voices: [null, {}, { fileID: 1 }, { fileID: '  ' }] } : {}) },
@@ -1691,7 +1696,9 @@ const cases = {
         const cards = nodes(renderMoments(list.data)).filter(node => node.attr?.['data-detail-scope'] === 'onThisDay')
         assert.deepEqual(cards.map(card => card.attr['data-id']), ['pure', 'mixed', 'unknown'])
         assert.match(text(cards[0]), /语音记录/)
-        assert.match(text(cards[1]), /视频.*含语音/)
+        assert.match(text(cards[1]), /2024 年ON THIS DAY.*视频.*第一句摘录.*含语音/)
+        assert.doesNotMatch(text(cards[1]), /第二句正文/)
+        assert.equal(nodes(cards[1]).find(node => withClass(node, 'otd-ticket__img')).attr.src, 'https://fixture.test/video.jpg')
         assert.doesNotMatch(text(cards[2]), /语音/)
         assert.equal(Object.hasOwn(list.data.onThisDay[2], 'hasVoice'), false)
         assert.doesNotMatch(JSON.stringify(list.data.onThisDay), /history-voice[.]mp3/)
@@ -2320,23 +2327,32 @@ const cases = {
     assert.deepEqual(test.feedCalls.at(-1), { locationKey, tag: undefined, year: undefined, month: undefined })
     openTimelineFilters(list)
     const picker = datePicker()
+    const before = test.feedCalls.length
+    const readMonth = () => {
+      openTimelineFilters(list)
+      const value = datePicker().attr.value
+      list.closeTimelineFilters()
+      return value
+    }
     await list[picker.attr.bindchange]({
-      currentTarget: { dataset: { pickerRevision: picker.attr['data-picker-revision'] } },
+      currentTarget: { dataset: { pickerRevision: picker.attr['data-picker-revision'], draftRevision: picker.attr['data-draft-revision'] } },
       detail: { value: '2026-11' },
     })
+    assert.equal(test.feedCalls.length, before)
+    await tapMomentsControl(list, render().find(node => node.attr?.bindtap === 'onApplyTimelineFilters'))
     assert.deepEqual(test.feedCalls.at(-1), { locationKey, tag: undefined, year: 2026, month: 11 })
-    assert.equal(datePicker().attr.value, '2026-11')
+    assert.equal(readMonth(), '2026-11')
     assert.ok(list.data.rows.some(row => row.key === 'legacy-place'))
     const clearLocation = nodes(contextFilter()).find(node => node.attr?.bindtap === 'onClearContext')
     list[clearLocation.attr.bindtap]()
     await tick()
-    assert.equal(datePicker().attr.value, '2026-11')
+    assert.equal(readMonth(), '2026-11')
     assert.equal(list.data.locationKey, '')
     assert.equal(list.data.dateMonth, 11)
     const clearMonth = render().find(node => node.attr?.bindtap === 'onClearPlaceMonth')
     list[clearMonth.attr.bindtap]({ currentTarget: { dataset: { pickerRevision: clearMonth.attr['data-picker-revision'] } } })
     await tick()
-    assert.equal(datePicker().attr.value, '')
+    assert.equal(readMonth(), '')
     assert.equal(list.data.hasActiveFilters, false)
     assert.equal(test.feedCalls.at(-1).locationKey, undefined)
   },
@@ -4020,7 +4036,7 @@ const cases = {
     await tick()
     const reads = test.recapCalls.slice(before).filter(([action]) => action === 'list')
     assert.deepEqual(reads, [['list', 1980, 1], ['list', 1980, 1], ['list', 1979, 12], ['list', 1980, 2]])
-    const cover = frame().find(node => node.attr?.bindtap === 'onTapRecapCover' && !node.attr.disabled)
+    const cover = frame().find(node => withClass(node, 'recap-cover') && !recapCoverOpen(node).attr.disabled)
     assert.equal(nodes(cover).find(node => withClass(node, 'recap-cover__image')).attr.src, photo)
     const first = list.data.recapAlbumMonths[0]
     swipe(first.key)
@@ -4079,7 +4095,7 @@ const cases = {
     await tick()
     assert.equal(slides()[album().attr.current].attr.itemId, '2025-12')
 
-    const cover = selectedCover()
+    const cover = recapCoverOpen(selectedCover())
     assert.equal(cover.attr.disabled, false)
     list.onPageScroll({ scrollTop: 320 })
     tapMomentsControl(list, cover)
@@ -4100,13 +4116,13 @@ const cases = {
     assert.equal(test.restoredScroll.at(-1), 320)
     dispatchCoverError(list, nodes(selectedCover()).find(node => withClass(node, 'recap-cover__image')))
     assert.equal(nodes(selectedCover()).some(node => withClass(node, 'recap-cover__image')), false)
-    assert.equal(selectedCover().attr.disabled, false, 'a failed image leaves the monthly list accessible')
+    assert.equal(recapCoverOpen(selectedCover()).attr.disabled, false, 'a failed image leaves the monthly list accessible')
 
     selectYear(list, 0)
     selectMonth(list, 12)
     await tick()
     assert.equal(step(1).attr.disabled, true)
-    assert.equal(selectedCover().attr.disabled, true)
+    assert.equal(recapCoverOpen(selectedCover()).attr.disabled, true)
     assert.match(text(selectedCover()), /本月没有回忆/)
   },
   async 'returning from a recap detail keeps the selected month and scroll without rereading it'() {
@@ -6995,7 +7011,8 @@ for (const [entry, timing, outcome, expires, mode] of [
       }
     }
     const feed = () => ({
-      selected: frame().find(node => withClass(node, 'seg-sticker') && withClass(node, 'is-on'))?.attr['data-mode'],
+      selected: frame().some(node => withClass(node, 'map-panel')) ? 'map' :
+        frame().find(node => withClass(node, 'seg-sticker') && withClass(node, 'is-on'))?.attr['data-mode'],
       cards: frame().filter(node => node.attr?.bindtap === 'onTapScene' && !node.attr['data-detail-scope'])
         .map(node => node.attr['data-id']),
       recap: recap(),
@@ -7432,7 +7449,7 @@ for (const issue of ['统计失败', '预览失败', '版本不一致']) {
     const list = await openRecap(run)
     const cover = () => nodes(renderMoments(list.data)).find(node => withClass(node, 'recap-cover') && node.attr['data-key'] === '2026-11')
     const sample = node => ({
-      disabled: node.attr.disabled, copy: text(nodes(node).find(child => withClass(child, 'recap-cover__sub'))),
+      disabled: recapCoverOpen(node).attr.disabled, copy: text(nodes(node).find(child => withClass(child, 'recap-cover__sub'))),
       count: text(nodes(node).find(child => withClass(child, 'recap-cover__number'))),
     })
     assert.deepEqual(sample(cover()), { disabled: true, copy: '本月没有回忆', count: '0' })
@@ -7445,7 +7462,7 @@ for (const issue of ['统计失败', '预览失败', '版本不一致']) {
       ['统计失败', '预览失败', '版本不一致'].map(state => state === issue))
     const current = cover()
     const returned = sample(current)
-    tapMomentsControl(list, current)
+    tapMomentsControl(list, recapCoverOpen(current))
     await tick()
     const opened = [list.data.viewMode, list.data.dateYear, list.data.dateMonth]
     console.log(`第166轮 空月返页${issue}：${JSON.stringify({ returned, opened, monthReads })}`)
@@ -10324,12 +10341,20 @@ cases['第384轮 主题照片册打开伴侣原文后定位原图，首读失败
     const retry = detailFrame().find(node => node.attr?.bindtap === 'onRetry' && !node.attr.disabled)
     assert.ok(retry, '详情首读失败仍提供原地重试')
     await tapMomentsControl(detail, retry)
+    const gallery = () => detailFrame().find(node => withClass(node, 'gallery__swiper'))
+    assert.equal(gallery().attr.current, 0)
+    assert.equal(detail.data.albumOriginalPhotoPosition, 1)
+    assert.equal(locate(), undefined)
+    tapMomentsControl(detail, detailFrame().find(node => node.attr?.bindtap === 'onTapGalleryDot' && node.attr['data-index'] === 1))
+    assert.equal(gallery().attr.current, 1)
     const beforeLocate = h.restoredScroll.length
     const locateButton = locate()
     if (locateButton) tapMomentsControl(detail, locateButton)
     const scrolls = h.restoredScroll.slice(beforeLocate)
     const target = detailFrame().find(node => `#${node.attr?.id}` === scrolls[0])
-    const src = target && nodes(target).find(node => node.attr?.bindload === 'onImgLoad')?.attr.src
+    assert.equal(gallery().attr.current, 0)
+    const frame = nodes(target).filter(node => node.tag === 'wx-swiper-item')[gallery().attr.current]
+    const src = nodes(frame).find(node => node.attr?.bindload === 'onImgLoad')?.attr.src
     const targetLabel = locateButton ? text(locateButton) : null
     assert.match(text(renderDetail(detail.data)), /伴侣的三张照片/)
     await h.nativeBack()
@@ -10346,12 +10371,45 @@ cases['第384轮 主题照片册打开伴侣原文后定位原图，首读失败
     assert.equal(h.navigations.length, 1)
     console.log(`  第384轮定位：入口=${targetLabel ?? '无'}，定位=${scrolls.length}，原图=${src ?? '无'}，详情读=${h.detailReads.length}，原图返程=同一张，恢复=610`)
     assert.equal(locateButton?.tag, 'wx-button')
-    assert.equal(targetLabel, '定位原照片')
-    assert.deepEqual(scrolls, ['#detail-photo-1'])
+    assert.equal(targetLabel, '回到刚才那张')
+    assert.deepEqual(scrolls, ['#detail-photo-gallery'])
     assert.equal(src, photos[2])
   } finally {
     list.onUnload()
   }
+}
+
+cases['照片墙实况封面按原图标识定位混排中的第二帧，默认静止'] = async () => {
+  const cover = 'https://fixture.invalid/live.jpg'
+  const item = { ...preview('live-still'), images: ['https://fixture.invalid/still.jpg'],
+    livePhotos: [{ cover, video: 'https://fixture.invalid/live.mov', duration: 3 }] }
+  const h = scenario({ recordsBySpace: { space: [item] }, readFeed: async () => [item], followBackLifecycle: true,
+    resolveCloudUrls: async ids => Object.fromEntries(ids.map(id => [id, id])) })
+  const list = h.openMoments({ filtersOpen: false })
+  const find = predicate => nodes(renderMoments(list.data)).find(node => node.attr && predicate(node.attr))
+  try {
+    await list.onShow()
+    await tapMomentsControl(list, find(a => a['data-mode'] === 'photos'))
+    await tick()
+    await tapMomentsControl(list, find(a => a.bindtap === 'onTapAlbumPhoto' && a['data-photo-key'] === JSON.stringify([item.id, cover])))
+    tapMomentsControl(list, find(a => a.bindtap === 'onOpenAlbumOriginal'))
+    const nav = h.navigations.at(-1)
+    const channel = new EventEmitter()
+    const sent = []
+    channel.on('albumOriginalPhoto', (id, fileID) => sent.push([id, fileID]))
+    const reading = h.openDetail(nav.url, channel)
+    nav.success({ eventChannel: channel })
+    const detail = await reading
+    assert.deepEqual(sent, [[item.id, cover]])
+    const frame = nodes(renderDetail(detail.data))
+    assert.equal(frame.find(node => withClass(node, 'gallery__swiper')).attr.current, 1)
+    const live = frame.find(node => node.tag === 'wx-live-photo')
+    assert.equal(live.attr.cover, cover)
+    assert.ok(!live.attr.autoplay)
+    await h.nativeBack()
+    await h.foreground
+    assert.equal(list.data.albumViewer.photo.original, cover)
+  } finally { list.onUnload() }
 }
 
 cases['第384轮 照片册原文返回刷新后保留同一张图并更新编号和发生日'] = async () => {
@@ -10878,8 +10936,13 @@ cases['第394轮：月回顾从双方条数直达作者原文，读取失败可�
     node.attr?.bindtap === handler && (!key || node.attr[key] === value))
   const baseline = make(false)
   const before = await openRecap(baseline.h)
+  before.setData({ capsuleOnly: true, mood: 'rainy' })
   tapMomentsControl(before, find(before, 'onOpenRecap'))
   await tick()
+  assert.equal(before.data.capsuleOnly, false)
+  assert.equal(before.data.mood, '')
+  assert.equal(before.feedFilters().capsuleOnly, undefined)
+  assert.equal(before.feedFilters().mood, undefined)
   tapMomentsControl(before, find(before, 'onPickTimelineAuthor', 'data-author', 'partner'))
   await tick()
   assert.deepEqual(baseline.reads, [[2026, 11, ''], [2026, 11, 'partner']])
@@ -10894,9 +10957,14 @@ cases['第394轮：月回顾从双方条数直达作者原文，读取失败可�
     console.log(`第394轮 ${shortcut ? 1 : 2} 次点按打开同月 TA，旧路径读取 ${baseline.reads.length} 次`)
     assert.ok(shortcut, '同月 TA 应可从图例直达')
     assert.match(shortcut.attr.ariaLabel, /TA.*1/)
+    list.setData({ capsuleOnly: true, mood: 'sunset' })
     tapMomentsControl(list, shortcut)
     tapMomentsControl(list, shortcut)
     await tick()
+    assert.equal(list.data.capsuleOnly, false)
+    assert.equal(list.data.mood, '')
+    assert.equal(list.feedFilters().capsuleOnly, undefined)
+    assert.equal(list.feedFilters().mood, undefined)
     assert.deepEqual(reads, [[2026, 11, 'partner']])
     assert.match(text(control('onRetry')), /重试/)
     tapMomentsControl(list, control('onRetry'))
@@ -13169,19 +13237,29 @@ cases['整改 T2 模板按旧站名查找叠加正文作者日期并撤销'] = a
     assert.equal(filterGroup(), undefined)
     assert.equal(control('onPickTimelineDay', undefined, 'bindchange'), undefined)
     assert.equal(control('onTimelinePlaceInput', undefined, 'bindinput'), undefined)
+    const feedCount = () => reads.filter(r => r.action === 'listMoments' || r.action === 'searchMoments').length
+    const beforeFilters = feedCount()
     await tap('onToggleTimelineFilters')
     assert.ok(filterGroup())
     await tapMomentsControl(list, control('onPickTimelineAuthor', a => a['data-author'] === 'partner'))
     await type('onPickTimelineDay', record.momentDate, 'bindchange')
+    assert.equal(feedCount(), beforeFilters)
+    assert.equal(text(control('onApplyTimelineFilters')), '查看回忆 · 已选 2 项')
+    await tap('onApplyTimelineFilters')
+    assert.equal(feedCount(), beforeFilters + 1)
+    assert.equal(filterGroup(), undefined)
     await type('onSearchInput', '合成正文')
     await type('onSearchConfirm', '合成正文', 'bindconfirm')
     await type('onSearchInput', '尚未提交的词')
     assert.equal(control('onTimelinePlaceInput', undefined, 'bindinput'), undefined)
+    await tap('onToggleTimelineFilters')
     assert.equal(frame().filter(node => node.attr?.bindtap === 'onToggleTimelinePlaces').length, 1)
     await tap('onToggleTimelinePlaces')
     assert.ok(control('onTimelinePlaceInput', undefined, 'bindinput'))
     await type('onTimelinePlaceInput', '旧站名')
     await tap('onPickTimelinePlace')
+    assert.equal(list.data.locationKey, '')
+    await tap('onApplyTimelineFilters')
     const { action, payload } = reads.findLast(read => read.action === 'searchMoments')
     assert.equal(action, 'searchMoments')
     assert.deepEqual([payload.locationKey, payload.authorFilter, payload.momentDate, payload.keyword],
@@ -13219,6 +13297,18 @@ cases['月日记首屏先读原文，选择年月和详情是独立入口'] = as
     const album = find('recap-album')
     assert.equal(album?.tag, 'wx-swiper')
     assert.equal(album.attr.hidden, false)
+    const cover = nodes(album).find(node => withClass(node, 'recap-cover') && node.attr['data-key'] === '2026-12')
+    const media = nodes(cover).find(node => withClass(node, 'recap-cover__media'))
+    const reel = media.children.find(node => withClass(node, 'recap-reel-action--on-photo'))
+    assert.ok(media.children.some(node => withClass(node, 'recap-cover__image')))
+    assert.equal(reel?.attr.catchtap, 'onOpenMemoryReel')
+    assert.equal(reel.attr['data-month-key'], '2026-12')
+    assert.ok(cover.children.includes(recapCoverOpen(cover)), '整张封面和放映分别是独立按钮')
+    const styles = fs.readFileSync('miniprogram/pages/moments/moments.wxss', 'utf8')
+    assert.match(styles, /\.view-tabs__indicator\s*\{[^}]*transition:\s*transform /)
+    assert.match(styles, /@media\s*\(prefers-reduced-motion: reduce\)\s*\{\s*\.view-tabs__indicator[^}]*transition:\s*none;/)
+    assert.match(styles, /\.recap-months\s*\{[^}]*grid-template-columns:\s*repeat\(4, minmax\(0, 1fr\)\);/)
+    assert.match(styles, /\.recap-reel-action--on-photo\s*\{[^}]*right:\s*14rpx;\s*bottom:\s*14rpx;/)
     assert.ok(tree().some(node => node.tag === 'wx-picker' && node.attr.bindchange === 'onPickRecapMonthTitle'))
     const diary = find('recap-photo-grid')
     assert.ok(diary)
@@ -13232,15 +13322,68 @@ cases['月日记首屏先读原文，选择年月和详情是独立入口'] = as
     assert.equal(originalPhoto?.attr['data-id'], record.id)
     assert.notEqual(article, originalPhoto)
     const before = [h.recapCalls.length, h.feedCalls.length]
+    list.onRetapCurrentTab()
+    assert.equal(h.restoredScroll.at(-1), 0)
+    assert.deepEqual([list.data.viewMode, list.data.recapYear, list.data.recapMonth], ['recap', 2026, 12])
+    await tapMomentsControl(list, tree().find(node => node.attr?.bindtap === 'onOpenRecapPostcard'))
+    assert.equal(tree().find(node => node.tag === 'wx-postcard-sheet')?.attr.mode, 'recap')
+    list.onCloseRecapPostcard()
     await tapMomentsControl(list, toggle())
     assert.equal(toggle()?.attr.ariaExpanded, true)
     assert.ok(find('recap-stats'))
+    assert.equal(tree().find(node => node.tag === 'wx-bottom-sheet' && node.attr.title?.includes('索引'))?.attr.draggable, true)
     assert.equal(nodes(find('recap-months')).filter(node => withClass(node, 'recap-month')).length, 12)
     await tapMomentsControl(list, toggle())
     assert.equal(find('recap-stats'), undefined)
     assert.deepEqual([h.recapCalls.length, h.feedCalls.length], before)
     tapMomentsControl(list, article)
     assert.equal(new URL(h.navigations.at(-1).url, 'https://mini.test').searchParams.get('id'), record.id)
+  } finally { list.onUnload() }
+}
+
+cases['顶栏四分段复用照片墙与足迹入口'] = async () => {
+  const photo = 'https://example.invalid/tab-photo.jpg'
+  const run = scenario({ feedItems: [{ ...preview('tab-photo', photo), images: [photo] }, preview('tab-text')] })
+  const list = run.openMoments()
+  const tree = () => nodes(renderMoments(list.data))
+  const tabs = () => nodes(tree().find(node => withClass(node, 'view-tabs'))).filter(node => node.attr?.ariaRole === 'tab')
+  const visiblePhotoIds = () => Array.from(tree().filter(node => withClass(node, 'photo-album__tile')), node => node.attr['data-id'])
+  const selected = () => tabs().find(node => node.attr.ariaSelected)?.attr.ariaLabel
+  const tap = label => tapMomentsControl(list, tabs().find(node => node.attr.ariaLabel === label))
+  try {
+    await list.onShow()
+    assert.deepEqual(Array.from(tabs(), node => node.attr.ariaLabel), ['时间轴', '照片', '合辑', '回顾'])
+    assert.equal(selected(), '时间轴')
+    const before = run.feedCalls.length
+    await tap('照片')
+    await tick()
+    assert.equal(selected(), '照片')
+    assert.deepEqual([list.data.viewMode, list.data.mediaFilter, list.data.photoAlbumMode], ['timeline', 'image', true])
+    assert.ok(tree().some(node => withClass(node, 'view-tabs--photos')))
+    const filters = list.timelineFilterSelection()
+    list.onRetapCurrentTab()
+    assert.equal(run.restoredScroll.at(-1), 0)
+    assert.deepEqual(list.timelineFilterSelection(), filters)
+    assert.equal(selected(), '照片')
+    assert.deepEqual(visiblePhotoIds(), ['tab-photo'])
+    assert.equal(run.feedCalls.length, before + 1)
+    await tap('照片')
+    assert.equal(run.feedCalls.length, before + 1)
+    await tap('时间轴')
+    await tick()
+    assert.equal(selected(), '时间轴')
+    assert.deepEqual([list.data.mediaFilter, list.data.photoAlbumMode], ['', false])
+    const map = tree().find(node => withClass(node, 'moments-tool--map'))
+    tapMomentsControl(list, map)
+    await tick()
+    assert.equal(list.data.viewMode, 'map')
+    assert.equal(selected(), undefined)
+    const fromMap = run.feedCalls.length
+    await tap('照片')
+    await tick()
+    assert.equal(selected(), '照片')
+    assert.deepEqual(visiblePhotoIds(), ['tab-photo'])
+    assert.equal(run.feedCalls.length, fromMap + 1)
   } finally { list.onUnload() }
 }
 

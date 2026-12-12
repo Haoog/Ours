@@ -48,7 +48,7 @@
 // may remain after failure.
 // Do not log errors together with options, requests, or credentials.
 
-import { isSafeMediaType } from './backup.js';
+import { isSafeMediaType, normalizeMediaType } from './backup.js';
 
 export const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 export const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
@@ -101,7 +101,7 @@ function validateRecordFields(record) {
 function validateMediaFields(item, local) {
   const keys = local ? ['id', 'name', 'type', 'blob'] : ['id', 'name', 'type', 'size', 'sha256'];
   if (!objectWithKeys(item, keys) || !validId(item.id) || typeof item.name !== 'string' ||
-      item.name.length > 255 || !isSafeMediaType(item.type)) invalid();
+      item.name.length > 255 || !isSafeMediaType(local ? normalizeMediaType(item.type) : item.type)) invalid();
   if (local) {
     if (!(item.blob instanceof Blob) || item.blob.size < 1 || item.blob.size > MAX_MEDIA_BYTES) invalid();
   } else if (!Number.isSafeInteger(item.size) || item.size < 1 || item.size > MAX_MEDIA_BYTES ||
@@ -177,7 +177,9 @@ function captureLocal(memories) {
       validateMediaFields(item, true);
       if (mediaIds.has(item.id)) invalid();
       mediaIds.add(item.id);
-      return { id: item.id, name: item.name, type: item.type, blob: item.blob };
+      const type = normalizeMediaType(item.type);
+      const blob = type === item.type ? item.blob : item.blob.slice(0, item.blob.size, type);
+      return { id: item.id, name: item.name, type, blob };
     });
     return { id: record.id, date: record.date, text: record.text, createdAt: record.createdAt, updatedAt: record.updatedAt, media };
   });

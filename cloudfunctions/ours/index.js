@@ -31,18 +31,19 @@ const UPLOAD_INTENT_RETENTION_MS = 7 * 24 * 3600 * 1000
 const CLEANUP_RETRY_MS = 60 * 1000
 const UPLOAD_INTENT_LIFETIME_MS = 24 * 60 * 60 * 1000
 const CLEANUP_TRIGGER = 'oursMediaCleanup'
-const SPACE_READ_ACTIONS = new Set([
-  'readCuratedBooks', 'listWishes', 'getLatestNote', 'getCapsuleSummary', 'getYearHeatmap',
-  'getOnThisDayPage', 'listRandomOldMomentPreviews',
-  'validatePartnerInvite', 'getPartnerInviteBaseline', 'listMoments', 'searchMoments', 'getOnThisDay', 'getMomentsStats',
-  'listMomentCollections', 'getCollectionCovers', 'getMomentNeighbors', 'getMomentsBriefStats', 'getMoment', 'getMomentDetail',
-  'getPublishedMoment', 'validateMoment', 'listCheckins', 'getCheckinState', 'listAnniversaries',
-  'getNextAnniversary', 'listRants', 'listNotes', 'listComments', 'listCommentsPage', 'listLatestComments', 'getCommentDeleteStatus',
-  'getMomentLikes', 'getMomentInteractions', 'resolveMediaUrls', 'listMapPlaces', 'listMapPlaceVisits', 'claimBackupBatch',
-])
+// These writes coordinate with backup on the same document inside their own transaction.
 const SPACE_SELF_COORDINATED_ACTIONS = new Set([
-  'bootstrap', 'joinCouple', 'createCouple', 'redeemAccessCode', 'startBackup', 'exportBackupPart',
-  'deleteMoment', 'deleteRant', 'runMediaCleanup', 'updateAnniversaryOnce',
+  'registerUploadIntent', 'cleanupUploadedFiles', 'updateProfile', 'updateStartDate',
+  'addWish', 'updateWish', 'fulfillWish', 'deleteWish', 'addLoverNote', 'updateLoverNote', 'deleteLoverNote',
+  'editCuratedBook', 'recordPickDraw',
+])
+const SPACE_WRITE_ACTIONS = new Set([
+  ...SPACE_SELF_COORDINATED_ACTIONS,
+  'createPartnerInvite', 'createPartnerInviteOnce',
+  'addMoment', 'updateMoment', 'updateMomentFields', 'compareAndUpdateMomentFields', 'compareAndRemoveMomentAttachments',
+  'setMomentLike', 'seedDemoData', 'addCheckin',
+  'addAnniversary', 'addAnniversaryOnce', 'updateAnniversary', 'deleteAnniversary', 'addRant',
+  'sendNote', 'markNoteRead', 'addComment', 'addCommentOnce', 'deleteComment', 'toggleMomentLike',
 ])
 const DEFAULT_QUOTA = {
   maxMoments: 500,
@@ -52,7 +53,7 @@ const DEFAULT_QUOTA = {
 }
 // A versioned usage snapshot lets older spaces be reconciled from their real
 // records before the first write after this quota implementation is deployed.
-const USAGE_VERSION = 2
+const USAGE_VERSION = 3
 const MAX_IMAGE_PREVIEWS = 12
 const MAX_IMAGE_PREVIEW_BYTES = 256 * 1024
 
@@ -121,6 +122,16 @@ function maskLockedCapsule(moment, today) {
     capsuleDaysLeft: capsuleDaysLeft(unlockDate, today), content: '', images: [], videos: [],
     videoCover: '', livePhotos: [], voices: [], coverUrl: '', previewImages: [],
     storedPreviewURLs: [], previewOriginals: {}, imagePreviews: [], location: null }
+}
+
+function matchesExpectedDate(expectedDate, today) {
+  if (expectedDate === undefined) return false
+  if (typeof expectedDate !== 'string') throw new Error('缓存日期格式不正确')
+  return assertValidDateKey(expectedDate, '缓存日期') === today
+}
+
+function filtersUsePrivateMomentFields(payload) {
+  return Boolean(payload.keyword || payload.locationKey || payload.locationName || payload.mediaFilter)
 }
 
 function visibleCapsuleWhere(where, today) {
@@ -355,7 +366,8 @@ function serializeCouple(doc) {
   const {
     _id, mediaCleanup, momentOrderVersion, momentTimeVersion, momentQueryVersion, inviteTokenHash, spaceGate,
     backupJobs, backupCaptures, anniversaryEditReceipts, anniversaryRevision,
-    checkinRevision, mapContentEdits, curatedBooks, wishes, wishVersion, hasCapsules, hasMomentMood, ...rest
+    checkinRevision, mapContentEdits, curatedBooks, wishes, wishVersion, loverNotes, loverNoteVersion,
+    picks, pickVersion, hasCapsules, hasMomentMood, ...rest
   } = doc
   const selfBound = rest.memberA?.openid && rest.memberA.openid === rest.memberB?.openid
   return { id, ...rest, ...(selfBound ? { memberB: null } : {}) }
@@ -539,7 +551,7 @@ async function measureCloudFileBytes(fileIDs) {
 
 function assertMomentMediaBelongsToCouple(coupleId, moment) {
   for (const fileID of momentFileIDs(moment)) {
-    if (!cloudFileInPath(fileID, `moments/${coupleId}/`)) {
+    if (!cloudFileInPath(fileID, `moments/${coupleId}/`) || cloudFileInPath(fileID, `moments/${coupleId}/picks/`)) {
       throw new Error('动态中包含无效的媒体文件')
     }
   }
@@ -561,7 +573,8 @@ function cloudFileInPath(fileID, prefix) {
 }
 
 const LARGE_COUPLE_FIELDS = [
-  'curatedBooks', 'wishes', 'wishVersion', 'mediaCleanup', 'backupJobs', 'backupCaptures',
+  'curatedBooks', 'wishes', 'wishVersion', 'loverNotes', 'loverNoteVersion', 'picks', 'pickVersion',
+  'mediaCleanup', 'backupJobs', 'backupCaptures',
   'anniversaryEditReceipts', 'mapContentEdits', 'spaceGate',
 ]
 
@@ -616,11 +629,22 @@ async function requireMember(openid, coupleId, include) {
   return { couple, role }
 }
 
+function assertSpaceWriteMember(openid, couple) {
+  if (!couple) throw new Error('空间不存在')
+  const role = roleOf(openid, couple)
+  if (!role) throw new Error('无权访问该空间')
+  assertAccessActive(couple)
+  if (couple.spaceGate?.backup?.expiresAt > Date.now()) {
+    throw new Error('空间正在备份或处理其他操作，请稍后重试')
+  }
+  return role
+}
+
 // Every participant updates the same document transactionally, so a backup
 // cannot pass a ticket acquired by an already running operation.
 async function acquireSpaceLease(openid, coupleId, options = {}) {
   const token = randomToken(16)
-  await db.runTransaction(async transaction => {
+  const snapshot = await db.runTransaction(async transaction => {
     const ref = transaction.collection('couples').doc(coupleId)
     const couple = await optionalDoc(transaction.collection('couples'), coupleId)
     if (!couple) throw new Error('空间不存在')
@@ -635,6 +659,8 @@ async function acquireSpaceLease(openid, coupleId, options = {}) {
       if (!options.maintenance && !roleOf(openid, couple)) throw new Error('无权访问该空间')
       if (!options.allowInactive) assertAccessActive(couple)
     }
+    const record = options.readRecord ? await options.readRecord(transaction) : undefined
+    if (options.readRecord && !record) return null
     const now = Date.now()
     const previous = couple.spaceGate || {}
     const tickets = Object.fromEntries(Object.entries(previous.tickets || {}).filter(([, expiry]) => expiry > now))
@@ -643,9 +669,10 @@ async function acquireSpaceLease(openid, coupleId, options = {}) {
     const spaceGate = options.exclusive
       ? { tickets, backup: { token, expiresAt: now + SPACE_LEASE_MS } }
       : { tickets: { ...tickets, [token]: now + SPACE_LEASE_MS }, backup: null }
-    await ref.update({ data: { spaceGate: _.set(spaceGate) } })
+    assertReadSucceeded(await ref.update({ data: { spaceGate: _.set(spaceGate) } }), 'couples')
+    return options.readRecord ? { couple, record } : {}
   })
-  return { coupleId, token, exclusive: !!options.exclusive }
+  return snapshot && { coupleId, token, exclusive: !!options.exclusive, ...snapshot }
 }
 
 function assertExclusiveLease(couple, lease) {
@@ -680,7 +707,9 @@ async function getAllByWhere(collectionName, where, options = {}) {
   let lastId = null
 
   while (true) {
-    let query = db.collection(collectionName).where(lastId === null ? where : { ...where, _id: _.gt(lastId) })
+    const pageWhere = lastId === null ? where : options.logicalWhere
+      ? _.and([where, { _id: _.gt(lastId) }]) : { ...where, _id: _.gt(lastId) }
+    let query = db.collection(collectionName).where(pageWhere)
       .orderBy('_id', 'asc')
     if (options.field) {
       const sortFields = Object.fromEntries((options.orderBy || []).map(([field]) => [field, true]))
@@ -722,18 +751,28 @@ function usageFromRecords(moments, rants) {
   }
 }
 
-async function rebuildUsage(coupleId, { excludeMomentId, returnNullOnMediaError = false, allowUnknownStorage = false } = {}) {
-  const records = await getAllByWhere('moments', { coupleId })
+async function rebuildUsage(coupleId, { excludeMomentId, excludePickId, preferRecordedBytes = false,
+  returnNullOnMediaError = false, allowUnknownStorage = false } = {}) {
+  const [records, couple] = await Promise.all([
+    getAllByWhere('moments', { coupleId }),
+    getCoupleDoc(coupleId, ['picks']),
+  ])
+  if (!couple) throw new Error('空间不存在')
   const moments = excludeMomentId === undefined ? records : records.filter(moment => moment._id !== excludeMomentId)
   let rants = []
   try {
     rants = await getAllByWhere('rants', { coupleId })
   } catch (error) {
-    if (!/DATABASE_COLLECTION_NOT_EXIST|collection not exist|集合不存在|ResourceNotFound/i.test(`${error?.message || ''}${error?.errMsg || ''}`)) {
-      throw error
-    }
+    const code = String(error?.errCode ?? error?.code ?? '')
+    const missingByCode = ['-502005', 'TCB_DB_COLLECTION_NOT_EXISTS', 'DATABASE_COLLECTION_NOT_EXIST'].includes(code)
+    const missingByMessage = /DATABASE_COLLECTION_NOT_EXIST|collection not exist|集合不存在|ResourceNotFound/i
+      .test(`${error?.message || ''}${error?.errMsg || ''}`)
+    if (!missingByCode && (preferRecordedBytes || !missingByMessage)) throw error
   }
+  const picks = (couple.picks || []).filter(item => item && (excludePickId === undefined || item.id !== excludePickId) &&
+    cloudFileInPath(item.photoFileId, `moments/${coupleId}/picks/`))
   const basicUsage = usageFromRecords(moments, rants)
+  basicUsage.mediaItems += picks.length
   const mediaRecords = [
     ...moments.filter(moment => moment.kind !== 'system'),
     ...rants,
@@ -741,14 +780,15 @@ async function rebuildUsage(coupleId, { excludeMomentId, returnNullOnMediaError 
   const media = mediaRecords.map(record => ({
     ids: collectMomentFileIDs(record),
     bytes: record.mediaBytes,
-  }))
+  })).concat(picks.map(item => ({ ids: [item.photoFileId], bytes: item.photoBytes })))
   let sizes
-  let usedRecordedBytes = false
+  let usedRecordedBytes = preferRecordedBytes
   try {
-    sizes = await measureCloudFileSizes(media.flatMap(record => record.ids))
-  } catch {
-    // Old writers also measured bytes server-side. Keep that charge if a file
-    // is no longer readable, and measure records that have no reliable total.
+    const toMeasure = preferRecordedBytes ? media.filter(record => !hasRecordedMediaBytes(record)) : media
+    sizes = await measureCloudFileSizes(toMeasure.flatMap(record => record.ids))
+  } catch (error) {
+    if (preferRecordedBytes) throw error
+    // Keep the server-measured charge if a file is no longer readable.
     usedRecordedBytes = true
     const unrecorded = media.filter(record => !hasRecordedMediaBytes(record))
     try {
@@ -786,9 +826,9 @@ function normalizeMomentTag(tag) {
   return MOMENT_TAGS.includes(tag) ? tag : ''
 }
 
-async function validateMomentPayload(openid, payload = {}) {
+async function validateMomentPayload(openid, payload = {}, membership) {
   const { coupleId, content, tag, momentDate: rawDate } = payload
-  const { couple, role } = await requireMember(openid, coupleId)
+  const { couple, role } = membership ?? await requireMember(openid, coupleId)
   await assertTextSafe(openid, content, '文字')
   return {
     couple,
@@ -1115,10 +1155,8 @@ async function writeCoupleProfile(openid, { coupleId, writeId, writeBase }, fiel
   return db.runTransaction(async transaction => {
     const couples = transaction.collection('couples')
     const couple = await optionalDoc(couples, coupleId)
-    if (!couple) throw new ProfileWriteRejection('空间不存在')
-    const role = roleOf(openid, couple)
-    if (!role) throw new ProfileWriteRejection('无权访问该空间')
-    try { assertAccessActive(couple) } catch (error) { throw new ProfileWriteRejection(error.message) }
+    let role
+    try { role = assertSpaceWriteMember(openid, couple) } catch (error) { throw new ProfileWriteRejection(error.message) }
 
     const fields = fieldsForRole(role)
     const revisions = { ...couple.profileWriteVersions }
@@ -1145,7 +1183,7 @@ async function writeCoupleProfile(openid, { coupleId, writeId, writeBase }, fiel
     }
     if (Object.keys(changes).length) {
       // Revision keys use underscores in storage to avoid dotted database keys.
-      await couples.doc(coupleId).update({ data: { ...changes, profileWriteVersions: revisions } })
+      assertReadSucceeded(await couples.doc(coupleId).update({ data: { ...changes, profileWriteVersions: revisions } }), 'couples')
       couple.profileWriteVersions = revisions
     }
     return serializeCouple(couple)
@@ -1413,21 +1451,26 @@ async function countListComments(where) {
   }
 }
 
+function momentLikesAggregation(where, couple) {
+  const agg = _.aggregate
+  // Historical rows can identify a member by role alone. A populated OpenID takes precedence.
+  const roleForOpenid = ['B', 'A'].reduce((fallback, role) => {
+    const openid = couple[`member${role}`]?.openid
+    return openid ? agg.cond([agg.eq(['$openid', agg.literal(openid)]), role, fallback]) : fallback
+  }, null)
+  const legacyRole = agg.cond([agg.in(['$role', ['A', 'B']]), '$role', null])
+  const role = agg.cond([agg.in([agg.ifNull(['$openid', null]), [null, '', false, 0]]), legacyRole, roleForOpenid])
+  return db.collection('moment_likes').aggregate().match(where)
+    .addFields({ resolvedRole: role }).match({ resolvedRole: _.in(['A', 'B']) })
+}
+
 async function readListLikes(where, couple) {
   try {
     const agg = _.aggregate
-    // Historical rows can identify a member by role alone. A populated OpenID takes precedence.
-    const roleForOpenid = ['B', 'A'].reduce((fallback, role) => {
-      const openid = couple[`member${role}`]?.openid
-      return openid ? agg.cond([agg.eq(['$openid', agg.literal(openid)]), role, fallback]) : fallback
-    }, null)
-    const legacyRole = agg.cond([agg.in(['$role', ['A', 'B']]), '$role', null])
-    const role = agg.cond([agg.in([agg.ifNull(['$openid', null]), [null, '', false, 0]]), legacyRole, roleForOpenid])
     const liked = agg.cond([agg.eq(['$liked', true]), true, agg.cond([agg.eq(['$liked', false]), false, null])])
     // Keep at most three candidates per role. Sort by the last ID so the same
     // boolean row wins as in the original ascending-ID scan.
-    const rows = await aggregationRows(db.collection('moment_likes').aggregate().match(where)
-      .addFields({ resolvedRole: role }).match({ resolvedRole: _.in(['A', 'B']) })
+    const rows = await aggregationRows(momentLikesAggregation(where, couple)
       .group({ _id: { momentId: '$momentId', role: '$resolvedRole', liked }, lastId: agg.max('$_id') })
       .sort({ lastId: 1 })
       .group({ _id: '$_id.momentId', states: agg.push('$_id') }))
@@ -1771,17 +1814,19 @@ async function readLatestHomeOccurrence(scope) {
   }
 }
 
-async function getPublishedMomentPreviews(coupleId, pageSize) {
+async function getPublishedMomentPreviews(coupleId, pageSize, memberCouple) {
   const scope = { coupleId, kind: 'post' }
   // Read BSON Dates first so a concurrent conversion to milliseconds cannot escape both queries.
   const dates = _.gt(new Date(0)).and(_.lt(new Date(MOMENT_TIME_UPPER_BOUND)))
   const timestamps = _.gt(0).and(_.lt(MOMENT_TIME_UPPER_BOUND))
   const readPublication = createdAt => readRecentMomentRows({ ...scope, createdAt }, PUBLICATION_PREVIEW_SORT, pageSize, true)
   let candidates = []
+  let occurrenceRead
   try {
-    const historical = await readPublication(dates)
-    const current = await readPublication(timestamps)
-    candidates = [...historical, ...current]
+    const historical = memberCouple.momentTimeVersion >= MOMENT_TIME_VERSION ? [] : await readPublication(dates)
+    const publicationRead = readPublication(timestamps)
+    occurrenceRead = readLatestHomeOccurrence(scope)
+    candidates = [...historical, ...await publicationRead]
   } catch (error) {
     if (!isMissingRecentPreviewIndex(error)) throw error
     console.warn('getPublishedMomentPreviews missing index', error.message)
@@ -1792,7 +1837,7 @@ async function getPublishedMomentPreviews(coupleId, pageSize) {
     unique.sort((a, b) => momentTimestamp(b.createdAt) - momentTimestamp(a.createdAt) ||
       (a._id < b._id ? 1 : a._id > b._id ? -1 : 0))
     const [preview, latestOccurrence] = await Promise.all([
-      formatRecentMomentPreviews(unique.slice(0, pageSize), true, coupleId), readLatestHomeOccurrence(scope),
+      formatRecentMomentPreviews(unique.slice(0, pageSize), true, coupleId), occurrenceRead,
     ])
     return { ...preview, recentPreviewOrder: 'published', ...(latestOccurrence ? { latestOccurrence } : {}) }
   }
@@ -1838,6 +1883,8 @@ function mapEditHistory(couple) {
 
 async function queryMomentsPage(openid, payload, withKeyword) {
   const { coupleId, limit = 20, skip = 0, dayMemoryDate } = payload
+  const today = todayKey()
+  const sameDay = matchesExpectedDate(payload.expectedDate, today)
   const { role, couple: memberCouple } = await requireMember(openid, coupleId)
   const { cursor } = payload
   // A null cursor opts in from the first page; omission keeps the offset contract.
@@ -1847,8 +1894,8 @@ async function queryMomentsPage(openid, payload, withKeyword) {
   const recentPreview = !withKeyword && !useCursor && offset === 0 && payload.recentPreview === true
   // Publication order is only available for the unfiltered home preview.
   if (recentPreview && payload.recentPreviewOrder === 'published' && Object.keys(payload).every(key =>
-    ['coupleId', 'limit', 'skip', 'recentPreview', 'recentPreviewOrder'].includes(key))) {
-    return getPublishedMomentPreviews(coupleId, pageSize)
+    ['coupleId', 'limit', 'skip', 'recentPreview', 'recentPreviewOrder', 'expectedDate'].includes(key))) {
+    return getPublishedMomentPreviews(coupleId, pageSize, memberCouple)
   }
   const exactDay = !withKeyword && dayMemoryDate !== undefined
   if (exactDay) {
@@ -1883,7 +1930,6 @@ async function queryMomentsPage(openid, payload, withKeyword) {
         ...(includeVoice ? { 'voices.fileID': true } : {}),
         ...(includeCover ? { 'imagePreviews.image': true, 'imagePreviews.fileID': true, videoCover: true } : {}) })
       .limit(dayLimit + 1).get()
-    const today = todayKey()
     const rows = data.slice(0, dayLimit).map(row => maskLockedCapsule(row, today))
     const covers = includeCover ? rows.map(pickCoverFileID) : []
     const urls = covers.length ? await resolveFileUrls(covers, 3000) : {}
@@ -1912,9 +1958,9 @@ async function queryMomentsPage(openid, payload, withKeyword) {
       }),
     }
   }
-  const today = todayKey()
-  const filters = momentQueryWhere({ ...payload, keyword: withKeyword ? payload.keyword : '' }, openid, couple, role)
-  const where = (couple.hasCapsules || payload.capsuleOnly) && (withKeyword || payload.locationKey || payload.locationName || payload.mediaFilter)
+  const queryFilters = { ...payload, keyword: withKeyword ? payload.keyword : '' }
+  const filters = momentQueryWhere(queryFilters, openid, couple, role)
+  const where = (couple.hasCapsules || payload.capsuleOnly) && (withKeyword || filtersUsePrivateMomentFields(queryFilters))
     ? visibleCapsuleWhere(filters, today) : filters
   if (MEDIA_FILTER_ARRAYS.has(payload.mediaFilter)) {
     // The first page still uses the legacy attachment predicate chosen above.
@@ -1924,7 +1970,8 @@ async function queryMomentsPage(openid, payload, withKeyword) {
   }
   const timelineVersion = timelineVersionOf(couple)
   const { expectedTimelineVersion } = payload
-  if (cursor === null && expectedTimelineVersion === timelineVersion && !couple.hasCapsules && !payload.capsuleOnly && !payload.mood) {
+  if (cursor === null && expectedTimelineVersion === timelineVersion &&
+      (sameDay || (!couple.hasCapsules && !payload.capsuleOnly && !payload.mood))) {
     return { items: [], hasMore: false, timelineVersion, timelineUnchanged: true }
   }
   if (cursor && Number.isInteger(expectedTimelineVersion) && expectedTimelineVersion !== timelineVersion) {
@@ -2205,23 +2252,16 @@ async function getOnThisDay(openid, payload = {}) {
   return items
 }
 
-async function readMomentCalendarRows(where, field) {
-  const rows = []
-  const query = db.collection('moments').where(where)
-    .orderBy('momentDate', 'desc').orderBy('createdAt', 'desc').orderBy('_id', 'desc').field(field)
-  for (let offset = 0; ; offset += QUERY_BATCH_SIZE) {
-    const page = await (offset ? query.skip(offset) : query).limit(QUERY_BATCH_SIZE).get()
-    assertReadSucceeded(page, 'moments')
-    rows.push(...page.data)
-    if (page.data.length < QUERY_BATCH_SIZE) return rows
-  }
+function readMomentCalendarRows(where, field, orderBy) {
+  return getAllByWhere('moments', where, { field, orderBy })
 }
 
 async function getCapsuleSummary(openid, { coupleId }) {
   await requireMember(openid, coupleId)
   const today = todayKey()
   const rows = await readMomentCalendarRows({ coupleId, kind: 'post', unlockDate: _.exists(true) },
-    { _id: true, unlockDate: true, authorRole: true, createdAt: true })
+    { unlockDate: true, authorRole: true, createdAt: true },
+    [['momentDate', 'desc'], ['createdAt', 'desc'], ['_id', 'desc']])
   let lockedCount = 0
   let nextLocked = null
   const unlockedToday = []
@@ -2459,20 +2499,22 @@ function storeTimelineSummary(key, result) {
 
 async function listMomentCollections(openid, payload = {}) {
   const { coupleId, expectedTimelineVersion, versioned, placeAliases, coverSources } = payload
+  const today = todayKey()
+  const sameDay = matchesExpectedDate(payload.expectedDate, today)
   let { couple } = await requireMember(openid, coupleId)
   if (versioned !== true) {
-    return aggregateMomentCollections(coupleId, placeAliases === true, coverSources === true, couple.momentOrderVersion === MOMENT_ORDER_VERSION)
+    return aggregateMomentCollections(coupleId, placeAliases === true, coverSources === true, couple.momentOrderVersion === MOMENT_ORDER_VERSION, today)
   }
   let timelineVersion = timelineVersionOf(couple)
-  if (expectedTimelineVersion === timelineVersion && !couple.hasCapsules) return { timelineVersion, timelineUnchanged: true }
+  if (expectedTimelineVersion === timelineVersion && (!couple.hasCapsules || sameDay)) return { timelineVersion, timelineUnchanged: true }
   for (let attempt = 0; attempt < 2; attempt++) {
     // Collection summaries contain only cover IDs. The cover endpoint resolves them separately.
     const canonicalOrder = couple.momentOrderVersion === MOMENT_ORDER_VERSION
     const key = JSON.stringify(['collections', coupleId, timelineVersion, placeAliases === true, coverSources === true,
-      canonicalOrder, couple.hasCapsules ? todayKey() : null])
+      canonicalOrder, couple.hasCapsules ? today : null])
     const cached = readTimelineSummary(key)
     if (cached) return cached
-    const result = await aggregateMomentCollections(coupleId, placeAliases === true, coverSources === true, canonicalOrder)
+    const result = await aggregateMomentCollections(coupleId, placeAliases === true, coverSources === true, canonicalOrder, today)
     const { couple: latestCouple } = await requireMember(openid, coupleId)
     const latest = timelineVersionOf(latestCouple)
     if (latest === timelineVersion && canonicalOrder === (latestCouple.momentOrderVersion === MOMENT_ORDER_VERSION)) {
@@ -2486,7 +2528,7 @@ async function listMomentCollections(openid, payload = {}) {
   throw new Error('合辑有更新，请重试')
 }
 
-async function aggregateMomentCollections(coupleId, includeAliases, coverSources = false, canonicalOrder = true) {
+async function aggregateMomentCollections(coupleId, includeAliases, coverSources, canonicalOrder, today) {
   const scope = { coupleId, kind: 'post' }
   const moments = await getAllByWhere('moments', scope, { field: {
     tag: true, momentDate: true, createdAt: true, unlockDate: true, ...(!canonicalOrder ? { sortAt: true, time: true } : {}),
@@ -2506,7 +2548,6 @@ async function aggregateMomentCollections(coupleId, includeAliases, coverSources
     return new Set(results.flat())
   }
   // Older posts may predate the flags. Read only matching IDs without migrating posts.
-  const today = todayKey()
   const visibleMoments = moments.filter(doc => !isLockedCapsule(doc, today))
   const legacyIds = coverSources ? visibleMoments.filter(doc => typeof doc.hasImage !== 'boolean').map(doc => doc._id) : []
   const legacyPhotos = legacyIds.length ? await matchingIds(legacyIds,
@@ -2611,11 +2652,15 @@ async function getMomentNeighbors(openid, payload = {}) {
   if (payload.locationKey || MEDIA_FILTER_FIELDS.has(payload.mediaFilter)) couple = await ensureMomentQueryFields(coupleId, couple)
   const filterKeyFor = (snapshot, memberRole) => neighborFilterKey(payload, openid, snapshot, memberRole)
   for (let attempt = 0; attempt < 2; attempt++) {
-    const where = momentQueryWhere(payload, openid, couple, role)
+    const filters = momentQueryWhere(payload, openid, couple, role)
+    const capsuleScope = (couple.hasCapsules || payload.capsuleOnly) && filtersUsePrivateMomentFields(payload)
+    const today = todayKey()
+    const where = capsuleScope ? visibleCapsuleWhere(filters, today) : filters
     if (payload.versioned !== true) return readMomentNeighbors(where, payload.momentId)
     const timelineVersion = timelineVersionOf(couple)
     const filterKey = filterKeyFor(couple, role)
-    const result = await readMomentNeighbors(where, payload.momentId, timelineVersion, filterKey, payload.positionHint)
+    const hint = capsuleScope ? undefined : payload.positionHint
+    const result = await readMomentNeighbors(where, payload.momentId, timelineVersion, filterKey, hint)
     const latest = await requireMember(openid, coupleId)
     if (timelineVersionOf(latest.couple) === timelineVersion && filterKeyFor(latest.couple, latest.role) === filterKey) {
       return { ...result, timelineVersion, filterKey }
@@ -2628,9 +2673,13 @@ async function getMomentNeighbors(openid, payload = {}) {
 
 async function readMomentNeighbors(where, momentId, timelineVersion, filterKey, hint, knownMoment) {
   const collection = db.collection('moments')
-  const countTotal = () => collection.where(where).count()
+  const assertMomentRead = result => {
+    assertReadSucceeded(result, 'moments')
+    return result
+  }
+  const countTotal = () => collection.where(where).count().then(assertMomentRead)
   const current = knownMoment !== undefined ? knownMoment : typeof momentId === 'string' && momentId
-    ? (await collection.where(_.and([where, { _id: momentId }]))
+    ? assertMomentRead(await collection.where(_.and([where, { _id: momentId }]))
       .field({ _id: true, momentDate: true, createdAt: true }).limit(1).get()).data[0]
     : null
   if (!current) {
@@ -2642,9 +2691,9 @@ async function readMomentNeighbors(where, momentId, timelineVersion, filterKey, 
   const range = op => collection.where(momentOrderRange(where, sortKey, op))
   const nearest = (query, order) => query
     .orderBy('momentDate', order).orderBy('createdAt', order).orderBy('_id', order)
-    .field({ _id: true }).limit(1).get().then(({ data }) => data[0]?._id ?? null)
+    .field({ _id: true }).limit(1).get().then(assertMomentRead).then(({ data }) => data[0]?._id ?? null)
   const freshPosition = async () => {
-    const [before, total] = await Promise.all([range('gt').count(), countTotal()])
+    const [before, total] = await Promise.all([range('gt').count().then(assertMomentRead), countTotal()])
     return { index: before.total + 1, total: total.total }
   }
   const index = hint?.direction === 'next' ? hint.index + 1 : hint?.index - 1
@@ -2688,9 +2737,10 @@ async function getMomentsBriefStats(openid, payload = {}) {
 
 async function getMoment(openid, payload = {}) {
   const { coupleId, momentId } = payload
-  await requireMember(openid, coupleId)
-  if (typeof momentId !== 'string' || !momentId) return null
-  const m = await optionalDoc(db.collection('moments'), momentId)
+  const [, m] = await Promise.all([
+    requireMember(openid, coupleId),
+    typeof momentId === 'string' && momentId ? optionalDoc(db.collection('moments'), momentId) : null,
+  ])
   if (!m || m.coupleId !== coupleId) return null
   return momentDetailResponse(m)
 }
@@ -2712,12 +2762,15 @@ async function readDetailNeighbors(openid, payload, couple, role, moment) {
     ...(legacyDates && { momentDate: normalizeMomentFields(moment).momentDate }),
     ...(legacyQuery && momentQueryFields(moment)),
   }
-  const { where, matches } = momentQueryWhere(filters, openid, couple, role, anchor)
-  const current = matches ? { _id: anchor._id, momentDate: anchor.momentDate,
+  const { where: filtered, matches } = momentQueryWhere(filters, openid, couple, role, anchor)
+  const capsuleScope = (couple.hasCapsules || filters.capsuleOnly) && filtersUsePrivateMomentFields(filters)
+  const today = todayKey()
+  const where = capsuleScope ? visibleCapsuleWhere(filtered, today) : filtered
+  const current = matches && !(capsuleScope && isLockedCapsule(anchor, today)) ? { _id: anchor._id, momentDate: anchor.momentDate,
     createdAt: momentTimestamp(anchor.createdAt) ?? null } : null
   const result = legacyDates || legacyQuery || !(couple.momentTimeVersion >= MOMENT_TIME_VERSION)
-    ? await readLegacyDetailNeighbors(filters, openid, couple, role, where, current, legacyDates, legacyQuery)
-    : await readMomentNeighbors(where, payload.momentId, timelineVersion, filterKey, payload.positionHint, current)
+    ? await readLegacyDetailNeighbors(filters, openid, couple, role, filtered, current, legacyDates, legacyQuery, capsuleScope ? today : undefined)
+    : await readMomentNeighbors(where, payload.momentId, timelineVersion, filterKey, capsuleScope ? undefined : payload.positionHint, current)
   if (filters.authorFilter) {
     const latest = await requireMember(openid, payload.coupleId)
     if (timelineVersionOf(latest.couple) !== timelineVersion ||
@@ -2730,7 +2783,7 @@ async function readDetailNeighbors(openid, payload, couple, role, moment) {
   return { ...result, timelineVersion, filterKey }
 }
 
-async function readLegacyDetailNeighbors(filters, openid, couple, role, where, current, legacyDates, legacyQuery) {
+async function readLegacyDetailNeighbors(filters, openid, couple, role, where, current, legacyDates, legacyQuery, capsuleToday) {
   // Detail reads can reach historical spaces before the timeline fields are backfilled.
   const { locationKey, mediaFilter } = filters
   const mediaField = MEDIA_FILTER_FIELDS.get(mediaFilter)
@@ -2738,14 +2791,18 @@ async function readLegacyDetailNeighbors(filters, openid, couple, role, where, c
     ...(legacyDates && { momentDate: undefined, year: undefined, month: undefined }),
     ...(legacyQuery && { locationKey: undefined, ...(mediaField && { mediaFilter: undefined }) }),
   }, openid, couple, role) : where
-  let rows = await getAllByWhere('moments', query, { field: { _id: true, momentDate: true, createdAt: true,
-    ...(legacyDates && { time: true, sortAt: true }),
-    ...(legacyQuery && {
-      ...(locationKey && { location: true }),
-      ...(mediaField && { livePhotos: true }),
-      ...(mediaFilter === 'image' && { images: true }),
-    }),
-  } })
+  const visible = capsuleToday ? visibleCapsuleWhere(query, capsuleToday) : query
+  let rows = await getAllByWhere('moments', visible, {
+    logicalWhere: Boolean(capsuleToday || filters.keyword || filters.authorFilter),
+    field: { _id: true, momentDate: true, createdAt: true,
+      ...(legacyDates && { time: true, sortAt: true }),
+      ...(legacyQuery && {
+        ...(locationKey && { location: true }),
+        ...(mediaField && { livePhotos: true }),
+        ...(mediaFilter === 'image' && { images: true }),
+      }),
+    },
+  })
   if (legacyQuery) {
     const expectedLocationKey = locationKey ? momentQueryWhere({ coupleId: filters.coupleId, locationKey }).locationKey : undefined
     rows = rows.filter(row => {
@@ -2772,8 +2829,10 @@ async function readLegacyDetailNeighbors(filters, openid, couple, role, where, c
 
 async function getMomentDetail(openid, payload = {}) {
   const { coupleId, momentId, commentLimit, includeLikes, includeNeighbors } = payload
-  const { couple, role } = await requireMember(openid, coupleId)
-  const row = typeof momentId === 'string' && momentId ? await optionalDoc(db.collection('moments'), momentId) : null
+  const [{ couple, role }, row] = await Promise.all([
+    requireMember(openid, coupleId),
+    typeof momentId === 'string' && momentId ? optionalDoc(db.collection('moments'), momentId) : null,
+  ])
   if (!row || row.coupleId !== coupleId) return { moment: null }
 
   const moment = momentDetailResponse(row)
@@ -2853,12 +2912,12 @@ function validateMomentMedia({ images = [], videos = [], videoCover = '', livePh
 
 async function addMoment(openid, payload = {}) {
   const { coupleId, content, location, requestId } = payload
-  await requireMember(openid, coupleId)
+  const membership = await requireMember(openid, coupleId)
   const id = requestMomentId(openid, coupleId, requestId)
   const uncertain = error => { throw Object.assign(error, { resultUncertain: true }) }
   const existing = await optionalDoc(db.collection('moments'), id).catch(uncertain)
   if (existing) return publishedMoment(existing, coupleId, id)
-  const { role, momentTag, momentDate, couple } = await validateMomentPayload(openid, payload)
+  const { role, momentTag, momentDate, couple } = await validateMomentPayload(openid, payload, membership)
   const mood = payload.mood === undefined ? undefined : validateMood(payload.mood)
   const unlockDate = payload.unlockDate === undefined ? undefined : validateUnlockDate(payload.unlockDate, todayKey())
   const media = validateMomentMedia(payload)
@@ -3031,45 +3090,51 @@ function addMediaCleanupToUpdate(data, couple, fileIDs, readyAt, kind) {
   enforceCleanupCapacity(data, couple)
 }
 
-async function enqueueMediaCleanup(coupleId, tasks) {
+async function enqueueMediaCleanup(coupleId, tasks, openid) {
   await db.runTransaction(async transaction => {
     const couples = transaction.collection('couples')
     const couple = await optionalDoc(couples, coupleId)
-    if (!couple) throw new Error('空间不存在')
+    if (openid !== undefined) assertSpaceWriteMember(openid, couple)
+    else if (!couple) throw new Error('空间不存在')
     const data = {}
     for (const [key, task] of tasks) {
       if (!couple.mediaCleanup?.[key]) data[`mediaCleanup.${key}`] = task
     }
     enforceCleanupCapacity(data, couple)
-    if (Object.keys(data).length) await couples.doc(coupleId).update({ data })
+    if (Object.keys(data).length) assertReadSucceeded(await couples.doc(coupleId).update({ data }), 'couples')
   })
 }
 
 async function registerUploadIntent(openid, payload = {}) {
-  const { coupleId, cloudPath } = payload
-  await requireMember(openid, coupleId)
+  const { coupleId, cloudPath, cloudPaths } = payload
+  const batch = cloudPaths !== undefined
+  const paths = batch ? cloudPaths : [cloudPath]
+  if (!Array.isArray(paths) || !paths.length || paths.length > 24) throw new Error('每批须登记 1 至 24 个上传路径')
   const prefix = `moments/${coupleId}/`
-  if (typeof cloudPath !== 'string' || !cloudPath.startsWith(prefix) ||
-      !/^(images|videos|voices|previews)\/\d{13}_[a-z0-9]{1,16}\.[a-zA-Z0-9_]{1,24}$/.test(cloudPath.slice(prefix.length))) {
-    throw new Error('上传路径无效')
-  }
-  const key = hashSecret(`upload-intent:${cloudPath}`).slice(0, 32)
+  const uniquePaths = [...new Set(paths)]
   const createdAt = Date.now()
-  await enqueueMediaCleanup(coupleId, [[key, { cloudPath, createdAt, readyAt: createdAt + UPLOAD_INTENT_LIFETIME_MS }]])
-  return { cloudPath }
+  const tasks = uniquePaths.map(path => {
+    if (typeof path !== 'string' || !path.startsWith(prefix) ||
+        !/^(images|videos|voices|previews|picks)\/\d{13}_[a-z0-9]{1,16}\.[a-zA-Z0-9_]{1,24}$/.test(path.slice(prefix.length))) {
+      throw new Error('上传路径无效')
+    }
+    const key = hashSecret(`upload-intent:${path}`).slice(0, 32)
+    return [key, { cloudPath: path, createdAt, readyAt: createdAt + UPLOAD_INTENT_LIFETIME_MS }]
+  })
+  await enqueueMediaCleanup(coupleId, tasks, openid)
+  return batch ? { cloudPaths: uniquePaths } : { cloudPath }
 }
 
 async function cleanupUploadedFiles(openid, payload = {}) {
   const { coupleId, fileIDs = [] } = payload
-  await requireMember(openid, coupleId)
   if (!Array.isArray(fileIDs) || fileIDs.length > CLOUD_DELETE_BATCH_SIZE) throw new Error('每批最多登记 50 个文件')
   const prefixes = [`moments/${coupleId}/`, `avatars/${coupleId}/`]
   const acceptedFileIDs = [...new Set(fileIDs)].filter(id => prefixes.some(prefix => cloudFileInPath(id, prefix) &&
     id.length <= 1024 && id.slice(id.indexOf('/', 'cloud://'.length) + 1).length > prefix.length))
   const readyAt = Date.now() + 3600000
-  if (acceptedFileIDs.length) await enqueueMediaCleanup(coupleId, acceptedFileIDs.map(fileID => [
+  await enqueueMediaCleanup(coupleId, acceptedFileIDs.map(fileID => [
     hashSecret(`upload-file:${fileID}`).slice(0, 32), { fileIDs: [fileID], readyAt },
-  ]))
+  ]), openid)
   return { queued: acceptedFileIDs.length, acceptedFileIDs }
 }
 
@@ -3166,7 +3231,7 @@ async function readCleanupMedia(coupleId, fileIDs) {
 }
 
 async function drainMediaCleanup(coupleId, lease) {
-  const couple = await getCoupleDoc(coupleId, ['mediaCleanup', 'backupCaptures'])
+  const couple = await getCoupleDoc(coupleId, ['mediaCleanup', 'backupCaptures', 'picks'])
   const now = Date.now()
   const tasks = Object.entries(couple?.mediaCleanup || {}).filter(([, task]) => task && Number.isFinite(task.readyAt))
   const pending = tasks.filter(([, task]) => task.readyAt <= now)
@@ -3219,10 +3284,12 @@ async function drainMediaCleanup(coupleId, lease) {
       }
     }
   }
-  const mediaCandidates = new Set(pendingMedia.filter(id => !protectedFiles.has(id)).slice(0, CLOUD_DELETE_BATCH_SIZE))
-  let used = new Set()
+  const used = new Set((couple.picks || []).map(item => item.photoFileId).filter(Boolean))
+  const mediaCandidates = new Set(pendingMedia.filter(id => !protectedFiles.has(id) && !used.has(id)).slice(0, CLOUD_DELETE_BATCH_SIZE))
   if (mediaCandidates.size && !unknown) {
-    try { used = await readCleanupMedia(coupleId, [...mediaCandidates]) } catch (error) {
+    try {
+      for (const id of await readCleanupMedia(coupleId, [...mediaCandidates])) used.add(id)
+    } catch (error) {
       unknown = true
       console.warn('pending cleanup references', error.message)
     }
@@ -3335,7 +3402,12 @@ async function resolveMediaUrls(openid, payload = {}) {
   const allowed = [`moments/${coupleId}/`, `avatars/${coupleId}/`]
   const safeFileIDs = [...new Set(fileIDs)]
     .filter(id => allowed.some(prefix => cloudFileInPath(id, prefix)))
-  if (couple.hasCapsules && safeFileIDs.some(id => cloudFileInPath(id, `moments/${coupleId}/`))) {
+  return resolveSpaceMediaUrls(coupleId, couple, safeFileIDs)
+}
+
+async function resolveSpaceMediaUrls(coupleId, couple, safeFileIDs) {
+  if (couple.hasCapsules && safeFileIDs.some(id => cloudFileInPath(id, `moments/${coupleId}/`) &&
+      !cloudFileInPath(id, `moments/${coupleId}/picks/`))) {
     const locked = await getAllByWhere('moments', { coupleId, kind: 'post', unlockDate: _.gt(todayKey()) }, { field: {
       images: true, videos: true, videoCover: true, livePhotos: true, voices: true, imagePreviews: true,
     } })
@@ -3371,20 +3443,19 @@ async function insertCheckinSystemMoment(moments, id, coupleId, date, streakDays
 
 async function deleteRecord(openid, payload, collection, id, remove) {
   const { coupleId } = payload
-  await requireMember(openid, coupleId)
-  const record = await optionalDoc(db.collection(collection), id)
-  if (!record || (collection === 'moments' && isDeletedRequest(record, coupleId))) return { ok: true }
-  if (record.coupleId !== coupleId) throw new Error(collection === 'moments' ? '动态不存在' : '吐槽不存在')
-  const lease = await acquireSpaceLease(openid, coupleId, { exclusive: true })
-  try { return await remove(openid, payload, lease) } finally { await safelyReleaseSpaceLease(lease) }
+  const lease = await acquireSpaceLease(openid, coupleId, { exclusive: true, async readRecord(transaction) {
+    const record = await optionalDoc(transaction.collection(collection), id)
+    if (!record || (collection === 'moments' && isDeletedRequest(record, coupleId))) return null
+    if (record.coupleId !== coupleId) throw new Error(collection === 'moments' ? '动态不存在' : '吐槽不存在')
+    return record
+  } })
+  if (!lease) return { ok: true }
+  const { couple, record, ...lock } = lease
+  try { return await remove(openid, payload, lock, { couple, record }) } finally { await safelyReleaseSpaceLease(lock) }
 }
 
-async function deleteMoment(openid, payload, lease) {
+async function deleteMoment(openid, payload, lease, { couple, record }) {
   const { coupleId, momentId } = payload
-  const { couple } = await requireMember(openid, coupleId)
-  const record = await optionalDoc(db.collection('moments'), momentId)
-  if (!record || isDeletedRequest(record, coupleId)) return { ok: true }
-  if (record.coupleId !== coupleId) throw new Error('动态不存在')
   const fileIDs = collectMomentFileIDs(record)
   const mediaBytes = Number.isFinite(record.mediaBytes)
     ? record.mediaBytes : await measureCloudFileBytes(fileIDs).catch(() => null)
@@ -4440,12 +4511,8 @@ async function addRant(openid, payload = {}) {
   return { id: res._id, ...data }
 }
 
-async function deleteRant(openid, payload, lease) {
+async function deleteRant(openid, payload, lease, { couple: memberCouple, record }) {
   const { coupleId, rantId } = payload
-  const { couple: memberCouple } = await requireMember(openid, coupleId)
-  const record = await optionalDoc(db.collection('rants'), rantId)
-  if (!record) return { ok: true }
-  if (record.coupleId !== coupleId) throw new Error('吐槽不存在')
   const fileIDs = collectMomentFileIDs(record)
   const mediaBytes = Number.isFinite(record.mediaBytes)
     ? record.mediaBytes : await measureCloudFileBytes(fileIDs)
@@ -4642,10 +4709,13 @@ async function readCommentsPage({ coupleId, momentId, cursor = null }, latest, p
   return { items, nextCursor: hasMore ? { createdAt: last.createdAt, id: last._id } : null }
 }
 
+const COMMENT_STAMPS = new Set(['hug', 'pretty', 'again', 'noted', 'cuddle', 'yummy', 'miss', 'perfect'])
+
 async function addComment(openid, payload = {}, requireRequestId = false) {
-  const { coupleId, momentId, content, requestId, replyToCommentId } = payload
+  const { coupleId, momentId, content, requestId, replyToCommentId, stampId } = payload
   const { role } = await requireMember(openid, coupleId)
   const reject = message => { throw Object.assign(new Error(message), { commentRejected: true }) }
+  if (stampId !== undefined && !COMMENT_STAMPS.has(stampId)) reject('评论印章无效')
   const text = typeof content === 'string' ? content.trim() : ''
   const validMomentId = typeof momentId === 'string' && !!momentId
   const validRequestId = typeof requestId === 'string' && /^[a-zA-Z0-9_-]{8,100}$/.test(requestId)
@@ -4667,7 +4737,8 @@ async function addComment(openid, payload = {}, requireRequestId = false) {
   }
   const canonical = async (record, collection) => {
     const mismatch = () => reject('评论请求编号与原评论不匹配')
-    if (record.content !== text || record.authorOpenid !== openid || record.coupleId !== coupleId || record.momentId !== momentId) mismatch()
+    if (record.content !== text || record.authorOpenid !== openid || record.coupleId !== coupleId ||
+        record.momentId !== momentId || record.stampId !== stampId) mismatch()
     if (record.replyRequestHash) {
       if (record.replyRequestHash !== replyRequestHash) mismatch()
     } else if (record.replyToCommentId) {
@@ -4697,7 +4768,8 @@ async function addComment(openid, payload = {}, requireRequestId = false) {
     if (error.message === '评论含有不合适的信息，请修改后重试') reject(error.message)
     throw error
   }
-  const data = { coupleId, momentId, content: text, authorOpenid: openid, authorRole: role, createdAt: Date.now() }
+  const data = { coupleId, momentId, content: text, authorOpenid: openid, authorRole: role, createdAt: Date.now(),
+    ...(stampId !== undefined && { stampId }) }
   if (!id) {
     const record = { ...data, ...await replyLink(comments) }
     const res = await comments.add({ data: record })
@@ -5072,25 +5144,9 @@ async function updateMoment(openid, payload = {}, compare = false, lease, remove
       })
       lease.exclusive = true
     }
-    const rebuildOtherUsage = async () => {
-      const [rows, rants] = await Promise.all([
-        getAllByWhere('moments', { coupleId }),
-        getAllByWhere('rants', { coupleId }).catch(error => {
-          const code = String(error?.errCode ?? error?.code ?? '')
-          if (['-502005', 'TCB_DB_COLLECTION_NOT_EXISTS', 'DATABASE_COLLECTION_NOT_EXIST'].includes(code)) return []
-          throw error
-        }),
-      ])
-      const moments = rows.filter(record => record._id !== momentId && record.kind !== 'system')
-      const media = [...moments, ...rants].map(record => ({ ids: collectMomentFileIDs(record), bytes: record.mediaBytes }))
-      const sizes = await measureCloudFileSizes(media.filter(record => !hasRecordedMediaBytes(record)).flatMap(record => record.ids))
-      const storageBytes = media.reduce((total, record) => total + (hasRecordedMediaBytes(record)
-        ? record.bytes : record.ids.reduce((sum, id) => sum + sizes.get(id), 0)), 0)
-      return { ...usageFromRecords(moments, rants), storageBytes }
-    }
     const [sizes, otherUsage] = await Promise.all([
       measureCloudFileSizes(after),
-      rebuild ? rebuildOtherUsage() : null,
+      rebuild ? rebuildUsage(coupleId, { excludeMomentId: momentId, preferRecordedBytes: true }) : null,
     ])
     measuredMedia = { key, afterBytes: after.reduce((sum, id) => sum + sizes.get(id), retainedBytes), otherUsage }
     saved = await apply(reviewed)
@@ -5243,12 +5299,13 @@ async function listMapPlaces(openid, payload = {}) {
   let timelineVersion = timelineVersionOf(couple)
   const today = todayKey()
   const capsuleToday = couple.hasCapsules ? today : undefined
-  if (!capsuleToday && versioned === true && payload.expectedTimelineVersion === timelineVersion &&
+  const sameDay = matchesExpectedDate(payload.expectedDate, today)
+  if ((!capsuleToday || sameDay) && versioned === true && payload.expectedTimelineVersion === timelineVersion &&
       (payload.validateVersionOnly === true || mapProtocol === undefined || payload.expectedMapProtocol === mapProtocol)) {
     return { timelineVersion, unchanged: true, ...monthScope, ...(mapProtocol ? { mapProtocol } : {}) }
   }
   if (versioned === true && payload.validateVersionOnly === true) return { timelineVersion, unchanged: false, ...monthScope }
-  if (!capsuleToday && versioned === true && mapProtocol && payload.acceptContentEdits === true && payload.expectedMapProtocol === mapProtocol) {
+  if ((!capsuleToday || sameDay) && versioned === true && mapProtocol && payload.acceptContentEdits === true && payload.expectedMapProtocol === mapProtocol) {
     const previous = payload.expectedTimelineVersion
     const history = mapEditHistory(couple)
     if (Number.isSafeInteger(previous) && previous < timelineVersion && previous >= timelineVersion - history.length) {
@@ -5577,6 +5634,8 @@ async function seedDemoData(openid, payload = {}) {
   }
 }
 
+let getAnnualZine
+
 exports.main = async (event = {}) => {
   const { action, payload = {} } = event
   const wxContext = cloud.getWXContext()
@@ -5589,7 +5648,8 @@ exports.main = async (event = {}) => {
       }
       return { ok: false, error: '未获取到 openid，请用真机或开发者工具登录' }
     }
-    if (!SPACE_READ_ACTIONS.has(action) && !SPACE_SELF_COORDINATED_ACTIONS.has(action)) {
+    if (typeof action !== 'string') return { ok: false, error: '未知 action' }
+    if (SPACE_WRITE_ACTIONS.has(action) && !SPACE_SELF_COORDINATED_ACTIONS.has(action)) {
       lease = await acquireSpaceLease(openid, payload.coupleId)
     }
     let data
@@ -5727,8 +5787,8 @@ exports.main = async (event = {}) => {
         break
       case 'readCuratedBooks':
       case 'editCuratedBook': {
-        const curated = require('./curated').curatedService({ db, requireMember, optionalDoc, roleOf,
-          assertAccessActive, assertTextSafe, momentTextPreview, todayKey })
+        const curated = require('./curated').curatedService({ db, requireMember, optionalDoc, assertSpaceWriteMember,
+          assertTextSafe, assertReadSucceeded, momentTextPreview, todayKey })
         data = action === 'readCuratedBooks' ? await curated.read(openid, payload) : await curated.write(openid, payload)
         break
       }
@@ -5767,9 +5827,38 @@ exports.main = async (event = {}) => {
       case 'updateWish':
       case 'fulfillWish':
       case 'deleteWish': {
-        const wishes = require('./wishes').wishesService({ db, requireMember, optionalDoc, roleOf, assertAccessActive,
+        const wishes = require('./wishes').wishesService({ db, requireMember, optionalDoc, assertSpaceWriteMember,
           assertTextSafe, assertReadSucceeded, assertValidDateKey, todayKey, isLockedCapsule, pickCoverFileID, cloudFileInPath, resolveFileUrls })
         data = action === 'listWishes' ? await wishes.listWishes(openid, payload) : await wishes.write(openid, payload, action)
+        break
+      }
+      case 'listLoverNotes':
+      case 'addLoverNote':
+      case 'updateLoverNote':
+      case 'deleteLoverNote': {
+        const notes = require('./lover-notes').loverNotesService({ db, requireMember, optionalDoc, assertSpaceWriteMember,
+          assertTextSafe, assertReadSucceeded })
+        data = action === 'listLoverNotes' ? await notes.listLoverNotes(openid, payload) : await notes.write(openid, payload, action)
+        break
+      }
+      case 'listPicks':
+      case 'addPick':
+      case 'updatePick':
+      case 'deletePick':
+      case 'recordPickDraw': {
+        const picks = require('./picks').picksService({ db, requireMember, optionalDoc, roleOf, assertAccessActive, assertSpaceWriteMember,
+          assertTextSafe, assertReadSucceeded, cloudFileInPath, resolveSpaceMediaUrls, addMediaCleanupToUpdate,
+          acquireSpaceLease, safelyReleaseSpaceLease, assertExclusiveLease,
+          measureCloudFileBytes, rebuildUsage, usageOf, usageVersion: USAGE_VERSION, normalizeQuota })
+        data = action === 'listPicks' ? await picks.listPicks(openid, payload) : await picks.write(openid, payload, action)
+        break
+      }
+      case 'getAnnualZine': {
+        getAnnualZine ??= require('./annual-zine').annualZineService({ db, requireMember, getAllByWhere,
+          isAnniversaryCollectionMissing, todayKey, dateKeyEpoch, daysBetween, normalizeMomentFields, momentTimestamp,
+          isLockedCapsule, mapCity, roleOf, collectStoredMedia, cloudFileInPath, resolveFileUrls,
+          aggregationRows, momentLikesAggregation })
+        data = await getAnnualZine(openid, payload)
         break
       }
       case 'getLatestNote':
@@ -5833,7 +5922,7 @@ exports.main = async (event = {}) => {
       return { ok: false, error: err.message, commentRejected: true }
     }
     if ((action === 'addMoment' || action === 'setMomentLike') && err.resultUncertain) return { ok: false, error: err.message, resultUncertain: true }
-    if ((action === 'updateProfile' || action === 'updateStartDate') && lease && !(err instanceof ProfileWriteRejection)) {
+    if ((action === 'updateProfile' || action === 'updateStartDate') && !(err instanceof ProfileWriteRejection)) {
       return { ok: false, error: err.message || String(err), resultUncertain: true }
     }
     if (err.anniversaryDeleteConflict) return { ok: false, error: err.message, anniversaryDeleteConflict: true }

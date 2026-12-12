@@ -1,5 +1,5 @@
 {
-  "navigationBarTitleText": "我们的足迹",
+  "navigationBarTitleText": "",
   "navigationBarBackgroundColor": "#F6F2EC",
   "navigationBarTextStyle": "black",
   "backgroundColor": "#F6F2EC",
@@ -9,7 +9,11 @@
     "empty-state": "/components/empty-state/empty-state",
     "ui-icon": "/components/ui-icon/ui-icon",
     "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
-    "memory-reel": "/components/memory-reel/memory-reel",
-    "postcard-sheet": "/components/postcard-sheet/postcard-sheet"
+    "memory-reel": "/subpages/curated/components/memory-reel/memory-reel",
+    "postcard-sheet": "/subpages/curated/components/postcard-sheet/postcard-sheet"
+  },
+  "componentPlaceholder": {
+    "memory-reel": "view",
+    "postcard-sheet": "view"
   }
 }

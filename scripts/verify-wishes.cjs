@@ -29,9 +29,9 @@ const nodes = node => node && typeof node === 'object' ? [node, ...(node.childre
 const text = node => typeof node === 'string' ? node : (node.children ?? []).map(text).join('')
 const wish = (id, fields = {}) => ({ id, title: id, category: 'travel', createdAt: 1, createdByRole: 'A', fulfilled: false, ...fields })
 
-function fixture({ bound = true, initial = [], conflict = '' } = {}) {
+function fixture({ bound = true, initial = [], conflict = '', holdNavigation = false } = {}) {
   const session = { status: 'ready', openid: 'reader', role: 'A', coupleId: 'space', couple: { memberB: bound ? {} : null } }
-  const calls = [], routes = [], toasts = [], modals = []
+  const calls = [], routes = [], toasts = [], modals = [], haptics = []
   let version = 2
   let items = structuredClone(initial)
   let page
@@ -55,7 +55,8 @@ function fixture({ bound = true, initial = [], conflict = '' } = {}) {
     else if (action === 'updateWish') Object.assign(item, fields)
     else if (action === 'fulfillWish') {
       item.fulfilled = fields.fulfilled ?? true
-      if (!item.fulfilled) delete item.momentId
+      if (item.fulfilled) item.fulfilledDate = '2026-12-12'
+      else delete item.momentId
     } else assert.fail(`Unexpected cloud action ${action}`)
     return { version: ++version, item }
   }
@@ -68,12 +69,12 @@ function fixture({ bound = true, initial = [], conflict = '' } = {}) {
     },
     'services/cloud-api': { callOurs: async (...args) => callOurs(...args) },
     'services/theme': { getThemeStyle: () => '', syncTheme() {} },
-    'utils/haptics': { lightHaptic() {} },
+    'utils/haptics': { lightHaptic: () => haptics.push('light'), mediumHaptic: () => haptics.push('medium') },
     'utils/cloud-url-cache': {}, 'services/upload-cleanup': {},
   }
   const modules = new Map()
   const wx = {
-    navigateTo(options) { routes.push(options); options.complete() },
+    navigateTo(options) { routes.push(options); if (!holdNavigation) options.complete() },
     showModal(options) { modals.push(options) },
     showToast(options) { toasts.push(options.title) },
   }
@@ -108,7 +109,7 @@ function fixture({ bound = true, initial = [], conflict = '' } = {}) {
     assert.ok(target && !target.attr.disabled, `${handler} ${id ?? ''} must be tappable`)
     return page[handler]({ currentTarget: { dataset: { id: target.attr['data-id'] } } })
   }
-  return { page, store: load('services/store'), draft: load('services/moments-list-state'), calls, routes, toasts, modals, tree, button, tap }
+  return { page, store: load('services/store'), draft: load('services/moments-list-state'), calls, routes, toasts, modals, haptics, tree, button, tap }
 }
 
 const turn = () => new Promise(resolve => setImmediate(resolve))
@@ -153,6 +154,73 @@ test('未绑定空态无需读心愿，完成卡只在已关联时打开原文',
   run.tap('openMenu', '有原文')
   assert.equal(run.button('writeMoment'), undefined)
   assert.equal(text(run.button('restoreWish')).trim(), '恢复为未赴约')
+})
+
+test('直接赴约只给当前卡盖日期圆戳，响应成功后触感一次，隐藏时清理动效', async () => {
+  const run = fixture({ initial: [wish('散步'), wish('电影', { fulfilled: true, fulfilledDate: '2026-12-08' }),
+    wish('旧约', { fulfilled: true, fulfilledAt: new Date('2026-12-09T10:00:00+08:00').getTime() })] })
+  const stamps = () => run.tree().filter(node => node.attr?.class?.split(' ').includes('wish-stamp'))
+  await run.page.onShow()
+  assert.deepEqual(stamps().map(node => text(node).replace(/\s/g, '')), ['已赴约2026.12.08', '已赴约2026.12.09'])
+  assert.deepEqual(run.haptics, [])
+  run.tap('filterState', 'open')
+  run.tap('openMenu', '散步')
+  await run.tap('markFulfilled')
+  const landing = stamps().filter(node => node.attr.class.includes('wish-stamp--landing'))
+  assert.equal(landing.length, 1)
+  assert.equal(run.page.data.state, 'open')
+  assert.deepEqual(ids(run.page), ['散步'])
+  assert.ok(run.button('undoRecent') && run.button('writeMoment', '散步'))
+  assert.equal(text(landing[0]).replace(/\s/g, ''), '已赴约2026.12.12')
+  assert.deepEqual(run.haptics, ['medium'])
+  assert.equal(run.button('openPicks'), undefined)
+  const css = fs.readFileSync(path.join(dir, 'wishes.wxss'), 'utf8')
+  assert.match(css, /\.wish-stamp__date[^}]*20rpx[^}]*tabular-nums/)
+  assert.match(css, /rotate\(-6deg\)/)
+  assert.match(css, /\.wish-stamp--landing\s*\{ animation: [^;]+ 0\.4s /)
+  assert.match(css, /prefers-reduced-motion: reduce[\s\S]*?wish-stamp--landing\s*\{ animation: none;/)
+  run.page.onHide()
+  assert.equal(run.page.data.stampId, '')
+  await run.page.onShow()
+  assert.ok(stamps().every(node => !node.attr.class.includes('wish-stamp--landing')))
+  assert.deepEqual(run.haptics, ['medium'])
+})
+
+test('签筒轻入口只在有未完成心愿时显示，连点合并且失败后可重试', async () => {
+  const run = fixture({ initial: [wish('散步')], holdNavigation: true })
+  await run.page.onShow()
+  assert.equal(text(run.button('openPicks')).trim(), '摇一个今天就去')
+  run.tap('openPicks')
+  run.tap('openPicks')
+  assert.deepEqual(run.routes.map(route => route.url), ['/subpages/picks/picks?mode=wishes'])
+  run.routes[0].fail({})
+  run.routes[0].complete()
+  assert.deepEqual(run.toasts, ['未能打开，请重试'])
+  run.tap('openPicks')
+  assert.equal(run.routes.length, 2)
+  run.routes[1].success()
+  run.routes[1].complete()
+  run.tap('openPicks')
+  assert.equal(run.routes.length, 2)
+  assert.deepEqual(run.calls.map(({ action }) => action), ['listWishes'])
+  run.page.onHide()
+  await run.page.onShow()
+  run.tap('openPicks')
+  assert.equal(run.routes.length, 3)
+  run.routes[1].complete()
+  run.tap('openPicks')
+  assert.equal(run.routes.length, 3)
+  const empty = fixture()
+  await empty.page.onShow()
+  assert.equal(empty.button('openPicks'), undefined)
+})
+
+test('心愿编辑表单的标题和备注都为软键盘预留 36px', async () => {
+  const run = fixture()
+  await run.page.onShow()
+  run.tap('newWish')
+  const fields = run.tree().filter(node => ['titleInput', 'noteInput'].includes(node.attr?.bindinput))
+  assert.deepEqual(fields.map(node => [node.tag, node.attr.cursorSpacing]), [['wx-input', '36'], ['wx-textarea', '36']])
 })
 
 test('新增、编辑、直接标记已赴约，以及保留原文的删除确认', async () => {
@@ -217,6 +285,56 @@ for (const [action, handler] of [['updateWish', 'editWish'], ['fulfillWish', 're
   })
 }
 
+test('云端关联心愿时拦截锁定胶囊，拆封后可用原版本重试', async () => {
+  const { wishesService } = require('../cloudfunctions/ours/wishes')
+  const couple = { wishes: [wish('trip')], wishVersion: 2 }
+  const capsule = { _id: 'capsule', coupleId: 'space', kind: 'post', unlockDate: '2026-12-12', content: '暂不展示' }
+  let today = '2026-12-11'
+  let writes = 0, momentReads = 0, transactions = 0
+  const db = {
+    command: { set: value => value },
+    collection(name) {
+      return { doc: id => ({
+        get: async () => {
+          if (name === 'moments') momentReads++
+          return { data: name === 'couples' && id === 'space' ? couple : id === capsule._id ? capsule : null }
+        },
+        update: async ({ data }) => { writes++; Object.assign(couple, data) },
+      }) }
+    },
+    runTransaction: fn => { transactions++; return fn(db) },
+  }
+  const service = wishesService({ db, requireMember: async () => assert.fail('write must authorize inside the transaction'),
+    optionalDoc: async (collection, id) => (await collection.doc(id).get()).data,
+    assertSpaceWriteMember(openid, row) {
+      assert.equal(openid, 'a')
+      assert.equal(row, couple)
+      if (row.spaceGate?.backup?.expiresAt > Date.now()) throw new Error('正在备份')
+      return 'A'
+    },
+    assertReadSucceeded() {}, todayKey: () => today,
+    isLockedCapsule: (row, day) => row.unlockDate > day,
+  })
+  const payload = { coupleId: 'space', wishId: 'trip', version: 2, fulfilled: true, momentId: capsule._id }
+  const fulfill = () => service.write('a', payload, 'fulfillWish')
+  await assert.rejects(fulfill, { message: '关联回忆不可用或不属于当前空间' })
+  assert.equal(couple.wishes[0].fulfilled, false)
+  assert.equal(couple.wishVersion, 2)
+  assert.equal(writes, 0)
+  today = capsule.unlockDate
+  couple.spaceGate = { backup: { expiresAt: Date.now() + 60_000 } }
+  await assert.rejects(fulfill, /正在备份/)
+  assert.equal(momentReads, 1)
+  assert.equal(writes, 0)
+  couple.spaceGate.backup.expiresAt = 0
+  const receipt = await fulfill()
+  assert.equal(receipt.item.momentId, capsule._id)
+  assert.equal(receipt.version, 3)
+  assert.deepEqual(await fulfill(), receipt)
+  assert.equal(writes, 1)
+  assert.equal(transactions, 4)
+})
+
 test('未赴约写回忆与已赴约补记使用真实草稿交接，导航失败取消令牌', async () => {
   const run = fixture({ initial: [wish('待赴约'), wish('待补记', { fulfilled: true })] })
   await run.page.onShow()
@@ -232,4 +350,25 @@ test('未赴约写回忆与已赴约补记使用真实草稿交接，导航失�
   assert.equal(run.draft.peekWishFulfillDraft(second)?.wishId, '待补记')
   run.routes[1].fail()
   assert.equal(run.draft.peekWishFulfillDraft(second), undefined)
+})
+
+test('未赴约原位落印，收起后保留筛选，撤销恢复原位，遮罩暂存', async () => {
+  const run = fixture({ initial: [wish('甲'), wish('乙'), wish('丙')] })
+  await run.page.onShow()
+  run.tap('filterState', 'open')
+  await run.tap('markFulfilled', '乙')
+  assert.deepEqual(ids(run.page), ['甲', '乙', '丙'])
+  assert.equal(run.page.data.cards[1].fulfilled, true)
+  await new Promise(resolve => setTimeout(resolve, 760))
+  assert.deepEqual(ids(run.page), ['甲', '丙'])
+  assert.equal(run.page.data.state, 'open')
+  await run.tap('undoRecent')
+  assert.deepEqual(ids(run.page), ['甲', '乙', '丙'])
+  run.tap('newWish')
+  run.page.titleInput({ detail: { value: '夜游' } })
+  run.page.stashEditor()
+  run.tap('newWish')
+  assert.equal(run.page.data.form.title, '夜游')
+  run.tap('closeEditor')
+  run.page.onUnload()
 })

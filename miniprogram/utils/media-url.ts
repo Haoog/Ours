@@ -1,7 +1,6 @@
 // utils/media-url.ts — 列表/详情展示用临时链接
 
 import { resolveCloudUrl } from '../services/store'
-import { Moment } from '../services/types'
 import { peekCachedUrl, resolveCloudUrlBatched, resolveCloudUrls } from './cloud-url-cache'
 
 export async function toDisplayUrl(fileIDOrPath: string, options?: { batchCloudRequests?: boolean }): Promise<string> {
@@ -26,11 +25,6 @@ export async function resolveMomentLivePhotos(
       video: lp.video,
       duration: lp.duration,
     }))
-}
-
-export async function pickMomentCover(m: Moment): Promise<string> {
-  const raw = m.coverUrl || m.images?.[0] || m.livePhotos?.[0]?.cover || m.videoCover || ''
-  return toDisplayUrl(raw)
 }
 
 const THUMBNAIL_CONCURRENCY = 3

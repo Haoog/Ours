@@ -4,6 +4,7 @@ const path = require('node:path')
 const test = require('node:test')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 
 const root = path.join(__dirname, '..', 'miniprogram')
 const compiled = new Map()
@@ -64,6 +65,7 @@ function runtime() {
       },
       Page: definition => { page = definition },
       require: name => {
+        if (name === '../../utils/curated-sheet') return loadCuratedSheet(wx)
         assert.ok(Object.hasOwn(modules, name), `unexpected import ${name} in ${file}`)
         return modules[name]
       },
@@ -81,7 +83,8 @@ function runtime() {
   const session = load('services/session', {
     './cloud-api': { callOurs: async action => { assert.equal(action, 'bootstrap'); return verification } },
   })
-  const cache = load('services/moments-feed-cache', { './session': session })
+  const date = load('services/date')
+  const cache = load('services/moments-feed-cache', { './session': session, './date': date })
   const listState = load('services/moments-list-state', { './moments-feed-cache': cache })
   const boot = load('services/page-boot', { '../app': app, './session': session })
   const tags = load('utils/tags')
@@ -90,7 +93,8 @@ function runtime() {
     '../../services/moments-list-state': listState,
     '../../services/page-boot': boot,
     '../../services/session': session,
-    '../../services/date': load('services/date'),
+    '../../services/cloud-api': { getHomeWriteRevision: () => 0 },
+    '../../services/date': date,
     '../../services/theme': { getThemeStyle: () => '', getThemeId: () => '', syncTheme() {} },
     '../../utils/tags': tags,
     '../../utils/haptics': load('utils/haptics'),

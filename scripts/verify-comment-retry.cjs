@@ -7,6 +7,7 @@ const path = require('node:path')
 const test = require('node:test')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 
 const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8')
 const loadTS = file => ts.transpileModule(read(file), {
@@ -159,6 +160,7 @@ function fixture({ realAvatarCache = false, serverSource = source.server } = {})
       exports, Error, console, setTimeout, clearTimeout,
       Date: class extends Date { static now() { return ++now } },
       require: id => {
+        if (id === '../../utils/curated-sheet') return loadCuratedSheet(globals?.wx)
         assert.ok(Object.hasOwn(modules, id), `Unexpected module: ${id}`)
         return modules[id]
       },
@@ -257,7 +259,7 @@ function fixture({ realAvatarCache = false, serverSource = source.server } = {})
       '../../services/moments-list-state': overrides.listState ?? { markMomentsListStale() {}, followMomentEdits: () => () => {} },
       '../../utils/haptics': { lightHaptic() {} },
       '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
-    }, { wx, Page: page => { definition = page } })
+    }, { wx, ...overrides.clock, getCurrentPages: () => overrides.stack ?? [], Page: page => { definition = page } })
     return definition
   }
   function mount(overrides = {}) {
@@ -999,7 +1001,7 @@ test('#100 expands the complete pending original without editing or sending it, 
 
 function compileTemplate(t, pageName) {
   const pageDirectory = path.join(__dirname, '../miniprogram/pages', pageName)
-  const template = `./${pageName}.wxml`
+  const template = `./${path.basename(pageName)}.wxml`
   const devToolsCompiler = '/Applications/wechatwebdevtools.app/Contents/Resources/app.asar.unpacked/node_modules/wcc-exec/wcc'
   const bundledCompiler = { darwin: 'mac/wcc', linux: 'linux/wcc', win32: 'windows/wcc.exe' }[process.platform]
   let compiler = process.env.WXML_COMPILER ||
@@ -1076,6 +1078,285 @@ function commentControls(t, page, render = compileTemplate(t, 'moment-detail')) 
     prev: () => boundEvent(page, optional('onTapPrev'), 'tap')(),
   }
 }
+
+test('印章留言经自动重试及重开后确认，沿用正文、印章 ID 和回复引用', async t => {
+  const f = fixture()
+  const { page } = f
+  const render = compileTemplate(t, 'moment-detail')
+  const ui = commentControls(t, page, render)
+  Object.assign(f.seedComment('partner-origin', 1), { authorRole: 'B', authorOpenid: 'author-b' })
+  Object.assign(f.seedComment('unknown-stamp', 2), { stampId: '__proto__' })
+  await page.onLoad({ id: 'first' })
+  await ui.respond(f, 'partner-origin')
+  ui.input('抱抱')()
+  let hides = 0
+  f.wx.hideKeyboard = () => { hides++ }
+  assert.equal(ui.control('comment-stamps__choice'), undefined)
+  ui.tap('comment-stamps__toggle')()
+  assert.equal(hides, 1)
+  assert.ok(ui.control('comment-stamps__hint').children.includes('点印章直接送出'))
+  boundEvent(page, ui.control('comment-compose__input'), 'focus')()
+  assert.equal(ui.control('comment-stamps__choice'), undefined)
+  assert.equal(page.data.commentDraft, '抱抱')
+  assert.equal(page.data.commentResponseOrigin.id, 'partner-origin')
+  ui.tap('comment-stamps__toggle')()
+  const stamps = renderNodes(render(page.data)).filter(node => hasClass(node, 'comment-stamps__choice'))
+  assert.deepEqual(stamps.map(node => [node.attr['data-stamp-id'], node.attr.ariaLabel]), [
+    ['hug', '发送印章：抱抱'], ['pretty', '发送印章：太好看了'], ['again', '发送印章：下次还去'],
+    ['noted', '发送印章：记小本本'], ['cuddle', '发送印章：贴贴'], ['yummy', '发送印章：馋了'],
+    ['miss', '发送印章：想你'], ['perfect', '发送印章：满分'],
+  ])
+  f.mock.transport = async (event, send) => {
+    const response = await send(event)
+    if (event.action === once) throw new Error('合成弱网：印章回执丢失')
+    return response
+  }
+  const sendStamp = boundEvent(page, stamps[0], 'tap')
+  await Promise.all([sendStamp(), sendStamp()])
+  assert.equal(f.posts().length, 2)
+  assert.equal(f.writes(), 1)
+  const request = f.posts()[0].payload
+  assert.equal(request.stampId, 'hug')
+  assert.equal(request.content, '抱抱')
+  assert.equal(request.replyToCommentId, 'partner-origin')
+  assert.deepEqual(f.posts()[1].payload, request)
+  assert.equal(page.data.commentDraft, '抱抱')
+  assert.equal(page.data.commentRetryDraft, false, '同文普通留言和印章是两种请求')
+  assert.equal(page.data.commentUnconfirmedRequestId, request.requestId)
+  const pendingStamp = ui.control('comment-retry')
+  assert.ok(renderNodes(pendingStamp).some(node => hasClass(node, 'comment-stamp')))
+  assert.ok(renderNodes(pendingStamp).some(node => hasClass(node, 'comment-retry__action')))
+  page.onUnload()
+
+  f.mock.transport = (event, send) => send(event)
+  const reopened = f.mount()
+  const reopenedUI = commentControls(t, reopened, render)
+  await reopened.onLoad({ id: 'first' })
+  await confirmOriginal(reopened)
+  assert.equal(f.posts().length, 3)
+  assert.deepEqual(f.posts()[2].payload, request)
+  assert.equal(f.writes(), 1)
+  assert.equal(reopened.data.commentDraft, '抱抱')
+  assert.equal(reopened.data.commentUnconfirmed, false)
+  const comment = reopenedUI.find(node => hasClass(node, 'comment') && node.attr['data-comment-id'] === f.comments().find(c => c.stampId === 'hug')._id)
+  assert.ok(renderNodes(comment).some(node => hasClass(node, 'comment-stamp')))
+  assert.ok(renderNodes(comment).some(node => hasClass(node, 'comment__quote')))
+  const legacy = reopenedUI.find(node => hasClass(node, 'comment') && node.attr['data-comment-id'] === 'unknown-stamp')
+  assert.ok(renderNodes(legacy).some(node => hasClass(node, 'comment__text')))
+  reopened.onUnload()
+})
+
+test('旧云接收印章但只返回文字留言，保留已有回执并提示一次', async t => {
+  const f = fixture()
+  const { page } = f
+  const ui = commentControls(t, page)
+  let receipt
+  f.mock.transport = async (event, send) => {
+    if (event.action !== once) return send(event)
+    const legacyPayload = { ...event.payload }
+    delete legacyPayload.stampId
+    const result = await send({ ...event, payload: legacyPayload })
+    receipt = result.data
+    return result
+  }
+  await page.onLoad({ id: 'first' })
+  ui.tap('comment-stamps__toggle')()
+  await boundEvent(page, ui.control('comment-stamps__choice'), 'tap')()
+  assert.equal(f.posts().length, 1)
+  assert.equal(f.posts()[0].payload.stampId, 'hug')
+  assert.equal(f.writes(), 1)
+  assert.equal(receipt.stampId, undefined)
+  assert.deepEqual(f.toasts, ['已按文字留言发送'])
+  assert.equal(page.data.commentUnconfirmed, false)
+  const row = ui.find(node => hasClass(node, 'comment') && node.attr['data-comment-id'] === receipt.id)
+  assert.ok(renderNodes(row).some(node => hasClass(node, 'comment__text') && node.children.includes('抱抱')))
+  assert.ok(!renderNodes(row).some(node => hasClass(node, 'comment-stamp')))
+  page.onUnload()
+})
+
+test('详情暗房冲印传相片和实况封面的稳定文件 ID 与展示链接', async t => {
+  const f = fixture({ realAvatarCache: true })
+  const render = compileTemplate(t, 'moment-detail')
+  const photo = 'cloud://space/photo.jpg'
+  const cover = 'cloud://space/live.jpg'
+  const checks = [
+    { photos: [photo, cover], locked: false },
+    { photos: [photo], locked: false },
+    { photos: [photo, cover], locked: true },
+  ]
+  for (const { photos, locked } of checks) {
+    const page = f.mount({ store: { getMoment: async id => ({
+      id, kind: 'post', authorRole: 'A', content: '', images: [photo], capsuleLocked: locked,
+      livePhotos: photos.includes(cover) ? [{ cover, video: 'https://example.test/live.mp4', duration: 1 }] : [],
+    }) } })
+    await page.onLoad({ id: 'first' })
+    const ui = commentControls(t, page, render)
+    const entry = ui.optional('onOpenFilmStrip')
+    if (!locked && photos.length >= 2) {
+      boundEvent(page, entry, 'tap')()
+      const sheet = ui.find(node => node.tag === 'wx-film-strip-sheet')
+      assert.ok(sheet)
+      assert.ok(renderNodes(entry).some(node => node.children?.includes('暗房冲印')))
+      assert.deepEqual(Array.from(page.data.filmPhotos, row => row.fileID), photos)
+      assert.deepEqual(Array.from(page.data.filmPhotos, row => row.url), photos.map(id => `https://fixture.invalid/${id.slice(8)}`))
+      assert.match(source.template, /<film-strip-sheet[^>]+photos="{{filmPhotos}}"/)
+      assert.equal(sheet.attr.dateLabel, page.data.item.dateLabel)
+      assert.equal(sheet.attr.location, page.data.item.location)
+      assert.equal(sheet.attr.authorLine, page.data.item.author)
+      page.onCloseFilmStrip()
+      assert.equal(ui.find(node => node.tag === 'wx-film-strip-sheet'), undefined)
+    } else {
+      assert.equal(entry, undefined)
+    }
+    if (locked) {
+      assert.equal(ui.control('comment-stamps__toggle'), undefined)
+      await page.submitComment({ stampId: 'hug' })
+      assert.equal(f.posts().length, 0)
+    }
+    page.onUnload()
+  }
+})
+
+test('照片墙按原文件定位第七张或实况，翻走后才可返回，冲印沿用当前照片', async t => {
+  const render = compileTemplate(t, 'moment-detail')
+  for (const target of [6, 8]) {
+    const f = fixture()
+    const files = Array.from({ length: 9 }, (_, i) => `cloud://space/${i}.jpg`)
+    const page = f.mount({ channel: {
+      on(name, fn) { if (name === 'albumOriginalPhoto') fn('first', files[target], () => true) }, off() {}, emit() {},
+    }, store: { getMoment: async id => ({ id, images: files.slice(0, 8), authorRole: 'A',
+      livePhotos: [{ cover: files[8], video: 'cloud://space/8.mp4', duration: 2 }] }) } })
+    await page.onLoad({ id: 'first', fromAlbumPhoto: '1' })
+    const ui = commentControls(t, page, render)
+    const locate = () => ui.find(node => node.attr?.bindtap === 'onLocateAlbumOriginalPhoto')
+    assert.equal(ui.control('gallery__swiper').attr.current, target)
+    assert.equal(ui.control('gallery__counter-value').children.join(''), `0${target + 1} / 09`)
+    assert.equal(locate(), undefined)
+    const live = ui.find(node => node.tag === 'wx-live-photo')
+    assert.equal(live.attr.cover, files[8])
+    assert.ok(!live.attr.autoplay)
+    boundEvent(page, ui.control('gallery__swiper'), 'change', { current: 2, source: 'touch' })()
+    assert.equal(page.data.galleryIndex, 2)
+    assert.ok(locate().children.includes('回到刚才那张'))
+    boundEvent(page, locate(), 'tap')()
+    assert.equal(page.data.galleryIndex, target)
+    assert.equal(locate(), undefined)
+    boundEvent(page, ui.optional('onOpenFilmStrip'), 'tap')()
+    assert.equal(ui.find(node => node.tag === 'wx-film-strip-sheet').attr.initialIndex, target)
+    page.onUnload()
+  }
+})
+
+test('实况原文入口没有传事件时只接受本次同空间的照片墙目标', async () => {
+  const cover = 'cloud://space/live.jpg'
+  for (const mode of ['current', 'old', 'switched', 'day', 'missing']) {
+    const f = fixture()
+    const album = { route: 'pages/moments/moments', currentLikeOwner: () => mode === 'switched' ? 'other' : 'owner',
+      data: { albumViewer: { attempt: 2, photo: { id: 'first', original: cover, live: true } } },
+      albumReturn: { photoId: 'first', attempt: mode === 'old' ? 1 : 2, owner: 'owner', dayPanel: mode === 'day' ? {} : undefined } }
+    const page = f.mount({ stack: [album, {}], store: { getMoment: async id => ({ id, authorRole: 'A',
+      images: ['cloud://space/one.jpg'], livePhotos: [{ cover: mode === 'missing' ? 'cloud://space/new.jpg' : cover,
+        video: 'cloud://space/live.mp4', duration: 1 }] }) } })
+    await page.onLoad({ id: 'first' })
+    assert.equal(page.data.galleryIndex, mode === 'current' ? 1 : 0, mode)
+    page.onUnload()
+  }
+})
+
+test('拆封完成才写标记，重读不落盘，切后台中断计时，长短信纸分档', async t => {
+  const render = compileTemplate(t, 'moment-detail')
+  for (const interrupt of ['seal', 'reveal', 'none']) {
+    const f = fixture()
+    const timers = new Map()
+    const clock = { setTimeout(fn, ms) { const id = Symbol(); timers.set(id, { fn, ms }); return id }, clearTimeout(id) { timers.delete(id) } }
+    const run = id => { const task = timers.get(id); timers.delete(id); task.fn() }
+    const page = f.mount({ clock, store: { getMoment: async id => ({ id, authorRole: 'A', images: [],
+      content: '字'.repeat(interrupt === 'none' ? 81 : 80), capsuleUnlocked: true, unlockDate: '2026-01-02' }) } })
+    const writes = []
+    const save = f.wx.setStorageSync
+    f.wx.setStorageSync = (key, value) => { if (key === 'ours_capsule_opened_v1') writes.push(value); save(key, value) }
+    await page.onLoad({ id: 'first' })
+    const ui = commentControls(t, page, render)
+    const date = page.data.item.capsuleDate
+    ui.tap('capsule-letter--ready')()
+    assert.equal(writes.length, 0)
+    if (interrupt === 'seal') {
+      const id = page.capsuleTimer
+      page.onHide()
+      assert.equal(timers.has(id), false)
+      assert.equal(page.data.capsuleCover, true)
+    } else {
+      run(page.capsuleTimer)
+      assert.equal(writes.length, 0)
+      assert.equal(renderNodes(render(page.data)).filter(n => hasClass(n, 'capsule-burst__spark')).length, 5)
+      assert.equal(!!ui.control('caption--long'), interrupt === 'none')
+      if (interrupt === 'reveal') {
+        const id = page.capsuleBurstTimer
+        page.onHide()
+        assert.equal(timers.has(id), false)
+      } else {
+        run(page.capsuleBurstTimer)
+        assert.equal(writes.length, 1)
+        const calls = f.calls.length
+        ui.tap('capsule-opened')()
+        assert.equal(page.data.capsuleCover, false)
+        assert.equal(page.data.capsuleOpening, true)
+        run(page.capsuleTimer)
+        run(page.capsuleBurstTimer)
+        assert.equal(f.calls.length, calls)
+        assert.equal(page.data.item.capsuleDate, date)
+      }
+    }
+    assert.equal(writes.length, interrupt === 'none' ? 1 : 0)
+    page.onUnload()
+  }
+})
+
+test('波形横拖由视图层接管，竖滑放行，松手精确定位一次，忽略迟到测量和合成点击', async t => {
+  const base = 'miniprogram/pages/moment-detail/components/voice-wave/voice-wave'
+  const render = compileTemplate(t, 'moment-detail/components/voice-wave')
+  const module = { exports: {} }
+  vm.runInNewContext(read(base + '.wxml').match(/<wxs[^>]*>([\s\S]*?)<\/wxs>/)[1], { module })
+  let config, measured
+  vm.runInNewContext(loadTS(base + '.ts'), { exports: {}, Component: value => { config = value }, require: () => ({ lightHaptic() {} }) })
+  const f = fixture()
+  const page = f.page
+  const seeks = []
+  const voice = { fileID: 'cloud://voice', duration: 23 }
+  Object.assign(page.data, { loading: false, item: { voiceIndex: 0, voicePlaying: true, voiceDuration: 23, voices: [voice] } })
+  page.audioCtx = { duration: 23, seek: x => seeks.push(x) }
+  const wave = { ...config.methods, data: { ...config.data, duration: 23 }, setData(patch) { Object.assign(this.data, patch) },
+    createSelectorQuery: () => ({ select() { return this }, boundingClientRect(fn) { measured = fn; return this }, exec() {} }),
+    triggerEvent(name, detail) { assert.equal(name, 'seek'); page.onSeekVoice({ detail, currentTarget: { dataset: { voiceRevision: page.data.voiceControlRevision } } }) },
+  }
+  const state = {}
+  const owner = { getState: () => state, callMethod: (name, args) => wave[name](args) }
+  const point = (clientX, clientY) => ({ touches: [{ clientX, clientY }], currentTarget: { dataset: { enabled: true } } })
+  const { start, move } = module.exports
+  const end = { changedTouches: [{ clientX: 95 }] }
+  start(point(10, 10), owner)
+  assert.equal(move(point(15, 38), owner), undefined)
+  wave.endDrag(end)
+  const rect = { left: 10, width: 230 }
+  measured(rect)
+  assert.deepEqual(seeks, [])
+  start(point(10, 10), owner)
+  measured(rect)
+  assert.equal(move(point(60, 11), owner), false)
+  move(point(90, 12), owner)
+  assert.equal(wave.data.dragLabel, '00:08 / 00:23')
+  assert.ok(renderNodes(render(wave.data)).some(node => hasClass(node, 'voice-wave__preview')))
+  assert.deepEqual(seeks, [])
+  wave.endDrag(end)
+  wave.onTapBars(end)
+  assert.deepEqual(seeks, [8.5])
+  start(point(10, 10), owner)
+  move(point(110, 10), owner)
+  wave.endDrag(end)
+  config.pageLifetimes.hide.call(wave)
+  measured(rect)
+  assert.deepEqual(seeks, [8.5])
+})
 
 const modalFailed = { errMsg: 'showModal:fail unavailable' }
 const modalConfirmed = { errMsg: 'showModal:ok', confirm: true, cancel: false }
@@ -1682,7 +1963,7 @@ async function verifyLateDetailReceipts(t, likeOutcome, commentOutcome) {
     static now() { return Date.parse('2026-11-24T12:00:00+08:00') }
   }
   vm.runInNewContext(loadTS('miniprogram/pages/moments/moments.ts'), {
-    exports: {}, require: id => modules[id], wx, Date: FeedClock, Page: page => { timeline = page },
+    exports: {}, require: id => id === '../../utils/curated-sheet' ? loadCuratedSheet(wx) : modules[id], wx, Date: FeedClock, Page: page => { timeline = page },
     setTimeout: (callback, delay) => setTimeout(callback, delay).unref(), clearTimeout,
   })
   timeline.setData = (patch, done) => {

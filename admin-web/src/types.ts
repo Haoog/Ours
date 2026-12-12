@@ -63,6 +63,8 @@ export type MomentMood = 'sunny' | 'rainy' | 'snowy' | 'sunset' | 'cozy' | 'tips
 export interface SpaceDetailResult {
   space: Space
   license: Omit<AccessCode, 'id'> | null
+  loverNoteCount?: number
+  pickCounts?: { total: number; photoCount: number }
   wishCounts?: { total: number; open: number; done: number }
   wishes?: Array<{ id: string; title: string; category: string; fulfilled: boolean; fulfilledDate?: string }>
 }

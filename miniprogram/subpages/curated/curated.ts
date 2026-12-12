@@ -7,6 +7,7 @@ import {
 } from './curated-service'
 import { getCouple, getMoment, type MomentsCursor } from '../../services/store'
 import { readCollectionCover } from '../../services/collection-covers'
+import { followMomentEdits } from '../../services/moments-list-state'
 import type { Moment } from '../../services/types'
 import { asyncPool } from '../../utils/async-pool'
 import { resolveCloudUrls } from '../../utils/cloud-url-cache'
@@ -16,10 +17,31 @@ import { moodLabel } from '../../utils/moods'
 type ReelEntry = Entry & Pick<Moment, 'capsuleLocked' | 'mood' | 'voices'>
 type ReelSlide = {
   id: string; momentId: string; src: string; dateLabel: string; location: string; excerpt: string
-  moodLabel?: string; voiceUrl?: string; voiceDuration?: number
+  fileID?: string; moodLabel?: string; voiceUrl?: string; voiceDuration?: number
 }
-type ReelEvent = WechatMiniprogram.CustomEvent<{ slide: ReelSlide }>
+type ReelEvent = WechatMiniprogram.CustomEvent<{ slide: ReelSlide; pace?: string; ambient?: string; paused?: boolean }>
+type Bookmark = { source: string; id: string; index: number; total: number; pace: string; ambient: string; paused: boolean }
+type FilmDraft = {
+  photos: { id: string; fileID?: string; url: string; caption: string; date: string }[]
+  title: string; dateLabel: string; location: string; authorLine: string
+}
 type Tap = WechatMiniprogram.TouchEvent
+const filmLoadError = '冲印组件加载失败，点击重试'
+// Negative cache keys keep edited covers separate from persisted book versions.
+let editedCoverKey = 0
+
+function filmSubpackageError(event: Parameters<WechatMiniprogram.OnLazyLoadErrorCallback>[0]) {
+  const isFilmPackage = (path: unknown) => typeof path === 'string' &&
+    /^\/?(?:pages\/)?moment-detail(?:\/|$)/.test(path)
+  const packages: unknown[] = Array.isArray(event.subpackage) ? event.subpackage : [event.subpackage]
+  return event.type === 'subpackage' && packages.some(item => {
+    if (isFilmPackage(item)) return true
+    if (!item || typeof item !== 'object') return false
+    const { name, root } = item as { name?: string; root?: string }
+    return isFilmPackage(name) || isFilmPackage(root)
+  })
+}
+
 function message(error: unknown) { return error instanceof Error ? error.message : '暂时连不上，请重试' }
 function newId() { return `book_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}` }
 function readerKey(session: ReturnType<typeof getSession>) {
@@ -46,13 +68,28 @@ Page({
     hasCandidates: false, visibleRows: [] as Entry[], query: '', cursor: null as MomentsCursor | null,
     role: '', nameA: '', nameB: '', titleSeed: '', canCreate: false, busy: false, error: '', ready: false,
     refreshingBook: false, addingFromDetail: false, creating: false,
-    reelLoading: false, reelSlides: [] as ReelSlide[], postcardFrame: null as ReelSlide | null,
+    coverRefreshKeys: {} as Record<string, number>,
+    reelLoading: false, bookmark: null as Bookmark | null, reelStart: null as Bookmark | null,
+    reelSlides: [] as ReelSlide[], postcardFrame: null as ReelSlide | null,
+    filmLoading: false, filmDraft: null as FilmDraft | null, filmError: '', filmAttempt: 0,
   },
+  postcardSlides: [] as ReelSlide[],
+  postcardPreviewing: '' as '' | 'starting' | 'hidden',
   reelRequest: null as symbol | null,
+  filmRequest: null as symbol | null,
+  filmLoadTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  filmLoadListener: undefined as WechatMiniprogram.OnLazyLoadErrorCallback | undefined,
   candidateRows: [] as Entry[],
+  unfollowMomentEdits: undefined as (() => void) | undefined,
   epoch: 0, space: '', reader: '', titleDraft: '', pendingTitle: '', pendingId: '', addMomentId: '',
   onLoad(options: Record<string, string | undefined>) {
     syncTheme(this)
+    this.unfollowMomentEdits = followMomentEdits(id => {
+      if (!this.current(this.epoch)) return
+      const { books, book, coverRefreshKeys } = this.data
+      if (!books.some(entry => entry.coverId === id) && !book?.items.some(entry => entry.id === id)) return
+      this.setData({ coverRefreshKeys: { ...coverRefreshKeys, [id]: --editedCoverKey } })
+    })
     const raw = options?.addMomentId
     if (!raw) return
     try { this.addMomentId = decodeURIComponent(raw) }
@@ -61,9 +98,26 @@ Page({
     wx.setNavigationBarTitle({ title: '收录到合辑' })
   },
   navigating: null as (() => boolean) | null,
-  onShow() { this.navigating = null; syncTheme(this); void this.refresh() },
-  onHide() { this.epoch++; this.closeMedia() },
-  onUnload() { this.epoch++; this.closeMedia() },
+  onShow() {
+    this.navigating = null
+    this.postcardPreviewing = ''
+    syncTheme(this)
+    void this.refresh()
+  },
+  onHide() {
+    this.epoch++
+    if (this.postcardPreviewing) this.postcardPreviewing = 'hidden'
+    else this.closeMedia()
+    // Keep an open print while the system album settings are in front of this page.
+    if (this.filmRequest) this.closeFilm()
+  },
+  onUnload() {
+    this.epoch++
+    this.unfollowMomentEdits?.()
+    this.unfollowMomentEdits = undefined
+    this.closeMedia()
+    this.closeFilm()
+  },
   onShareAppMessage(): WechatMiniprogram.Page.ICustomShareContent {
     return {
       title: '翻翻我们一起编的合辑 · Ours',
@@ -76,6 +130,8 @@ Page({
     const epoch = ++this.epoch
     // Removing the open book while it refreshes collapses the page and loses the reading position.
     const keepContent = this.data.ready && this.current(epoch)
+    if (!keepContent) this.closeMedia()
+    if (!keepContent || this.filmRequest) this.closeFilm()
     const refreshingBook = keepContent && !!this.data.book && !this.data.picking
     this.setData({ busy: true, error: '', ready: keepContent, refreshingBook })
     try {
@@ -85,6 +141,9 @@ Page({
       const reader = readerKey(session)
       if (state !== 'ready' || !session?.coupleId || !reader) throw new Error('暂时连不上，请重试')
       if (this.reader !== reader) {
+        this.setData({ coverRefreshKeys: {}, bookmark: null })
+        this.closeMedia()
+        this.closeFilm()
         this.space = session.coupleId
         this.reader = reader
         this.pendingId = ''
@@ -101,10 +160,18 @@ Page({
             if (epoch === this.epoch) this.setData({ ready: false })
             return
           }
-          this.setData({ book })
+          if (book.version !== this.data.book?.version) {
+            this.closeMedia()
+            this.closeFilm()
+          }
+          const mark = this.data.bookmark
+          const keep = mark && mark.source === book.id && book.items.some((item: ReelEntry) => item.id === mark.id && item.hasPhoto && !item.unavailable && !item.capsuleLocked)
+          this.setData({ book, bookmark: keep ? mark : null })
         } catch (error) {
           if (message(error) !== '合辑不存在') throw error
           if (!this.current(epoch)) return
+          this.closeMedia()
+          this.closeFilm()
           this.candidateRows = []
           this.setData({ ready: false, book: null, picking: false, organizing: false, hasCandidates: false, visibleRows: [], cursor: null, query: '' })
         }
@@ -202,12 +269,127 @@ Page({
       return
     }
     this.closeMedia()
-    this.setData({ book: null, organizing: false }); void this.refresh()
+    this.closeFilm()
+    this.setData({ bookmark: null, book: null, organizing: false }); void this.refresh()
   },
-  async openReel() {
-    const { book, busy, picking, organizing, reelLoading } = this.data
+  async openFilm() {
+    const { book, busy, picking, organizing, reelLoading, reelSlides, postcardFrame, filmLoading, filmDraft } = this.data
     const epoch = this.epoch
-    if (!book || busy || picking || organizing || reelLoading || !this.current(epoch)) return
+    if (!book || busy || picking || organizing || reelLoading || reelSlides.length || postcardFrame || filmLoading || filmDraft || !this.current(epoch)) return
+    const items = (book.items as ReelEntry[]).filter(item => item.hasPhoto && !item.unavailable && !item.capsuleLocked)
+    if (items.length < 2) return
+    const request = Symbol()
+    this.filmRequest = request
+    this.setData({ filmLoading: true, filmError: '', filmAttempt: this.data.filmAttempt + 1 })
+    const current = () => this.filmRequest === request && this.current(epoch) &&
+      this.data.book?.id === book.id && this.data.book.version === book.version && !this.data.picking && !this.data.organizing
+    let mounting = false
+    this.filmLoadTimer = setTimeout(() => {
+      if (this.filmRequest === request) this.closeFilm(current() ? '照片准备超时，点击重试' : '')
+    }, 15_000)
+    try {
+      const photos: FilmDraft['photos'] = []
+      const places = new Set<string>()
+      for (let start = 0; start < items.length && photos.length < 20; start += 20) {
+        const batch = items.slice(start, start + 20)
+        const covers = await Promise.all(batch.map(item => readCollectionCover(item.id, this.data.coverRefreshKeys[item.id] || book.version)))
+        if (!current()) return
+        for (let index = 0; index < batch.length && photos.length < 20; index++) {
+          const item = batch[index]
+          const cover = covers[index]
+          const url = cover?.original?.trim() || cover?.src?.trim() || ''
+          if (!/^(?:https?:\/\/|cloud:\/\/)[^\s/]+[^\s]*$/i.test(url)) continue
+          const fileID = url.startsWith('cloud://') ? url : url === cover?.src?.trim() ? cover.fileID : undefined
+          photos.push({ id: item.id, url, ...(fileID ? { fileID } : {}), caption: item.content || cover?.excerpt || '', date: item.momentDate || '' })
+          places.add(item.location?.name?.trim() || item.location?.address?.trim() || '')
+        }
+      }
+      if (photos.length < 2) {
+        wx.showToast({ title: '至少需要两张可用照片', icon: 'none' })
+        return
+      }
+      clearTimeout(this.filmLoadTimer)
+      const fail = () => {
+        if (this.filmRequest === request) this.closeFilm(current() ? filmLoadError : '')
+      }
+      if (typeof wx.onLazyLoadError === 'function' && typeof wx.offLazyLoadError === 'function') {
+        this.filmLoadListener = event => { if (filmSubpackageError(event)) fail() }
+        wx.onLazyLoadError(this.filmLoadListener)
+      }
+      if (!current()) return
+      this.filmLoadTimer = setTimeout(fail, 8000)
+      const { nameA, nameB } = this.data
+      this.setData({ filmDraft: { photos, title: book.title, dateLabel: photos.find(photo => photo.date)?.date || '',
+        location: places.size === 1 ? [...places][0] : '', authorLine: [nameA, nameB].filter(Boolean).join(' 与 ') } })
+      mounting = true
+    } catch {
+      if (current()) this.closeFilm('照片暂时无法加载，点击重试')
+    } finally {
+      if (!mounting && this.filmRequest === request) this.closeFilm()
+    }
+  },
+  stopFilmLoading() {
+    this.filmRequest = null
+    if (this.filmLoadTimer !== undefined) clearTimeout(this.filmLoadTimer)
+    this.filmLoadTimer = undefined
+    if (this.filmLoadListener) {
+      wx.offLazyLoadError?.(this.filmLoadListener)
+      this.filmLoadListener = undefined
+    }
+  },
+  onFilmReady(event: WechatMiniprogram.CustomEvent) {
+    if (!this.filmRequest || !this.data.filmDraft || event.currentTarget.dataset.filmAttempt !== this.data.filmAttempt) return
+    this.stopFilmLoading()
+    this.setData({ filmLoading: false })
+  },
+  onFilmClose() { this.closeFilm() },
+  closeFilm(error = '') {
+    this.stopFilmLoading()
+    if (this.data.filmLoading || this.data.filmDraft || this.data.filmError !== error) {
+      this.setData({ filmLoading: false, filmDraft: null, filmError: error })
+    }
+  },
+  rememberFrame(event: ReelEvent) {
+    const { reelSlides } = this.data
+    const index = reelSlides.findIndex(frame => frame.id === event.detail.slide.id)
+    if (index < 0) return
+    const { pace = 'slow', ambient = 'off', paused = false } = event.detail
+    const bookmark = { source: this.data.book?.id || '', id: reelSlides[index].id, index, total: reelSlides.length, pace, ambient, paused }
+    this.setData({ bookmark })
+    return reelSlides[index]
+  },
+  showReel(slides: ReelSlide[], resume: boolean) {
+    const mark = resume ? this.data.bookmark : null
+    const index = mark ? slides.findIndex(slide => slide.id === mark.id) : -1
+    const reelStart = mark && index >= 0 ? { ...mark, index } : null
+    this.setData({ reelSlides: slides, reelStart, bookmark: null })
+  },
+  onReelReady(event: WechatMiniprogram.CustomEvent<{ attempt: number }>) {
+    if (!this.data.reelStart || event.detail.attempt !== this.data.reelStart.index + 1) return
+    const start = this.data.reelStart
+    if (start?.paused && this.data.reelSlides[start.index]?.id === start.id) {
+      this.selectComponent('#story-reel')?.setPlayback(false)
+    }
+  },
+  resumeReel() {
+    if (!this.data.bookmark || this.data.bookmark.source !== this.data.book?.id) return
+    return this.openReel(true)
+  },
+  returnFromCard() {
+    const slides = this.postcardSlides
+    this.postcardSlides = []
+    const mark = this.data.bookmark
+    if (!slides.length || !mark || mark.source !== this.data.book?.id || !this.current(this.epoch)) return
+    const valid = slides.filter((slide: ReelSlide) => this.data.book?.items.some((item: ReelEntry) =>
+      item.id === slide.id && item.hasPhoto && !item.unavailable && !item.capsuleLocked))
+    if (!valid.some((slide: ReelSlide) => slide.id === mark.id)) return this.setData({ bookmark: null })
+    this.setData({ bookmark: { ...mark, paused: true } })
+    this.showReel(valid, true)
+  },
+  async openReel(resume: boolean | Tap = false) {
+    const { book, busy, picking, organizing, reelLoading, filmLoading, filmDraft } = this.data
+    const epoch = this.epoch
+    if (!book || busy || picking || organizing || reelLoading || filmLoading || filmDraft || !this.current(epoch)) return
     const items = (book.items as ReelEntry[]).filter(item => item.hasPhoto && !item.unavailable && !item.capsuleLocked)
     if (!items.length) return
     lightHaptic()
@@ -217,20 +399,20 @@ Page({
     const isCurrent = () => this.reelRequest === request && this.current(epoch) &&
       this.data.book?.id === book.id && this.data.book.version === book.version && !this.data.picking && !this.data.organizing
     try {
-      const covers = await Promise.all(items.map(item => readCollectionCover(item.id, book.version)))
+      const covers = await Promise.all(items.map(item => readCollectionCover(item.id, this.data.coverRefreshKeys[item.id] || book.version)))
       if (!isCurrent()) return
       const candidates = items.flatMap((item, index) => {
         const cover = covers[index]
         const src = cover?.src.trim() || ''
-        return /^https?:\/\/[^\s/]+[^\s]*$/i.test(src) ? [{ item, src, excerpt: cover?.excerpt || '' }] : []
+        return /^https?:\/\/[^\s/]+[^\s]*$/i.test(src) ? [{ item, src, fileID: cover?.fileID || (cover?.original?.startsWith('cloud://') ? cover.original : ''), excerpt: cover?.excerpt || '' }] : []
       })
-      const frames = await asyncPool(candidates, 4, async ({ item, src, excerpt }) => {
+      const frames = await asyncPool(candidates, 4, async ({ item, src, fileID, excerpt }) => {
         if (!isCurrent()) return null
         // Older book responses only include text and media kinds. Read the missing fields at play time.
         const details = item.mood === undefined || (!item.voices && item.mediaLabel?.includes('语音'))
           ? await getMoment(item.id).catch(() => undefined) : undefined
         if (details === null || details?.capsuleLocked) return null
-        return { id: item.id, momentId: item.id, src, dateLabel: item.momentDate || '',
+        return { id: item.id, momentId: item.id, src, ...(fileID ? { fileID } : {}), dateLabel: item.momentDate || '',
           location: item.location?.name || item.location?.address || '', excerpt: item.content || excerpt,
           moodLabel: moodLabel(details?.mood ?? item.mood), voice: (details?.voices ?? item.voices)?.[0] }
       })
@@ -243,7 +425,7 @@ Page({
         const voiceUrl = voice?.fileID ? urls[voice.fileID] || '' : ''
         return { ...frame, voiceUrl, voiceDuration: voiceUrl ? voice?.duration : undefined }
       })
-      if (slides.length) this.setData({ reelSlides: slides })
+      if (slides.length) this.showReel(slides, resume === true)
       else wx.showToast({ title: '暂时没有可放映的照片', icon: 'none' })
     } catch {
       if (isCurrent()) wx.showToast({ title: '照片暂时无法加载', icon: 'none' })
@@ -254,21 +436,36 @@ Page({
       }
     }
   },
+  onPostcardPreviewStart() {
+    if (this.current(this.epoch) && this.data.postcardFrame) this.postcardPreviewing = 'starting'
+  },
+  onPostcardPreviewCancel() {
+    if (this.postcardPreviewing === 'starting') this.postcardPreviewing = ''
+  },
+  closeReelCard() {
+    this.postcardPreviewing = ''
+    this.setData({ postcardFrame: null })
+    this.returnFromCard()
+  },
   closeMedia() {
+    this.postcardSlides = []
+    this.postcardPreviewing = ''
     this.reelRequest = null
     if (this.data.reelLoading || this.data.reelSlides.length || this.data.postcardFrame) {
       this.setData({ reelLoading: false, reelSlides: [], postcardFrame: null })
     }
   },
   openReelMoment(event: ReelEvent) {
-    const slide = event.detail.slide
-    if (!this.data.reelSlides.some(frame => frame.id === slide.id)) return
+    const slide = this.rememberFrame(event)
+    if (!slide) return
     this.closeMedia()
     this.openMoment(slide.momentId)
   },
   openReelPostcard(event: ReelEvent) {
-    const slide = this.data.reelSlides.find(frame => frame.id === event.detail.slide.id)
-    if (slide) this.setData({ reelSlides: [], postcardFrame: slide })
+    const slide = this.rememberFrame(event)
+    if (!slide) return
+    this.postcardSlides = this.data.reelSlides
+    this.setData({ reelSlides: [], postcardFrame: slide })
   },
   toggleOrganizing() {
     if (this.data.busy || this.data.picking || !this.data.book) return

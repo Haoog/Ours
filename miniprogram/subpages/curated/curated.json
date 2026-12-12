@@ -1,5 +1,5 @@
 {
-  "navigationBarTitleText": "一起编的合辑",
+  "navigationBarTitleText": "",
   "navigationBarBackgroundColor": "#F6F2EC",
   "navigationBarTextStyle": "black",
   "backgroundColor": "#F6F2EC",
@@ -7,7 +7,11 @@
     "collection-cover": "/components/collection-cover/collection-cover",
     "ui-icon": "/components/ui-icon/ui-icon",
     "empty-state": "/components/empty-state/empty-state",
-    "memory-reel": "/components/memory-reel/memory-reel",
-    "postcard-sheet": "/components/postcard-sheet/postcard-sheet"
+    "memory-reel": "./components/memory-reel/memory-reel",
+    "postcard-sheet": "./components/postcard-sheet/postcard-sheet",
+    "film-strip-sheet": "../../pages/moment-detail/components/film-strip-sheet/film-strip-sheet"
+  },
+  "componentPlaceholder": {
+    "film-strip-sheet": "view"
   }
 }

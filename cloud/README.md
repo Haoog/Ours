@@ -27,7 +27,15 @@
 
 首页的桌边小纸条和「拾一张旧时光」、回忆的心情印章和时光胶囊、足迹首访、`memory-reel` 回忆胶卷、时光年轮年度印记，以及首页和「我们」的未赴之约共用现有业务云函数。心愿由 `cloudfunctions/ours/wishes.js` 处理，小程序入口为 `subpages/wishes/wishes`。
 
-小程序有 9 个分包。`pages/` 下有 `moment-detail`、`compose`、`bind`，`subpages/` 下有 `curated`、`map`、`anniversaries`、`wishes`、`backup`，另有独立 `cos-trial`。
+小程序有 12 个分包。`pages/` 下有 `moment-detail`、`compose`、`bind`，`subpages/` 下有 `curated`、`map`、`anniversaries`、`wishes`、`backup`、`lover-notes`、`picks`、`zine`，另有独立 `cos-trial`。
+
+### 创意功能模块与数据
+
+- 偏爱手账由 `cloudfunctions/ours/lover-notes.js` 处理，使用 `couples.loverNotes` 和 `couples.loverNoteVersion`。
+- 今日签筒由 `cloudfunctions/ours/picks.js` 处理，使用 `couples.picks` 和 `couples.pickVersion`。签筒照片计入空间的媒体数量和存储字节。
+- 我们的年度特刊由 `cloudfunctions/ours/annual-zine.js` 聚合现有记录。
+- 多格暗房冲印机由 `pages/moment-detail/components/film-strip-sheet` 在端内生成 2、3、4、6、9 格图片。回忆胶卷和明信片移至 `subpages/curated/components/{memory-reel,postcard-sheet}`。放映厅氛围声场由回忆胶卷组件管理。
+- 评论暖纸印章可选存于 `moment_comments.stampId`。创意功能复用现有数据库集合。
 
 ### 心愿、小纸条与回忆日历
 
@@ -157,6 +165,7 @@ npm run dev
 - `moments/{coupleId}/images/*` — 照片（额度由邀请码决定，可多次添加）
 - `moments/{coupleId}/videos/*` — 视频或实况配对视频（实况封面在 images）
 - `moments/{coupleId}/voices/*` — 语音（每条最多 1 条，最长 600 秒）
+- `moments/{coupleId}/picks/*` — 签筒照片，替换、移除与删空间时一起清理
 
 动态发布成功后会登记动态数量、媒体文件数量和云函数核验的媒体实际大小；删除动态会回收对应额度。客户端传入的 `mediaBytes` 不作为限额依据，吐槽墙图片也走同一套服务端核验。旧空间在首次写入时会先按已有记录重建用量，避免历史 `usage` 缺失导致绕过上限。修改云函数后请重新**上传并部署** `ours`（`config.json` 已声明 `security.msgSecCheck` 权限，用于文本内容安全）。
 
@@ -174,6 +183,7 @@ npm run dev
 - 新版发布在上传前用 `registerUploadIntent` 登记云路径。建议在云端为 `ours` 配置 `OURS_UPLOAD_FILE_ID_PREFIX`，值为本环境真实媒体文件 ID 的 `cloud://环境.存储桶/` 部分，包含末尾斜线。清理器核对环境并使用这个前缀匹配尚无上传回执的文件。无法核对时保留相应任务，等待正确配置后重试。
 - 成员可通过 `runMediaCleanup` 独立触发本空间内有界清理。需要定时处理无近期访问的空间时，在云环境创建用于保存游标的 `maintenance_state` 集合，为 `ours` 设置 `OURS_ENABLE_MEDIA_CLEANUP_TIMER=1`，再配置名为 `oursMediaCleanup` 的云定时触发器。先用测试空间核对 `Type=Timer` 事件、单次扫描游标、并发租约及执行日志。默认关闭定时入口。
 - 「我们 → 备份回忆」通过 `startBackup` 和 `exportBackupPart` 导出记录与原媒体 ZIP。64 MiB 是规划目标，预算包含每卷的紧凑 JSON 和 ZIP 开销，大文件或未知大小文件可单独成卷。旧 v1 快照仍按每卷十个文件生成。无法核验或读取的单个媒体进入 `backup-status.json`，记录和其余可读文件仍导出。云函数以 Node.js 18+ 在临时磁盘生成 ZIP，再流式上传。实际云临时盘、超时、云存储及微信下载和分享上限需要在部署环境验证。
+- ZIP 归档包含评论，可保留评论的 `stampId`。网页版导入平铺为回忆记录和支持的媒体，评论仍保留在原始 ZIP 中。偏爱手账、签筒及其照片属于在线空间数据，当前备份归档范围为回忆和既有互动记录。发布涉及字段或媒体的改动前，按[交付前对抗自检清单](../docs/交付自检清单.md)核对云导出和网页导入。
 - 快照可生成新卷的期限为 24 小时。已生成卷从生成时起另有 24 小时领取期。小程序按用户和空间保存进度，可按原卷号补领缺失卷。新卷下载和待处理卷恢复均核对字节数与 SHA-256。ZIP 已落盘但进度写入失败时仍可导出，重试时校验本地文件后补写。分享成功后，仍需确认接收方已保存再主动删除本地包。
 - 下载使用独立随机名 `.ours-backup-*.tmp`。操作结束清理自己的临时文件。恢复时在页面共用的备份操作锁下，每次最多检查 16 个候选，仅清理名称时间与修改时间均超过 24 小时的匹配临时文件。
 - 新版小程序在新建备份、选择日期及领取批次卷前，经 `claimBackupBatch` 的只读能力探测确认备份协议，旧云需要先升级。旧小程序初次请求仍得到 `Ours-YYYY-MM-DD-N.zip` 卷名。现有快照保留各自的格式和卷名策略。

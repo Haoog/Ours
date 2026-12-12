@@ -243,6 +243,34 @@ const byBinding = (render, page, binding) => {
   return rendered.find(node => node.attr?.bindtap === binding) ??
     rendered.find(({ attr }) => attr && Object.values(attr).includes(binding))
 }
+test('M1-B 封存中的胶囊隐藏预览并拒绝旧事件修改回忆日期', async () => {
+  const h = scenario({ edit: true })
+  h.controls.readMoment = async () => ({ id: 'edit-id', authorRole: 'A', content: '', images: [],
+    capsuleLocked: true, capsuleDaysLeft: 5, unlockDate: '2099-01-06', momentDate: '2026-02-01' })
+  const [, renderCompose] = renderDateScenario()
+  await h.open()
+  const { page } = h
+  assert.equal(page.data.editingLockedCapsule, true)
+  assert.equal(page.data.canPost, true)
+  assert.equal(byBinding(renderCompose, page, 'onOpenDraftPreview'), undefined)
+  const originalDate = page.data.momentDate
+  const event = { detail: { value: '2026-02-02' }, currentTarget: { dataset: {
+    area: 'editor', revision: page.data.datePickerRevision, recovery: page.data.draftRecoveryVersion,
+  } } }
+  page.onOpenDraftPreview(event)
+  page.onPickMomentDate(event)
+  page.onPickQuickDate(event)
+  page.onUseAllowedMomentDate()
+  assert.equal(page.data.draftPreviewOpen, false)
+  assert.equal(page.canChangeMomentDate(), false)
+  assert.equal(page.data.momentDate, originalDate)
+  assert.equal(page.data.unlockDate, '2099-01-06')
+  page.onHide()
+  page.onShow()
+  assert.equal(byBinding(renderCompose, page, 'onOpenDraftPreview'), undefined)
+  page.onUnload()
+})
+
 const videoEntry = page => page.data.editing || page.data.video ? 'onPickVideo' : 'onPickAlbum'
 
 for (const entry of ['publish', 'edit']) {
@@ -541,7 +569,7 @@ for (const beforeCopy of [true, false]) {
 }
 
 function syntheticDateSpace(startDate) {
-  const couple = { _id: 'space-258', startDate, usageVersion: 2, usage: { momentCount: 0, mediaItems: 0, storageBytes: 0 },
+  const couple = { _id: 'space-258', startDate, usageVersion: 3, usage: { momentCount: 0, mediaItems: 0, storageBytes: 0 },
     memberA: { openid: 'synthetic-a', nickname: '甲' }, memberB: { openid: 'synthetic-b', nickname: '乙' } }
   const records = new Map()
   const couples = new Map([[couple._id, couple]])
@@ -4173,6 +4201,14 @@ test('第154轮 album cancellation preserves the saved draft and a subsequent re
   assert.doesNotMatch(visible(), /部分草稿媒体已失效|部分媒体未保存到本机/)
 })
 
+function expireMediaRemoval({ page, timers }) {
+  const timer = timers[page.removalTimer - 1]
+  assert.equal(timer?.delay, 6000)
+  assert.ok(page.data.undoLabel)
+  timer.callback()
+  assert.equal(page.data.undoLabel, '')
+}
+
 for (const [attachment, copied] of [['photo', false], ['replacement voice', false], ['photo', true]]) {
   test(`第155轮 reconciles ${attachment} expiring after the hide save (durable copy=${copied})`, async t => {
     const [, render] = renderDateScenario()
@@ -4204,7 +4240,10 @@ for (const [attachment, copied] of [['photo', false], ['replacement voice', fals
       assert.equal(skip, undefined)
       assert.match(text(render(page.data)), /草稿已保存到本机/)
       dispatchCompose(page, control, 'catchtap')
-      h.timers.at(-1).callback()
+      h.timers.findLast(timer => timer.delay === 600 && timer.callback).callback()
+      await page.draftSaveQueue
+      assert.deepEqual(h.readDraft().images, persisted.images)
+      expireMediaRemoval(h)
       await page.draftSaveQueue
       assert.deepEqual(h.readDraft().images, [])
       return
@@ -4462,6 +4501,8 @@ test('第158轮 manual photo receipt keeps new images, deletions, order and unsa
   assert.equal(page.data.content, body)
   assert.doesNotMatch(text(renderSavedCompose(page.data)), /草稿已保存到本机/)
   const rendered = nodes(renderSavedCompose(page.data)).filter(({ tag }) => tag === 'wx-image').map(({ attr }) => attr.src)
+  expireMediaRemoval(s)
+  await flush()
   const addedCopy = copies.get(newer)
   assert.ok(addedCopy, 'the newer attachment is still being copied')
   s.files.add(addedCopy.destPath)
@@ -5682,6 +5723,10 @@ for (const action of ['追加', '删除', '重选']) {
     await firstSave
     const expected = action === '追加' ? [persisted, next] : action === '重选' ? [next] : []
     assert.deepEqual(renderedLivePhotos(page), expected)
+    if (action !== '追加') {
+      assert.equal(h.readDraft().livePhotos[0].id, originalId)
+      expireMediaRemoval(h)
+    }
     await page.draftSaveQueue
     assert.deepEqual(renderedLivePhotos(page), expected)
     const saved = h.readDraft()

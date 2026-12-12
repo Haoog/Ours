@@ -4,10 +4,13 @@ export interface ThemeOption {
   id: ThemeId
   label: string
   hint: string
-  swatch: string
+  paper: string
+  edge: string
+  ink: string
+  dot: string
 }
 
-interface ThemeDefinition extends ThemeOption {
+interface ThemeDefinition extends Pick<ThemeOption, 'id' | 'label' | 'hint'> {
   navText: '#000000' | '#ffffff'
   tabText: string
   tabSelectedText: string
@@ -15,26 +18,40 @@ interface ThemeDefinition extends ThemeOption {
 }
 
 const STORAGE_KEY = 'OURS_THEME_ID'
+const AUTO_DARKROOM_KEY = 'ours_auto_darkroom_v1'
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
+const DARKROOM_START_HOUR = 21
+const DARKROOM_END_HOUR = 6
 const DEFAULT_THEME_ID: ThemeId = 'lavender'
 let currentThemeId: ThemeId = DEFAULT_THEME_ID
+let effectiveThemeId: ThemeId = DEFAULT_THEME_ID
+let autoDarkroomEnabled: boolean | undefined
+let autoDarkroomWritePending = false
 let themeLoaded = false
 let themeWritePending = false
 const themeListeners = new Set<() => void>()
-type ThemeTarget = { data?: { themeStyle?: string }; setData?: (data: { themeStyle: string }) => void }
+type ThemeTarget = {
+  data?: { themeStyle?: string }
+  setData?: (data: { themeStyle: string }) => void
+  onThemeBoundary?: () => void
+}
 type ThemeChromeOptions = { skipNavColor?: boolean }
 const pageChrome = new WeakMap<object, { id: ThemeId; skipNavColor: boolean }>()
+let boundaryTimer: ReturnType<typeof setTimeout> | undefined
+let watchingAppHide = false
 
 const THEME_DEFINITIONS: ThemeDefinition[] = [
   {
     id: 'lavender',
     label: '暖纸',
     hint: '宣纸静谧',
-    swatch: 'linear-gradient(135deg, #C98C7C, #6E3629)',
     navText: '#000000',
     tabText: '#78716A',
     tabSelectedText: '#6E3629',
     vars: {
       '--c-bg': '#F6F2EC',
+      '--c-paper': '#FBF5EB',
+      '--c-paper-edge': '#D9CBBB',
       '--c-surface': '#FFFDFA',
       '--c-surface-soft': '#EDE7DE',
       '--c-accent': '#8B4A3B',
@@ -60,12 +77,13 @@ const THEME_DEFINITIONS: ThemeDefinition[] = [
     id: 'peach',
     label: '暮紫',
     hint: '静谧薄暮',
-    swatch: 'linear-gradient(135deg, #9E89B2, #40325B)',
     navText: '#000000',
     tabText: '#6D6371',
     tabSelectedText: '#40325B',
     vars: {
       '--c-bg': '#F8F5F7',
+      '--c-paper': '#F7F2F7',
+      '--c-paper-edge': '#D8C9DA',
       '--c-surface': '#FFFEFF',
       '--c-surface-soft': '#EEE6ED',
       '--c-accent': '#564575',
@@ -91,12 +109,13 @@ const THEME_DEFINITIONS: ThemeDefinition[] = [
     id: 'mint',
     label: '林雾',
     hint: '青苔松弛',
-    swatch: 'linear-gradient(135deg, #87A897, #224739)',
     navText: '#000000',
     tabText: '#596760',
     tabSelectedText: '#224739',
     vars: {
       '--c-bg': '#F3F6F3',
+      '--c-paper': '#F0F5F0',
+      '--c-paper-edge': '#C4D4C8',
       '--c-surface': '#FDFEFD',
       '--c-surface-soft': '#E6ECE5',
       '--c-accent': '#2F5C4B',
@@ -122,12 +141,13 @@ const THEME_DEFINITIONS: ThemeDefinition[] = [
     id: 'sky',
     label: '海盐',
     hint: '晴空微凉',
-    swatch: 'linear-gradient(135deg, #82A6BE, #1E445E)',
     navText: '#000000',
     tabText: '#566570',
     tabSelectedText: '#1E445E',
     vars: {
       '--c-bg': '#F3F6F9',
+      '--c-paper': '#F1F6FA',
+      '--c-paper-edge': '#C3D5E2',
       '--c-surface': '#FDFEFF',
       '--c-surface-soft': '#E4ECF2',
       '--c-accent': '#2B5A7A',
@@ -153,12 +173,13 @@ const THEME_DEFINITIONS: ThemeDefinition[] = [
     id: 'darkroom',
     label: '暗房',
     hint: '胶片夜色',
-    swatch: 'linear-gradient(135deg, #3B332E, #171514)',
     navText: '#ffffff',
     tabText: '#A69D95',
     tabSelectedText: '#E6A885',
     vars: {
       '--c-bg': '#171514',
+      '--c-paper': '#24201E',
+      '--c-paper-edge': '#695041',
       '--c-surface': '#221F1D',
       '--c-surface-soft': '#2D2926',
       '--c-text': '#F3EDE6',
@@ -175,18 +196,21 @@ const THEME_DEFINITIONS: ThemeDefinition[] = [
       '--c-sheet-edge': 'rgba(243, 237, 230, 0.13)',
       '--c-grip': 'rgba(243, 237, 230, 0.28)',
       '--c-tray': '#161412',
-      '--c-shadow': '0 12rpx 36rpx rgba(0, 0, 0, 0.36)',
+      '--c-shadow': 'inset 0 1rpx 0 rgba(255, 248, 240, 0.06), 0 8rpx 28rpx rgba(0, 0, 0, 0.24)',
       '--c-accent-gradient': 'linear-gradient(160deg, #A3533D 0%, #863F2C 100%)',
       '--c-accent-shadow': 'rgba(0, 0, 0, 0.42)',
     },
   },
 ]
 
-export const THEME_OPTIONS: ThemeOption[] = THEME_DEFINITIONS.map(({ id, label, hint, swatch }) => ({
+export const THEME_OPTIONS: ThemeOption[] = THEME_DEFINITIONS.map(({ id, label, hint, vars }) => ({
   id,
   label,
   hint,
-  swatch,
+  paper: vars['--c-paper'],
+  edge: vars['--c-paper-edge'],
+  ink: vars['--c-text'],
+  dot: vars['--c-accent'],
 }))
 
 function findTheme(id: ThemeId): ThemeDefinition {
@@ -202,8 +226,7 @@ function persistTheme(): void {
   }
 }
 
-function readStoredTheme(): ThemeId {
-  const previousId = currentThemeId
+function readStoredTheme(): void {
   try {
     const stored = wx.getStorageSync(STORAGE_KEY)
     if (!themeWritePending) {
@@ -213,12 +236,79 @@ function readStoredTheme(): ThemeId {
   } catch {
     /* Keep the last known theme while storage is unavailable. */
   }
-  if (currentThemeId !== previousId) themeListeners.forEach(listener => listener())
-  return currentThemeId
+}
+
+export function isAutoDarkroomEnabled(): boolean {
+  if (autoDarkroomEnabled === undefined) {
+    try {
+      autoDarkroomEnabled = wx.getStorageSync(AUTO_DARKROOM_KEY) === true
+    } catch {
+      return false
+    }
+  }
+  return autoDarkroomEnabled
+}
+
+function persistAutoDarkroom(): void {
+  try {
+    wx.setStorageSync(AUTO_DARKROOM_KEY, autoDarkroomEnabled)
+    autoDarkroomWritePending = false
+  } catch {
+    autoDarkroomWritePending = true
+  }
+}
+
+function saveAutoDarkroom(enabled: boolean): void {
+  autoDarkroomEnabled = enabled
+  persistAutoDarkroom()
+  if (!enabled) clearThemeBoundary()
+}
+
+export function setAutoDarkroomEnabled(enabled: boolean): void {
+  saveAutoDarkroom(enabled)
+  getThemeId()
+}
+
+function beijingHour(now: number): number {
+  return new Date(now + BEIJING_OFFSET_MS).getUTCHours()
+}
+
+export function isNightHours(now = Date.now()): boolean {
+  const hour = beijingHour(now)
+  return hour >= DARKROOM_START_HOUR || hour < DARKROOM_END_HOUR
+}
+
+function resolveThemeId(now?: number): ThemeId {
+  if (!isAutoDarkroomEnabled()) return currentThemeId
+  if (isNightHours(now)) return 'darkroom'
+  return currentThemeId === 'darkroom' ? DEFAULT_THEME_ID : currentThemeId
+}
+
+function updateEffectiveTheme(id = resolveThemeId(), forceNotify = false): ThemeId {
+  if (effectiveThemeId !== id || forceNotify) {
+    effectiveThemeId = id
+    themeListeners.forEach(listener => listener())
+  }
+  return id
 }
 
 export function getThemeId(): ThemeId {
-  return themeLoaded ? currentThemeId : readStoredTheme()
+  if (!themeLoaded) readStoredTheme()
+  return updateEffectiveTheme()
+}
+
+export function getDaylightGlow(now = Date.now()): string {
+  if (!themeLoaded) readStoredTheme()
+  const id = resolveThemeId(now)
+  if (id === 'darkroom') {
+    return 'radial-gradient(ellipse at 76% 24%, rgba(244, 179, 116, 0.03), transparent 70%)'
+  }
+  const tone = { lavender: '240, 167, 118', peach: '207, 147, 192', mint: '136, 190, 138', sky: '121, 188, 239' }[id]
+  const hour = beijingHour(now)
+  const [at, alpha, stop] = hour < 6 || hour >= 20 ? ['79% 28%', 0.04, 68]
+    : hour < 11 ? ['82% 16%', 0.05, 68]
+    : hour < 17 ? ['86% 30%', 0.04, 72] : ['92% 50%', 0.06, 72]
+  return `radial-gradient(ellipse at ${at}, rgba(${tone}, ${alpha}), transparent ${stop}%)`
 }
 
 export function isDarkTheme(id: ThemeId = getThemeId()): boolean {
@@ -264,13 +354,19 @@ export function subscribeThemeChange(listener: () => void): () => void {
 
 export function setTheme(id: ThemeId): string {
   const theme = findTheme(id)
+  if (isAutoDarkroomEnabled()) {
+    const night = isNightHours()
+    if (night && theme.id === 'darkroom') return getThemeStyle(getThemeId())
+    if (night || theme.id === 'darkroom') saveAutoDarkroom(false)
+  }
   currentThemeId = theme.id
   themeLoaded = true
   persistTheme()
+  const effectiveId = resolveThemeId()
   const pages = typeof getCurrentPages === 'function' ? getCurrentPages() : []
-  syncThemeChrome(theme.id, pages[pages.length - 1])
-  themeListeners.forEach(listener => listener())
-  return getThemeStyle(theme.id)
+  syncThemeChrome(effectiveId, pages[pages.length - 1])
+  updateEffectiveTheme(effectiveId, true)
+  return getThemeStyle(effectiveId)
 }
 
 export function invalidateStoredTheme(): void {
@@ -293,12 +389,41 @@ function syncThemeChrome(id: ThemeId, page?: object | null, options?: ThemeChrom
   }, options)
 }
 
+function clearThemeBoundary(): void {
+  if (boundaryTimer !== undefined) clearTimeout(boundaryTimer)
+  boundaryTimer = undefined
+}
+
+function scheduleThemeBoundary(): void {
+  if (boundaryTimer !== undefined || !isAutoDarkroomEnabled() || typeof getCurrentPages !== 'function' ||
+      typeof setTimeout !== 'function') return
+  if (!watchingAppHide && typeof wx.onAppHide === 'function') {
+    wx.onAppHide(clearThemeBoundary)
+    watchingAppHide = true
+  }
+  const now = Date.now()
+  const beijing = new Date(now + BEIJING_OFFSET_MS)
+  const hour = beijing.getUTCHours()
+  const nextHour = hour < DARKROOM_END_HOUR ? DARKROOM_END_HOUR : DARKROOM_START_HOUR
+  beijing.setUTCHours(hour >= DARKROOM_START_HOUR ? 24 + DARKROOM_END_HOUR : nextHour, 0, 0, 0)
+  boundaryTimer = setTimeout(() => {
+    boundaryTimer = undefined
+    const page = getCurrentPages().slice(-1)[0] as ThemeTarget | undefined
+    if (!page) return
+    syncTheme(page, pageChrome.get(page))
+    page.onThemeBoundary?.()
+  }, beijing.getTime() - BEIJING_OFFSET_MS - now)
+}
+
 export function syncTheme(page?: ThemeTarget | null, options?: ThemeChromeOptions): void {
   if (themeWritePending) persistTheme()
-  const id = readStoredTheme()
+  if (autoDarkroomWritePending) persistAutoDarkroom()
+  readStoredTheme()
+  const id = updateEffectiveTheme()
   syncThemeChrome(id, page, options)
   const style = getThemeStyle(id)
   if (page?.data?.themeStyle !== style) page?.setData?.({ themeStyle: style })
+  if (page) scheduleThemeBoundary()
 }
 
 function applyChromeStyle(update: () => void, fail: () => void): void {

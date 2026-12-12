@@ -11,6 +11,7 @@ const themeSubscriptions = new WeakMap<object, () => void>()
 
 Component({
   properties: {
+    size: { type: String, value: 'default' },
     illustration: { type: String, value: 'polaroid' },
     title: { type: String, value: '' },
     subtitle: { type: String, value: '' },
@@ -18,7 +19,7 @@ Component({
   },
   data: { themeStyle: '', illustrationSrc: '' },
   observers: {
-    illustration() { this.refreshTheme() },
+    'illustration, size'() { this.refreshTheme() },
   },
   lifetimes: {
     attached() {
@@ -41,7 +42,7 @@ Component({
       const surface = getThemeColor('--c-surface', id)
       const illustration = this.data.illustration
       const art = Object.prototype.hasOwnProperty.call(illustrations, illustration) ? illustrations[illustration] : illustrations.polaroid
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120"><defs><radialGradient id="wash"><stop offset="0" stop-color="${light}" stop-opacity="${id === 'darkroom' ? '.11' : '.24'}"/><stop offset="1" stop-color="${light}" stop-opacity="0"/></radialGradient></defs><ellipse cx="60" cy="63" rx="54" ry="49" fill="url(#wash)"/><g fill="none" stroke="${ink}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${art.replace(/HIGHLIGHT/g, surface)}</g></svg>`
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120"><defs><radialGradient id="wash"><stop offset="0" stop-color="${light}" stop-opacity="${this.data.size === 'compact' ? '.07' : id === 'darkroom' ? '.11' : '.24'}"/><stop offset="1" stop-color="${light}" stop-opacity="0"/></radialGradient></defs><ellipse cx="60" cy="63" rx="54" ry="49" fill="url(#wash)"/><g fill="none" stroke="${ink}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${art.replace(/HIGHLIGHT/g, surface)}</g></svg>`
       const themeStyle = getThemeStyle(id)
       const illustrationSrc = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`
       if (themeStyle !== this.data.themeStyle || illustrationSrc !== this.data.illustrationSrc) {

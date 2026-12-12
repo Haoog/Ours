@@ -23,21 +23,15 @@
     "list": [
       {
         "pagePath": "pages/home/home",
-        "text": "首页",
-        "iconPath": "assets/tab/home.png",
-        "selectedIconPath": "assets/tab/home-active.png"
+        "text": "首页"
       },
       {
         "pagePath": "pages/moments/moments",
-        "text": "回忆",
-        "iconPath": "assets/tab/moments.png",
-        "selectedIconPath": "assets/tab/moments-active.png"
+        "text": "回忆"
       },
       {
         "pagePath": "pages/profile/profile",
-        "text": "我们",
-        "iconPath": "assets/tab/profile.png",
-        "selectedIconPath": "assets/tab/profile-active.png"
+        "text": "我们"
       }
     ]
   },
@@ -84,6 +78,21 @@
       "pages": ["wishes"]
     },
     {
+      "root": "subpages/lover-notes",
+      "name": "lover-notes",
+      "pages": ["lover-notes"]
+    },
+    {
+      "root": "subpages/picks",
+      "name": "picks",
+      "pages": ["picks"]
+    },
+    {
+      "root": "subpages/zine",
+      "name": "zine",
+      "pages": ["zine"]
+    },
+    {
       "root": "subpages/backup",
       "name": "backup",
       "pages": ["backup"]
@@ -97,15 +106,15 @@
   "preloadRule": {
     "pages/home/home": {
       "network": "all",
-      "packages": ["moment-detail", "compose", "anniversaries", "wishes"]
+      "packages": ["moment-detail", "compose", "anniversaries", "wishes", "curated", "picks"]
     },
     "pages/moments/moments": {
       "network": "all",
-      "packages": ["moment-detail", "compose", "curated", "map"]
+      "packages": ["moment-detail", "compose", "curated", "map", "zine"]
     },
     "pages/profile/profile": {
       "network": "all",
-      "packages": ["anniversaries", "map", "bind", "wishes"]
+      "packages": ["anniversaries", "map", "bind", "wishes", "lover-notes", "picks", "zine", "curated"]
     }
   }
 }

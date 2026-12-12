@@ -4,6 +4,7 @@ const path = require('node:path')
 const test = require('node:test')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 
 const source = ts.transpileModule(
   fs.readFileSync(path.join(__dirname, '../miniprogram/pages/moment-detail/moment-detail.ts'), 'utf8'),
@@ -19,6 +20,8 @@ function mount({ readMoment } = {}) {
   const requests = []
   const toasts = []
   const patches = []
+  const timers = new Map()
+  const haptics = []
   const hold = (action, ...args) => new Promise((resolve, reject) => {
     requests.push({ action, args, resolve, reject })
   })
@@ -26,7 +29,7 @@ function mount({ readMoment } = {}) {
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
     '../../services/page-boot': { ensureCloudReadyState: async () => 'ready' },
     '../../services/session': {},
-    '../../utils/haptics': { lightHaptic() {} },
+    '../../utils/haptics': { lightHaptic() { haptics.push('light') }, mediumHaptic() { haptics.push('medium') } },
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     '../../services/store': {
       getIdentity: () => ({ role: 'B' }),
@@ -47,8 +50,18 @@ function mount({ readMoment } = {}) {
     '../../utils/cloud-url-cache': {},
   }
   vm.runInNewContext(source, {
-    require(id) { assert.ok(modules[id], `Unexpected dependency ${id}`); return modules[id] },
+    require(id) {
+      if (id === '../../utils/curated-sheet') return loadCuratedSheet({})
+      assert.ok(modules[id], `Unexpected dependency ${id}`)
+      return modules[id]
+    },
     exports: {}, Error,
+    setTimeout(callback, delay) {
+      const timer = Symbol()
+      timers.set(timer, { callback, delay })
+      return timer
+    },
+    clearTimeout(timer) { timers.delete(timer) },
     wx: { getStorageSync() {}, vibrateShort() {}, showToast({ title }) { toasts.push(title) } },
     Page(definition) { page = definition },
   })
@@ -72,8 +85,94 @@ function mount({ readMoment } = {}) {
   const expectLike = (liked, count, liking = false) => {
     assert.deepEqual([page.data.liked, page.data.likeCount, page.data.liking], [liked, count, liking])
   }
-  return { page, read, take, finishRead, expectLike, requests, patches, toasts, staleMarks: () => staleMarks }
+  return { page, read, take, finishRead, expectLike, requests, patches, toasts, timers, haptics, staleMarks: () => staleMarks }
 }
+
+test('双人点赞快照显示共鸣静态章，取消点赞不会触发微光', async () => {
+  const { page, take, finishRead, haptics, timers } = mount()
+  await finishRead(page.onLoad({ id: 'a' }), 'a', { likedByA: true, likedByB: true, count: 2 })
+  assert.equal(page.data.likeEcho, '彼此都喜欢')
+  assert.equal(page.data.mutualLikeGlow, false)
+  const writing = page.onToggleLike()
+  take('write like', 'a', false).resolve({ likedByA: true, likedByB: false, count: 1 })
+  await writing
+  assert.notEqual(page.data.likeEcho, '彼此都喜欢')
+  assert.deepEqual(haptics, [])
+  assert.equal(timers.size, 0)
+})
+
+test('先亮心，可信双赞回执后才出现一次 550ms 共鸣', async () => {
+  const { page, take, finishRead, haptics, timers } = mount()
+  await finishRead(page.onLoad({ id: 'a' }), 'a', { likedByA: true, likedByB: false, count: 1 })
+  const writing = page.onToggleLike()
+  assert.equal(page.data.liked, true)
+  assert.notEqual(page.data.likeEcho, '彼此都喜欢')
+  assert.equal(page.data.mutualLikeGlow, false)
+  assert.deepEqual(haptics, ['light'])
+  assert.equal(timers.size, 0)
+  take('write like', 'a', true).resolve({ likedByA: true, likedByB: true, count: 2 })
+  await writing
+  const pending = page.mutualLikeTimer
+  const beat = timers.get(pending)
+  assert.ok(beat.delay > 0 && beat.delay <= 270)
+  timers.delete(pending)
+  beat.callback()
+  assert.equal(page.data.mutualLikeGlow, true)
+  assert.deepEqual(haptics, ['light', 'medium'])
+  const glow = timers.get(page.mutualLikeTimer)
+  assert.equal(glow.delay, 550)
+  glow.callback()
+  assert.equal(page.data.mutualLikeGlow, false)
+  assert.equal(page.data.likeEcho, '彼此都喜欢')
+  assert.equal(timers.size, 0)
+})
+
+test('不完整、矛盾或单方回执不触发共鸣，撤销或隐藏取消第二拍', async () => {
+  for (const mode of ['incomplete', 'invalid', 'single', 'undo', 'hide']) {
+    const { page, take, finishRead, haptics, timers } = mount()
+    await finishRead(page.onLoad({ id: 'a' }), 'a', { likedByA: false, likedByB: false, count: 0 })
+    const writing = page.onToggleLike()
+    take('write like', 'a', true).resolve({ likedByA: mode !== 'single', likedByB: true,
+      count: mode === 'invalid' || mode === 'single' ? 1 : 2, summaryUnavailable: mode === 'incomplete' })
+    await writing
+    if (mode === 'undo' || mode === 'hide') {
+      const beat = timers.get(page.mutualLikeTimer)
+      assert.ok(beat)
+      if (mode === 'undo') {
+        const undo = page.onToggleLike()
+        take('write like', 'a', false).resolve({ likedByA: true, likedByB: false, count: 1 })
+        await undo
+        assert.equal(page.data.likePopRevision, -1)
+      } else page.onHide()
+      beat.callback()
+    }
+    assert.equal(page.data.mutualLikeGlow, false)
+    assert.equal(timers.size, 0)
+    assert.deepEqual(haptics, ['light'])
+  }
+})
+
+test('微光随失败回滚、后台隐藏和卸载清理，迟到回执不会补触发', async () => {
+  for (const exit of ['reject', 'onHide', 'onUnload']) {
+    const { page, take, finishRead, haptics, timers } = mount()
+    await finishRead(page.onLoad({ id: 'a' }), 'a', { likedByA: true, likedByB: false, count: 1 })
+    const writing = page.onToggleLike()
+    const request = take('write like', 'a', true)
+    const timer = page.mutualLikeTimer
+    assert.equal(timers.size, 0)
+    if (exit === 'reject') request.reject(Object.assign(new Error('操作失败'), { business: true }))
+    else {
+      page[exit]()
+      assert.equal(timers.has(timer), false)
+      request.resolve({ likedByA: true, likedByB: true, count: 2 })
+    }
+    await writing
+    assert.equal(page.data.mutualLikeGlow, false)
+    assert.equal(timers.has(timer), false)
+    assert.deepEqual(haptics, ['light'])
+    if (exit === 'reject') assert.notEqual(page.data.likeEcho, '彼此都喜欢')
+  }
+})
 
 test('an older read cannot overwrite a successful like while neighbors are still loading', async () => {
   const { page, read, take, expectLike, staleMarks } = mount()

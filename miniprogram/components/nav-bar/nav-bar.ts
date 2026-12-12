@@ -30,6 +30,7 @@ Component({
     fixed: { type: Boolean, value: true },
     placeholder: { type: Boolean, value: true },
     translucent: { type: Boolean, value: true },
+    borderless: { type: Boolean, value: false },
   },
   data: { ...defaultMetrics, themeStyle: '' },
   lifetimes: {

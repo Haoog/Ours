@@ -34,8 +34,9 @@ function unknownMedia(record) {
   }
   return Object.entries(record).some(([key, value]) => {
     if (key === 'content' || HANDLED_MEDIA.has(key)) return false;
-    // The cloud image index may duplicate the image references already validated below.
-    if (key === 'hasImage' && value === true && record.images?.length) return false;
+    // Cloud index flags may duplicate media references already validated below.
+    if (key === 'hasImage' && value === true && (record.images?.length || record.livePhotos?.length)) return false;
+    if (key === 'hasVideo' && (value === false || (value === true && record.videos?.length))) return false;
     if (key === 'hasLivePhoto' && value === true && record.livePhotos?.length) return false;
     if (key === 'hasVoice' && value === true && record.voices?.length) return false;
     return visit(value, key);

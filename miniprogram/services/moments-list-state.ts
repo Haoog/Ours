@@ -10,6 +10,7 @@ export type FootprintVisit = {
 }
 export type CollectionTagDraft = {
   tag: MomentTag
+  prefill?: { content: string; images: string[]; location: MomentLocation | null }
   isCurrent: () => boolean
 }
 

@@ -2,6 +2,7 @@ const assert = require('assert')
 const fs = require('fs')
 const vm = require('vm')
 const ts = require('../node_modules/typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 const placeLabels = {}
 const placeLabelsSource = ts.transpileModule(fs.readFileSync('miniprogram/components/footprint-map/place-labels.ts', 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS },
@@ -13,7 +14,7 @@ function pageFactory(file, modules, wx) {
   const source = ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText
   const fallback = new Proxy({}, { get: () => () => undefined })
   const dependencies = { '../../components/footprint-map/place-labels': placeLabels, ...modules }
-  vm.runInNewContext(source, { require: id => dependencies[id] || fallback, exports: {}, Page: value => { definition = value }, wx, console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, Date, Math, Number, Error })
+  vm.runInNewContext(source, { require: id => id === '../../utils/curated-sheet' ? loadCuratedSheet(wx) : dependencies[id] || fallback, exports: {}, Page: value => { definition = value }, wx, console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, Date, Math, Number, Error })
   return () => ({
     ...definition,
     data: JSON.parse(JSON.stringify(definition.data)),

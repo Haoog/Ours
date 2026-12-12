@@ -229,14 +229,84 @@ async function compressMomentVideos(
   }))
 }
 
+type UploadFolder = 'images' | 'videos' | 'voices' | 'previews'
+type UploadItem = { filePath: string; folder: UploadFolder; ext: string }
+type UploadPlan = { paths: Map<string, string[]>; single: boolean }
+
+function uploadKey(folder: UploadFolder, path: string): string {
+  return `${folder}:${path}`
+}
+
+function newUploadPath(coupleId: string, folder: UploadFolder, filePath: string, ext: string): string {
+  return `moments/${coupleId}/${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 9)}.${fileExt(filePath, ext)}`
+}
+
+async function prepareUploadIntents(coupleId: string, items: UploadItem[], previews: UploadItem[] = []): Promise<UploadPlan> {
+  const paths = new Map<string, string[]>()
+  const maxBatch = 24
+  const withPreviews = previews.slice(0, Math.max(0, maxBatch - items.length))
+  const cloudPaths = [...items, ...withPreviews].map(({ filePath, folder, ext }) => {
+    const key = uploadKey(folder, filePath)
+    const cloudPath = newUploadPath(coupleId, folder, filePath, ext)
+    const group = paths.get(key)
+    if (group) group.push(cloudPath)
+    else paths.set(key, [cloudPath])
+    return cloudPath
+  })
+  if (cloudPaths.length <= 1) return { paths, single: true }
+  ensureUploadActive()
+  try {
+    for (let offset = 0; offset < cloudPaths.length; offset += maxBatch) {
+      const batch = cloudPaths.slice(offset, offset + maxBatch)
+      const receipt = await callOurs<{ cloudPaths?: string[] }>('registerUploadIntent', { coupleId, cloudPaths: batch })
+      ensureUploadActive()
+      // 旧测试桩只回单条 cloudPath。新版批量回执必须确认每个路径。
+      if (receipt && typeof receipt === 'object' && !Array.isArray(receipt) &&
+          Object.keys(receipt).every(key => key === 'cloudPath')) return { paths, single: true }
+      const confirmed = receipt?.cloudPaths
+      if (!Array.isArray(confirmed) || confirmed.length !== batch.length || !batch.every(path => confirmed.includes(path))) {
+        throw new Error('登记结果未确认')
+      }
+    }
+    return { paths, single: false }
+  } catch (error) {
+    ensureUploadActive()
+    const message = (error as Error)?.message
+    if (message === '上传路径无效' || /cloudPaths.*(?:不支持|unsupported)|(?:不支持|unsupported).*cloudPaths/i.test(message)) {
+      return { paths, single: true }
+    }
+    if (withPreviews.length && message === '媒体清理队列已满，请清理后重试') {
+      return prepareUploadIntents(coupleId, items)
+    }
+    throw new Error(`媒体登记失败，请重试${message ? `（${message}）` : ''}`)
+  }
+}
+
+function uploadItems(paths: string[], folder: UploadFolder, ext: string): UploadItem[] {
+  return paths.flatMap(filePath => {
+    const source = draftUploads?.aliases.get(filePath) || filePath
+    return filePath.startsWith('cloud://') || draftUploads?.files.has(uploadKey(folder, source))
+      ? [] : [{ filePath, folder, ext }]
+  })
+}
+
+async function registerSingleUpload(coupleId: string, cloudPath: string): Promise<void> {
+  const intent = await callOurs<{ cloudPath: string }>('registerUploadIntent', { coupleId, cloudPath })
+  if (intent?.cloudPath !== cloudPath) throw new Error('登记结果未确认')
+}
+
 async function uploadLocalFiles(
   localPaths: string[],
   subfolder: 'images' | 'videos' | 'voices',
   defaultExt: string,
   progress?: ProgressCtx,
+  plan?: UploadPlan,
 ): Promise<string[]> {
   if (momentUploadTasks.trackingUploads) ensureUploadOwner()
   const cid = momentUploadTasks.trackingUploads && uploadOwner ? uploadOwner.coupleId : coupleId()
+  const intents = progress?.onUploaded && uploadOwner
+    ? plan ?? await prepareUploadIntents(cid, uploadItems(localPaths, subfolder, defaultExt))
+    : undefined
   const localCount = localPaths.filter(p => !p.startsWith('cloud://')).length
   let localDone = 0
   let totalProgress = 0
@@ -247,9 +317,6 @@ async function uploadLocalFiles(
   // asyncPool 保序：返回的 fileID 顺序与 localPaths 一致
   return asyncPool(localPaths, UPLOAD_CONCURRENCY, async (filePath, index) => {
     if (filePath.startsWith('cloud://')) return filePath
-    const ext = fileExt(filePath, defaultExt)
-    const bytes = await localFileSize(filePath)
-    const cloudPath = `moments/${cid}/${subfolder}/${Date.now()}_${Math.random().toString(36).slice(2, 9)}.${ext}`
     let fileProgress = 0
     const reportFileProgress = (percent: number, completed = false) => {
       if (completed) localDone += 1
@@ -272,14 +339,17 @@ async function uploadLocalFiles(
       reportFileProgress(100, true)
       return cached.fileID
     }
-    if (progress?.onUploaded && uploadOwner) {
+    const bytes = await localFileSize(filePath)
+    const cloudPath = intents ? intents.paths.get(uploadKey(subfolder, filePath))?.shift()
+      : newUploadPath(cid, subfolder, filePath, defaultExt)
+    if (!cloudPath) throw new Error('登记结果未确认')
+    if (intents?.single) {
       ensureUploadActive()
       try {
-        const intent = await callOurs<{ cloudPath: string }>('registerUploadIntent', { coupleId: cid, cloudPath })
-        if (intent?.cloudPath !== cloudPath) throw new Error('登记结果未确认')
+        await registerSingleUpload(cid, cloudPath)
       } catch {
         ensureUploadActive()
-        throw new Error(`${progress.attachmentLabel?.(index) || `${progress.label} · 第 ${index + 1} 个文件`}登记失败，请重试`)
+        throw new Error(`${progress?.attachmentLabel?.(index) || `${progress?.label} · 第 ${index + 1} 个文件`}登记失败，请重试`)
       }
       ensureUploadActive()
     }
@@ -335,7 +405,11 @@ async function releaseLateImagePreview(owner: NonNullable<typeof uploadOwner>, f
   void retryUploadCleanup()
 }
 
-function startImagePreviews(
+function unlinkImagePreview(filePath: string): void {
+  try { wx.getFileSystemManager().unlink({ filePath, fail: () => {} }) } catch { /* SDK temp file */ }
+}
+
+async function prepareImagePreviews(
   paths: string[], sourceSizes: Map<string, number>, owner: NonNullable<typeof uploadOwner>,
   onUploaded: (id: string, bytes: number) => void,
 ) {
@@ -350,10 +424,11 @@ function startImagePreviews(
     return accepting && draftUploads === scope && !momentUploadTasks.uploadAborted && session?.status === 'ready' &&
       session.openid === owner.openid && session.coupleId === owner.coupleId
   }
-  const work = asyncPool(candidates, 2, async source => {
-    if (!isActive()) return
+  const prepared: { source: string; filePath: string; bytes: number }[] = []
+  let preparing = true
+  const preparation = asyncPool(candidates, 2, async source => {
+    if (!preparing || !isActive()) return
     let previewPath = ''
-    let untrackedFile = ''
     try {
       const key = `previews:${source}`
       const cached = scope?.files.get(key)
@@ -363,7 +438,7 @@ function startImagePreviews(
         return
       }
       const { width, height } = await localImageInfo(source)
-      if (!isActive() || !(width > 0 && height > 0)) return
+      if (!preparing || !isActive() || !(width > 0 && height > 0)) return
       const bytesBefore = sourceSizes.get(source) || 0
       const longSide = Math.max(width, height)
       if (longSide <= IMAGE_PREVIEW_LONG_SIDE && bytesBefore > 0 && bytesBefore <= IMAGE_PREVIEW_BYTE_LIMIT) return
@@ -375,30 +450,53 @@ function startImagePreviews(
         success: ({ tempFilePath }) => resolve(tempFilePath),
         fail: reject,
       }))
-      if (!isActive() || !previewPath || previewPath === source) return
+      if (!preparing || !isActive() || !previewPath || previewPath === source) return
       const [info, bytes] = await Promise.all([localImageInfo(previewPath), localFileSize(previewPath)])
-      if (!isActive() || !(info.width > 0 && info.height > 0 && Math.max(info.width, info.height) <= IMAGE_PREVIEW_LONG_SIDE &&
+      if (!preparing || !isActive() || !(info.width > 0 && info.height > 0 && Math.max(info.width, info.height) <= IMAGE_PREVIEW_LONG_SIDE &&
         bytes > 0 && bytes <= IMAGE_PREVIEW_BYTE_LIMIT)) return
-      const cloudPath = `moments/${owner.coupleId}/previews/${Date.now()}_${Math.random().toString(36).slice(2, 9)}.${fileExt(previewPath, 'jpg')}`
-      const intent = await callOurs<{ cloudPath: string }>('registerUploadIntent', { coupleId: owner.coupleId, cloudPath })
-      if (!isActive() || intent?.cloudPath !== cloudPath) return
-      untrackedFile = await uploadOne(previewPath, cloudPath)
-      if (!isActive() || !untrackedFile) return
-      onUploaded(untrackedFile, bytes)
-      ready.set(source, untrackedFile)
-      if (scope?.directory && source.startsWith(scope.directory)) {
-        scope.files.set(key, { fileID: untrackedFile, bytes, expiresAt: Date.now() + 10 * 60 * 1000 })
-      }
-      untrackedFile = ''
+      prepared.push({ source, filePath: previewPath, bytes })
+      previewPath = ''
     } catch { /* 预览失败时仍保存原图。 */ } finally {
-      if (untrackedFile) void releaseLateImagePreview(owner, untrackedFile)
-      if (previewPath && previewPath !== source) {
-        try { wx.getFileSystemManager().unlink({ filePath: previewPath, fail: () => {} }) } catch { /* SDK temp file */ }
-      }
+      if (previewPath && previewPath !== source) unlinkImagePreview(previewPath)
     }
   })
+  // 预览图可选。只登记短时间内已生成且验证过的文件。
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([preparation, new Promise<void>(resolve => { timer = setTimeout(resolve, IMAGE_PREVIEW_GRACE_MS) })])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    preparing = false
+  }
+  let work: Promise<unknown> | undefined
   return {
-    stop() { accepting = false },
+    items: uploadItems(prepared.map(item => item.filePath), 'previews', 'jpg'),
+    start(plan: UploadPlan) {
+      work = asyncPool(prepared.splice(0), 2, async ({ source, filePath, bytes }) => {
+        let untrackedFile = ''
+        try {
+          const cloudPath = plan.paths.get(uploadKey('previews', filePath))?.shift()
+          if (!isActive() || !cloudPath) return
+          if (plan.single) await registerSingleUpload(owner.coupleId, cloudPath)
+          if (!isActive()) return
+          untrackedFile = await uploadOne(filePath, cloudPath)
+          if (!isActive() || !untrackedFile) return
+          onUploaded(untrackedFile, bytes)
+          ready.set(source, untrackedFile)
+          if (scope?.directory && source.startsWith(scope.directory)) {
+            scope.files.set(uploadKey('previews', source), { fileID: untrackedFile, bytes, expiresAt: Date.now() + 10 * 60 * 1000 })
+          }
+          untrackedFile = ''
+        } catch { /* 预览失败时仍保存原图。 */ } finally {
+          if (untrackedFile) void releaseLateImagePreview(owner, untrackedFile)
+          unlinkImagePreview(filePath)
+        }
+      })
+    },
+    stop() {
+      accepting = false
+      for (const { filePath } of prepared.splice(0)) unlinkImagePreview(filePath)
+    },
     async take(images: string[]): Promise<MomentImagePreview[]> {
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
@@ -424,6 +522,7 @@ export async function uploadMomentVideos(
   localPaths: string[],
   onProgress?: UploadProgressFn,
   onUploaded?: (fileID: string, bytes: number) => void,
+  plan?: UploadPlan,
 ): Promise<string[]> {
   return uploadLocalFiles(localPaths, 'videos', 'mp4', {
     onProgress,
@@ -431,13 +530,14 @@ export async function uploadMomentVideos(
     base: 70,
     span: 20,
     label: '上传视频',
-  })
+  }, plan)
 }
 
 export async function uploadMomentVoice(
   localPath: string,
   onProgress?: UploadProgressFn,
   onUploaded?: (fileID: string, bytes: number) => void,
+  plan?: UploadPlan,
 ): Promise<string> {
   const ids = await uploadLocalFiles([localPath], 'voices', 'mp3', {
     onProgress,
@@ -445,7 +545,7 @@ export async function uploadMomentVoice(
     base: 90,
     span: 8,
     label: '上传语音',
-  })
+  }, plan)
   return ids[0]
 }
 
@@ -453,6 +553,7 @@ async function uploadLivePhotos(
   items: { cover: string; video: string; duration: number }[],
   onProgress?: UploadProgressFn,
   onUploaded?: (fileID: string, bytes: number) => void,
+  plan?: UploadPlan,
 ): Promise<MomentLivePhoto[]> {
   const out: MomentLivePhoto[] = []
   const total = items.length
@@ -469,7 +570,7 @@ async function uploadLivePhotos(
           span: span * 0.4,
           label: `实况封面 ${i + 1}/${total}`,
           attachmentLabel: () => `第 ${i + 1} 个实况封面`,
-        }))[0]
+        }, plan))[0]
     const video = lp.video.startsWith('cloud://')
       ? lp.video
       : (await uploadLocalFiles([lp.video], 'videos', 'mov', {
@@ -479,7 +580,7 @@ async function uploadLivePhotos(
           span: span * 0.6,
           label: `实况视频 ${i + 1}/${total}`,
           attachmentLabel: () => `第 ${i + 1} 个实况视频`,
-        }))[0]
+        }, plan))[0]
     out.push({ cover, video, duration: lp.duration })
   }
   return out
@@ -585,7 +686,7 @@ export async function addMoment(
   let uploadedMediaBytes = 0
   let sent = false
   let published = new Set<string>()
-  let previews: ReturnType<typeof startImagePreviews> | undefined
+  let previews: Awaited<ReturnType<typeof prepareImagePreviews>>
   const trackUploaded = (fileID: string, bytes: number) => {
     scope.track(fileID, bytes)
     uploadedMediaBytes += Math.max(0, Number(bytes) || 0)
@@ -684,14 +785,26 @@ export async function addMoment(
       ...images.filter(p => !p.startsWith('cloud://')),
       ...(videoCover && !videoCover.startsWith('cloud://') ? [videoCover] : []),
     ]
+    if (imageLocals.length > 0) previews = await prepareImagePreviews(input.images, sourceSizes, owner, trackUploaded)
+    ensureUploadActive()
+    const live = input.livePhotos || []
+    const voice = input.voices?.[0]
+    const plan = await prepareUploadIntents(cid, [
+      ...uploadItems(imageLocals, 'images', 'jpg'),
+      ...uploadItems(videos, 'videos', 'mp4'),
+      ...uploadItems(live.map(item => item.cover), 'images', 'jpg'),
+      ...uploadItems(live.map(item => item.video), 'videos', 'mov'),
+      ...uploadItems(voice ? [voice.path] : [], 'voices', 'mp3'),
+    ], previews?.items)
+    ensureUploadActive()
+    previews?.start(plan)
     if (imageLocals.length > 0) {
-      previews = startImagePreviews(input.images, sourceSizes, owner, trackUploaded)
       const imageNumbers = images.flatMap((path, index) => path.startsWith('cloud://') ? [] : [index + 1])
       const uploaded = await uploadLocalFiles(imageLocals, 'images', 'jpg', {
         onProgress: tick, onUploaded: trackUploaded, base: 10, span: 45, label: '上传图片',
         formatHint: (completed, total) => `上传图片 · 已完成 ${completed}/${total}`,
         attachmentLabel: index => index < imageNumbers.length ? `第 ${imageNumbers[index]} 张照片` : '第 1 个视频封面',
-      })
+      }, plan)
       let u = 0
       images = images.map(p => (p.startsWith('cloud://') ? p : uploaded[u++]))
       if (videoCover && !videoCover.startsWith('cloud://')) videoCover = uploaded[u++]
@@ -699,7 +812,7 @@ export async function addMoment(
 
     if (videos.some(p => !p.startsWith('cloud://'))) {
       const locals = videos.filter(p => !p.startsWith('cloud://'))
-      const uploaded = await uploadMomentVideos(locals, (p, h) => tick(55 + Math.min(25, p * 0.25), h), trackUploaded)
+      const uploaded = await uploadMomentVideos(locals, (p, h) => tick(55 + Math.min(25, p * 0.25), h), trackUploaded, plan)
       let u = 0
       videos = videos.map(p => (p.startsWith('cloud://') ? p : uploaded[u++]))
     }
@@ -707,7 +820,7 @@ export async function addMoment(
     let livePhotos: MomentLivePhoto[] = []
     if (input.livePhotos && input.livePhotos.length > 0) {
       tick(80, '上传实况…')
-      livePhotos = await uploadLivePhotos(input.livePhotos, (p, h) => tick(80 + Math.min(15, p * 0.15), h), trackUploaded)
+      livePhotos = await uploadLivePhotos(input.livePhotos, (p, h) => tick(80 + Math.min(15, p * 0.15), h), trackUploaded, plan)
     }
 
     let voices: MomentVoice[] = []
@@ -715,7 +828,7 @@ export async function addMoment(
       const v = input.voices[0]
       const fileID = v.path.startsWith('cloud://')
         ? v.path
-        : await uploadMomentVoice(v.path, (p, h) => tick(95 + (p - 90) * 3 / 8, h), trackUploaded)
+        : await uploadMomentVoice(v.path, (p, h) => tick(95 + (p - 90) * 3 / 8, h), trackUploaded, plan)
       voices = [{ fileID, duration: v.duration }]
     }
 
@@ -977,11 +1090,15 @@ export async function updateMoment(
     const compressed = await compressMomentVideos(videos, uploads.onProgress)
     ensureUploadActive()
     uploads.onProgress(12, '准备上传视频…')
+    const plan = await prepareUploadIntents(owner.coupleId, [
+      ...uploadItems(videoCover ? [videoCover] : [], 'images', 'jpg'),
+      ...uploadItems(compressed, 'videos', 'mp4'),
+    ])
     const cover = videoCover ? (await uploadLocalFiles([videoCover], 'images', 'jpg', {
       onProgress: (p, hint) => uploads.onProgress(12 + Math.round(p / 2), hint),
       onUploaded: scope.track, base: 0, span: 70, label: '上传封面', attachmentLabel: () => '第 1 个视频封面',
-    }))[0] : ''
-    const files = await uploadMomentVideos(compressed, uploads.onProgress, scope.track)
+    }, plan))[0] : ''
+    const files = await uploadMomentVideos(compressed, uploads.onProgress, scope.track, plan)
     ensureUploadActive()
     send()
     const uploaded = { videos: files, videoCover: cover }

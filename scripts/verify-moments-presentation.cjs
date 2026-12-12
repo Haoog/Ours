@@ -20,8 +20,11 @@ const map = 'subpages/map/map'
 const compose = 'pages/compose/compose'
 const profile = 'pages/profile/profile'
 const footprint = 'components/footprint-map/footprint-map'
-const templates = [detail, moments, map, compose, profile, footprint].map(page => `${page}.wxml`)
-const styles = ['app.wxss', ...[detail, moments].map(page => `${page}.wxss`)]
+const curated = 'subpages/curated/curated'
+const collectionCover = 'components/collection-cover/collection-cover'
+const scopedPages = [moments, detail, curated, collectionCover]
+const templates = [detail, moments, map, compose, profile, footprint, curated, collectionCover].map(page => `${page}.wxml`)
+const styles = ['app.wxss', ...scopedPages.map(page => `${page}.wxss`)]
 function compile(tool, args) {
   const executable = path.join(compiler, process.platform === 'win32' ? `${tool}.exe` : tool)
   if (process.platform !== 'win32') {
@@ -407,7 +410,7 @@ test('#115 photo, video, live photo and voice render without an empty detail cap
   for (const [className, media] of [
     ['gallery', { imgCount: 1, images: [{ key: 1, src: 'photo.jpg' }] }],
     ['video-wrap', { videos: [{ key: 1, src: 'video.mp4' }], videoCover: { src: '' } }],
-    ['live-gallery', { livePhotos: [{ cover: { src: 'live.jpg' }, video: 'live.mp4' }] }],
+    ['live-gallery', { photoCount: 1, livePhotos: [{ cover: { src: 'live.jpg' }, video: 'live.mp4' }] }],
     ['voice-play', { voiceFileID: 'voice.mp3' }],
     ['media-retry', { mediaError: '媒体暂不可用' }],
   ]) {
@@ -492,7 +495,7 @@ test('封存胶囊只显示信封，已拆封语音可播放并在离页后释�
   wx.showToast = ({ title }) => toasts.push(title)
   let onPlay, destroyed = 0
   wx.createInnerAudioContext = () => ({
-    onPlay: callback => { onPlay = callback }, onEnded() {}, onError() {},
+    onPlay: callback => { onPlay = callback }, onEnded() {}, onError() {}, onPause() {}, onStop() {},
     play() { onPlay() }, stop() {}, destroy() { destroyed++ },
   })
   Object.assign(rows[0], { capsuleLocked: true, unlockDate: '2030-08-02', capsuleDaysLeft: 5, images: ['hidden.jpg'] })
@@ -513,6 +516,71 @@ test('封存胶囊只显示信封，已拆封语音可播放并在离页后释�
   timeline.onHide()
   assert.equal(destroyed, 1)
   assert.equal(timeline.data.vinylPlayingId, '')
+})
+
+test('黑胶弱网显示加载并合并重复点击，系统暂停或停止复位，错误后换链', async t => {
+  const file = 'cloud://synthetic/voice.mp3'
+  let release, signing = 0
+  const invalidated = [], players = []
+  const { timeline, rows, renderTimeline, wx } = placeFixture({
+    signReelFiles(ids) {
+      assert.deepEqual(Array.from(ids), [file])
+      const attempt = ++signing
+      return new Promise(resolve => { release = () => resolve({ [file]: `https://example.test/voice-${attempt}.mp3` }) })
+    },
+    invalidateUrl: id => invalidated.push(id),
+  })
+  t.after(() => timeline.onUnload())
+  wx.createInnerAudioContext = () => {
+    const player = {
+      onPlay(fn) { this.playing = fn }, onPause(fn) { this.pauseEvent = fn }, onStop(fn) { this.stopEvent = fn },
+      onEnded() {}, onError(fn) { this.error = fn }, play() { this.playing() }, stop() { this.stopEvent() },
+      destroy() { this.destroyed = true },
+    }
+    players.push(player)
+    return player
+  }
+  rows[0].voices = [{ fileID: file, duration: 9 }]
+  await timeline.onShow()
+  const play = () => dispatch(timeline, boundNode(renderTimeline(), 'onPlayVinyl', 'catchtap'), 'catchtap')
+  const first = play()
+  assert.equal(timeline.data.vinylLoadingId, targetId)
+  assert.match(text(findByClass(renderTimeline(), 'voice-vinyl-card__action')), /加载中/)
+  await play()
+  assert.equal(signing, 1)
+  release()
+  await first
+  assert.equal(timeline.data.vinylLoadingId, '')
+  assert.equal(timeline.data.vinylPlayingId, targetId)
+  players[0].pauseEvent()
+  assert.equal(timeline.data.vinylPlayingId, '')
+  assert.equal(players[0].destroyed, true)
+
+  for (const event of ['stopEvent', 'error']) {
+    const pending = play()
+    release()
+    await pending
+    players.at(-1)[event]()
+    assert.equal(timeline.data.vinylPlayingId, '')
+    assert.equal(players.at(-1).destroyed, true)
+  }
+  assert.deepEqual(invalidated, [file])
+  const retry = play()
+  release()
+  await retry
+  assert.equal(players.at(-1).src, 'https://example.test/voice-4.mp3')
+  players[0].error()
+  assert.equal(timeline.data.vinylPlayingId, targetId)
+  const secondTap = play()
+  await secondTap
+  const leaving = play()
+  timeline.onHide()
+  release()
+  await leaving
+  assert.equal(timeline.data.vinylLoadingId, '')
+  assert.equal(timeline.data.vinylPlayingId, '')
+  assert.equal(players.length, 4)
+  assert.deepEqual(invalidated, [file])
 })
 
 test('年度印记在回顾懒加载，失败后显式重试，闰日可进入同日回忆', async t => {
@@ -545,9 +613,14 @@ test('年度印记在回顾懒加载，失败后显式重试，闰日可进入�
   assert.match(day.attr.ariaLabel, /2024 年 2 月 29 日，5 篇回忆，相遇/)
   dispatch(timeline, day)
   assert.match(text(findByClass(renderTimeline(), 'year-imprint__day')), /5 篇回忆 · ★ 相遇/)
+  timeline.setData({ capsuleOnly: true, mood: 'rainy' })
   dispatch(timeline, boundNode(renderTimeline(), 'onOpenHeatmapDay'))
   await tick()
   assert.equal(timeline.data.viewMode, 'timeline')
+  assert.equal(timeline.data.capsuleOnly, false)
+  assert.equal(timeline.data.mood, '')
+  assert.equal(filters.at(-1).capsuleOnly, undefined)
+  assert.equal(filters.at(-1).mood, undefined)
   assert.equal(filters.at(-1).momentDate, '2024-02-29')
   timeline.switchView('recap')
   await tick()
@@ -563,12 +636,53 @@ test('年度印记在回顾懒加载，失败后显式重试，闰日可进入�
   assert.deepEqual(calls.at(-1), [2024, true])
 })
 
+test('抽屉五个条件仅提交一次，撤销恢复进入前的整组条件，取消丢弃草稿', async t => {
+  const { timeline, renderTimeline, filters } = placeFixture()
+  t.after(() => timeline.onUnload())
+  timeline.setData({ timelineFiltersOpen: false })
+  await timeline.onShow()
+  timeline.setData({ authorFilter: 'me', mediaFilter: 'image', photoAlbumMode: true, filterTag: 'travel' })
+  await timeline.refresh()
+  const before = filters.length
+  const original = timeline.timelineFilterSelection()
+  openTimelineFilters(timeline)
+  const sheet = () => findByClass(renderTimeline(), 'timeline-more-filters')
+  const apply = () => boundNode(sheet(), 'onApplyTimelineFilters')
+  const pick = (key, value) => dispatch(timeline, nodes(sheet()).find(node => node.attr?.['data-' + key] === value))
+  assert.equal(text(apply()), '查看回忆')
+  pick('author', 'partner')
+  pick('media', 'live')
+  pick('ritual', 'rainy')
+  pick('ritual', 'capsule')
+  pick('key', 'daily')
+  assert.equal(text(apply()), '查看回忆 · 已选 5 项')
+  assert.equal(filters.length, before)
+  assert.deepEqual(timeline.timelineFilterSelection(), original)
+  const button = apply()
+  const submission = dispatch(timeline, button)
+  dispatch(timeline, button)
+  await submission
+  assert.equal(filters.length, before + 1)
+  assert.equal(sheet(), undefined)
+  const query = filters.at(-1)
+  assert.deepEqual([query.authorFilter, query.mediaFilter, query.mood, query.capsuleOnly, query.tag], ['partner', 'live', 'rainy', true, 'daily'])
+  assert.equal(timeline.data.photoAlbumMode, false)
+  await dispatch(timeline, boundNode(renderTimeline(), 'onUndoTimelineFilters'))
+  assert.deepEqual(timeline.timelineFilterSelection(), original)
+  assert.equal(timeline.data.photoAlbumMode, true)
+  openTimelineFilters(timeline)
+  pick('ritual', 'capsule')
+  dispatch(timeline, sheet(), 'bind:close')
+  assert.equal(filters.length, before + 2)
+  assert.deepEqual(timeline.timelineFilterSelection(), original)
+})
+
 test('时间轴可组合胶囊与一种氛围筛选，并全部清除', async t => {
   const { timeline, renderTimeline, filters } = placeFixture()
   t.after(() => timeline.onUnload())
   await timeline.onShow()
   timeline.setData({ timelineFiltersOpen: true })
-  const chip = key => nodes(renderTimeline()).find(node => node.attr?.['data-ritual'] === key)
+  const chip = key => nodes(renderTimeline()).find(node => node.attr?.['data-ritual'] === key && !node.attr['data-clear'])
   const moods = nodes(renderTimeline()).filter(node => node.attr?.bindtap === 'onPickTimelineRitual')
   assert.equal(moods.length, 9)
   await dispatch(timeline, chip('capsule'))
@@ -585,10 +699,128 @@ test('时间轴可组合胶囊与一种氛围筛选，并全部清除', async t 
   assert.equal(filters.at(-1).capsuleOnly, undefined)
 })
 
+test('筛选红点、失败范围和空态展示胶囊与氛围，且各自可以清除', async t => {
+  const { timeline, rows, renderTimeline, filters } = placeFixture()
+  t.after(() => timeline.onUnload())
+  rows[0].capsuleUnlocked = true
+  await timeline.onShow()
+  timeline.setData({ capsuleOnly: true, mood: 'rainy', timelineFiltersOpen: false })
+  await timeline.refresh()
+  assert.ok(findByClass(renderTimeline(), 'moments-tool__dot'))
+  const conditions = findByClass(renderTimeline(), 'timeline-current-conditions')
+  assert.match(text(conditions), /时光胶囊.*小雨/)
+  assert.equal(timeline.data.searchRelaxation, '取消只看时光胶囊')
+  timeline.setData({ loadError: '离线' })
+  const scope = findByClass(renderTimeline(), 'failed-filter-scope')
+  assert.match(text(scope), /只看时光胶囊.*氛围 · 小雨/)
+  assert.ok(boundNode(renderTimeline(), 'onClearAllFilters'))
+  timeline.setData({ loadError: '' })
+  const clear = label => nodes(renderTimeline()).find(node => node.attr?.bindtap === 'onPickTimelineRitual' &&
+    node.attr['data-clear'] && text(node) === label)
+  await dispatch(timeline, clear('取消只看时光胶囊'))
+  assert.equal(filters.at(-1).capsuleOnly, undefined)
+  assert.equal(filters.at(-1).mood, 'rainy')
+  assert.equal(timeline.data.searchRelaxation, '不限氛围')
+  await dispatch(timeline, clear('不限氛围'))
+  assert.equal(filters.at(-1).mood, undefined)
+  assert.equal(findByClass(renderTimeline(), 'moments-tool__dot'), undefined)
+})
+
+test('年度印记从纪念日页返回即刷新，忽略写入之前的在途回执', async t => {
+  let revision = 0, title = '旧纪念日', finishOldRead
+  const calls = []
+  const { timeline, renderTimeline, tick } = placeFixture({
+    getWriteRevision: () => revision,
+    readHeatmap(year, options) {
+      calls.push([revision, options?.fresh === true])
+      const result = { year, totalMoments: 0, activeDays: 0, longestStreak: 0,
+        days: title ? [{ date: `${year}-07-10`, count: 0, level: 0, anniversaryTitle: title }] : [] }
+      if (calls.length === 3) return new Promise(resolve => { finishOldRead = () => resolve(result) })
+      return Promise.resolve(result)
+    },
+  })
+  t.after(() => timeline.onUnload())
+  await timeline.onShow()
+  timeline.setData({ recapYear: 2024, recapMonth: 7 })
+  timeline.switchView('recap')
+  await tick()
+  const anniversary = () => nodes(renderTimeline()).find(node => node.attr?.bindtap === 'onPickHeatmapDay')
+  assert.match(anniversary().attr.ariaLabel, /旧纪念日/)
+  timeline.onHide()
+  revision++
+  title = '改名纪念日'
+  await timeline.onShow()
+  await tick()
+  assert.deepEqual(calls, [[0, false], [1, true]])
+  assert.match(anniversary().attr.ariaLabel, /改名纪念日/)
+
+  timeline.invalidateYearHeatmap(true)
+  const late = timeline.loadYearHeatmap(2024)
+  await tick()
+  assert.equal(calls.length, 3)
+  revision++
+  title = ''
+  finishOldRead()
+  await late
+  await tick()
+  assert.deepEqual(calls.slice(2), [[1, true], [2, true]])
+  assert.equal(anniversary(), undefined)
+})
+
+test('浅色精选卡心情文字及图标为白色，原生滚动区和日格有明确尺寸', () => {
+  const tree = renderMoments({ bootState: 'ready', viewMode: 'timeline', themeStyle,
+    rows: [{ key: 'photo', type: 'moment', editorialFeatured: true, scene: {
+      id: 'photo', moodLabel: '小雨', moodIcon: 'rain', coverUrl: 'https://example.test/photo.jpg',
+    } }],
+  })
+  const featured = findByClass(tree, 'scene__cell--featured')
+  assert.ok(featured)
+  const mood = findByClass(featured, 'scene__mood')
+  assert.equal(text(mood), '小雨')
+  assert.equal(mood.children.find(node => node.tag === 'wx-ui-icon').attr.color, '#FFFFFF')
+  const momentsCss = fs.readFileSync(path.join(cwd, `${moments}.wxss`), 'utf8')
+  const detailCss = fs.readFileSync(path.join(cwd, `${detail}.wxss`), 'utf8')
+  const scrim = momentsCss.match(/\.scene__cell--featured \.scene__mood\s*\{([^}]+)\}/)[1]
+  assert.match(scrim, /color:\s*#fff;/i)
+  const opacity = Number(scrim.match(/background:\s*rgba\(var\(--moments-dark-rgb\),\s*([.\d]+)\)/)[1])
+  const dark = momentsCss.match(/--moments-dark-rgb:\s*(\d+),\s*(\d+),\s*(\d+)/).slice(1).map(Number)
+  const luminance = dark.reduce((sum, component, index) => {
+    const background = (255 * (1 - opacity) + component * opacity) / 255
+    return sum + [0.2126, 0.7152, 0.0722][index] * ((background + 0.055) / 1.055) ** 2.4
+  }, 0)
+  assert.ok(1.05 / (luminance + 0.05) >= 7, '白底图片是蒙层最亮的底色')
+  const overlay = momentsCss.match(/\.scene__cell--featured \.scene__cinema::after\s*\{([^}]+)\}/)[1]
+  const top = overlay.match(/to bottom, rgba\((20, 18, 16), (0\.66)\) 0%, rgba\(\1, \2\) (\d+)%?, transparent 24%/)
+  assert.ok(top && Number(top[3]) * 560 / 100 >= 24 + 24 * 1.35)
+  const whiteWall = top[1].split(', ').reduce((sum, value, index) => {
+    const channel = (255 * (1 - Number(top[2])) + Number(value) * Number(top[2])) / 255
+    return sum + [0.2126, 0.7152, 0.0722][index] * ((channel + 0.055) / 1.055) ** 2.4
+  }, 0)
+  const contrast = 1.05 / (whiteWall + 0.05)
+  console.log('精选卡顶部纯白底对比度 ' + contrast.toFixed(3) + ':1')
+  assert.ok(contrast >= 5.41, '\u767D\u5899\u9876\u90E8\u767D\u5B57\u5BF9\u6BD4\u5EA6 ' + contrast)
+  assert.match(momentsCss, /\.scene__cell--featured \.scene__author\s*\{\s*color: #fff;/)
+  assert.match(overlay, /to top, [^;]+\.88\) 0%, [^;]+\.74\) 18%, [^;]+\.12\) 55%/)
+  assert.equal(findByClass(tree, 'scene').attr.hoverClass, 'u-press--photo')
+  assert.match(momentsCss, /\.view-tabs__indicator::after\s*\{[^}]*width: 32rpx;[^}]*height: 4rpx;[^}]*background: var\(--c-accent\);/)
+  assert.equal(momentsCss.match(/\.view-tabs__indicator::after/g).length, 1)
+  assert.match(momentsCss, /\.year-imprint__slot\s*\{[^}]*min-width:\s*28px;[^}]*min-height:\s*28px;/)
+  assert.match(momentsCss, /\.year-imprint__cell\s*\{ width: 12px; height: 12px;/)
+  assert.match(momentsCss, /\.year-imprint__cell--selected[^}]*var\(--c-paper\)[^}]*var\(--c-text\)/)
+  assert.match(momentsCss, /\.moments-filter-scroll\s*\{\s*height:\s*calc\(/)
+  assert.match(detailCss, /\.detail-sheet\s*\{\s*height:\s*56vh;/)
+  assert.match(compile('wcc', scopedPages.map(page => `${page}.wxml`)), /\$gwx/)
+})
+
 test('零回忆纪念日按日期跳转纪念日列表或补记', async t => {
   const dateAt = days => new Date(Date.now() + (days * 24 + 8) * 3600000).toISOString().slice(0, 10)
   const dates = [dateAt(1), dateAt(-1)]
-  const { timeline, renderTimeline, navigations } = placeFixture({ readHeatmap: async year => ({
+  const { timeline, renderTimeline, navigations } = placeFixture({ readAnniversaries: async (action, payload) => {
+    assert.equal(action, 'listAnniversaries')
+    assert.equal(payload.coupleId, 'synthetic-space')
+    return [{ id: 'wrong-day', title: '纪念日', daysLeft: 2 }, { id: 'wrong-title', title: '同一天', daysLeft: 1 },
+      { id: 'right', title: '纪念日', daysLeft: 1 }]
+  }, readHeatmap: async year => ({
     year, totalMoments: 0, activeDays: 0, longestStreak: 0,
     days: dates.filter(date => date.startsWith(String(year))).map(date => ({ date, count: 0, level: 0, anniversaryTitle: '纪念日' })),
   }) })
@@ -604,12 +836,18 @@ test('零回忆纪念日按日期跳转纪念日列表或补记', async t => {
     const action = boundNode(renderTimeline(), 'onOpenHeatmapDay')
     const future = date > dateAt(0)
     assert.equal(text(action), future ? '去纪念日看看 ›' : '为这一天补记 ›')
-    await dispatch(timeline, action)
-    assert.match(navigations.at(-1).url, future ? /^[/]subpages[/]anniversaries[/]anniversaries$/ : /^[/]pages[/]compose[/]compose[?]anniversaryDateDraft=/)
+    if (!future) await dispatch(timeline, action)
+    else assert.equal(navigations.length, 1, '未来星标首次点击直接定位')
+    const url = new URL(navigations.at(-1).url, 'https://mini.test')
+    if (future) {
+      assert.equal(url.pathname, '/subpages/anniversaries/anniversaries')
+      assert.deepEqual(JSON.parse(url.searchParams.get('focus')), { id: 'right', scope: JSON.stringify(['synthetic-a', 'synthetic-space']),
+        day: dateAt(0), occurrenceDate: date })
+    } else assert.ok(url.searchParams.get('anniversaryDateDraft'))
   }
 })
 
-test('放映厅语音签名失败仍正常显示照片', async t => {
+test('放映厅语音签名失败仍显示照片，单帧存原图后暂停，查看原文后按原速度续看', async t => {
   const voice = 'cloud://reel/voice.mp3'
   const image = 'cloud://reel/photo.jpg'
   const signedImage = 'https://example.test/photo.jpg'
@@ -620,6 +858,7 @@ test('放映厅语音签名失败仍正常显示照片', async t => {
     return { [image]: signedImage }
   } })
   t.after(() => timeline.onUnload())
+  Object.assign(rows[0], { images: ['https://example.test/first.jpg'] })
   Object.assign(rows[1], { images: [image], voices: [{ fileID: voice, duration: 6 }] })
   await timeline.onShow()
   timeline.setData({ recapYear: 2024, recapMonth: 7 })
@@ -627,9 +866,45 @@ test('放映厅语音签名失败仍正常显示照片', async t => {
   timeline.switchView('recap')
   await tick()
   await dispatch(timeline, boundNode(renderTimeline(), 'onOpenMemoryReel', 'catchtap'), 'catchtap')
-  assert.equal(timeline.data.memoryReel.slides[0].src, signedImage)
-  assert.equal(timeline.data.memoryReel.slides[0].voiceUrl, '')
+  assert.equal(timeline.data.memoryReel.slides[1].src, signedImage)
+  assert.equal(timeline.data.memoryReel.slides[1].voiceUrl, '')
   assert.deepEqual(batches.slice(-2), [[image], [voice]])
+  const slide = timeline.data.memoryReel.slides[1]
+  const title = timeline.data.memoryReel.title
+  const action = { index: 1, slide, pace: 'brisk', ambient: 'rain' }
+  assert.equal(timeline.data.memoryReel.slides.length, 2)
+  await dispatch(timeline, boundNode(renderTimeline(), 'onMemoryReelPostcard', 'bind:postcard'), 'bind:postcard', action)
+  const postcard = nodes(renderTimeline()).find(node => node.tag === 'wx-postcard-sheet')
+  assert.equal(postcard.attr.mode, 'moment')
+  assert.equal(postcard.attr.editionLabel, title)
+  assert.equal(postcard.attr.imageUrl, image)
+  const playback = []
+  timeline.selectComponent = id => ({ setPlayback: playing => playback.push([id, playing]) })
+  dispatch(timeline, postcard, 'bind:close')
+  const reel = () => nodes(renderTimeline()).find(node => node.tag === 'wx-memory-reel')
+  const resumed = () => [reel().attr.initialIndex, reel().attr.initialPace, reel().attr.initialAmbient]
+  assert.deepEqual(resumed(), [1, 'brisk', 'rain'])
+  dispatch(timeline, reel(), 'bind:sheetready', { attempt: timeline.data.sheetAttempt - 1 })
+  assert.deepEqual(playback, [])
+  dispatch(timeline, reel(), 'bind:sheetready', { attempt: timeline.data.sheetAttempt })
+  assert.deepEqual(playback, [['#moments-reel', false]])
+  dispatch(timeline, reel(), 'bind:open', action)
+  assert.equal(reel(), undefined)
+  timeline.onHide()
+  await timeline.onShow()
+  const resume = boundNode(renderTimeline(), 'onResumeMemoryReel')
+  assert.equal(text(resume), '继续放映 · 2 / 2')
+  dispatch(timeline, resume)
+  assert.deepEqual(resumed(), [1, 'brisk', 'rain'])
+  dispatch(timeline, reel(), 'bind:sheetready', { attempt: timeline.data.sheetAttempt })
+  assert.equal(playback.length, 1)
+  timeline.selectComponent = () => ({ data: { index: 0, duration: 5500, ambientMode: 'vinyl' } })
+  timeline.onHide()
+  await timeline.onShow()
+  dispatch(timeline, boundNode(renderTimeline(), 'onResumeMemoryReel'))
+  assert.deepEqual(resumed(), [0, 'slow', 'vinyl'])
+  dispatch(timeline, reel(), 'bind:close')
+  assert.equal(timeline.data.reelResumeLabel, '')
 })
 
 test('月刊和合辑放映过滤封存记录，并把当前帧交给明信片', async t => {
@@ -672,7 +947,7 @@ function openTimelineFilters(page) {
 }
 
 function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveResponse = false, readPlaces,
-  readCollections, readHeatmap, resolveCover = async () => '', cloud, browseCloud, signReelFiles } = {}) {
+  readCollections, readHeatmap, readAnniversaries, getWriteRevision, resolveCover = async () => '', cloud, browseCloud, signReelFiles, invalidateUrl } = {}) {
   const session = browseCloud ? { status: 'ready', openid: 'owner', role: 'A', coupleId: 'space' }
     : { status: 'ready', openid: 'synthetic-a', role: 'A', coupleId: 'synthetic-space' }
   const couple = { id: session.coupleId, startDate: '2020-01-01',
@@ -694,6 +969,8 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
   let nextList, nextDetailRead, nextDelete, shown, editReturn, saveReturn, chooseLocation
   const scoped = query => rows.filter(row => (!query.locationKey || row.locationKey === query.locationKey) &&
     (!query.tag || row.tag === query.tag) &&
+    (!query.capsuleOnly || row.capsuleLocked || row.capsuleUnlocked) &&
+    (!query.mood || row.mood === query.mood) &&
     (query.mediaFilter !== 'image' || row.images.length || row.livePhotos?.length) &&
     (!query.year || Number(row.momentDate.slice(0, 4)) === query.year) &&
     (!query.month || Number(row.momentDate.slice(5, 7)) === query.month))
@@ -703,6 +980,7 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
     getCouple: () => couple,
     getOldestRecapYear: async () => 2024,
     getYearHeatmap: readHeatmap,
+    getAnniversaryScope: () => JSON.stringify([session.openid, session.coupleId]),
     getMomentsStats: async (year, month) => {
       const matching = scoped({ year, month })
       return { year, month, total: matching.length, countA: matching.filter(row => row.authorRole === 'A').length,
@@ -855,6 +1133,9 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
     modules.set('services/store', store)
   }
   if (signReelFiles) load('utils/cloud-url-cache').resolveCloudUrls = signReelFiles
+  if (invalidateUrl) load('utils/cloud-url-cache').invalidateCachedUrl = invalidateUrl
+  if (readAnniversaries) load('services/cloud-api').callOurs = readAnniversaries
+  if (getWriteRevision) load('services/cloud-api').getHomeWriteRevision = getWriteRevision
   function openPage(name) {
     modules.delete(name)
     load(name)
@@ -971,7 +1252,9 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
     pickMonth(value) {
       openTimelineFilters(timeline)
       const picker = boundNode(renderTimeline(), 'onPickPlaceMonth', 'bindchange')
-      return dispatch(timeline, picker, 'bindchange', { value })
+      const picked = dispatch(timeline, picker, 'bindchange', { value })
+      if (!timeline.data.filterDraft) return picked
+      return dispatch(timeline, boundNode(renderTimeline(), 'onApplyTimelineFilters'))
     },
     holdList() {
       return new Promise(resolve => {
@@ -1775,7 +2058,10 @@ async function openRound351Station(t, sourceText) {
     openTimelineFilters(timeline)
     return boundNode(renderTimeline(), handler, 'bindchange')
   }
-  const pick = (handler, value) => dispatch(timeline, datePicker(handler), 'bindchange', { value })
+  const pick = (handler, value) => {
+    dispatch(timeline, datePicker(handler), 'bindchange', { value })
+    return dispatch(timeline, boundNode(renderTimeline(), 'onApplyTimelineFilters'))
+  }
   return { ...fixture, cloud, listCalls, target, distraction, pick, datePicker }
 }
 
@@ -1900,6 +2186,7 @@ test('第225轮 地点和月份共用筛选区且独立清除月份', async () =
   const picker = boundNode(sheet, 'onPickPlaceMonth', 'bindchange')
   assert.match(text(picker), /2024 年 7 月/)
   assert.ok(boundNode(scope, 'onClearContext'))
+  dispatch(timeline, sheet, 'bind:close')
   const clearMonth = boundNode(scope, 'onClearPlaceMonth')
   const before = fixture.filters.length
   dispatch(timeline, clearMonth)
@@ -1907,6 +2194,7 @@ test('第225轮 地点和月份共用筛选区且独立清除月份', async () =
   assert.equal(timeline.data.locationKey, placeKey)
   assert.equal(timeline.data.dateMonth, 0)
   assert.equal(fixture.filters.length, before + 1)
+  openTimelineFilters(timeline)
   assert.match(text(boundNode(findByClass(renderTimeline(), 'timeline-more-filters'), 'onPickPlaceMonth', 'bindchange')), /按月筛选/)
 })
 
@@ -1943,7 +2231,9 @@ test('第227轮 地点筛选无结果时只有一个清除地点入口', async t
   const empty = findByClass(tree, 'empty-stage')
   assert.ok(empty)
   assert.equal(clearLocation(tree).length, 1)
-  assert.equal(boundNode(tree, 'onPickPlaceMonth', 'bindchange').attr.value, '2024-08')
+  openTimelineFilters(timeline)
+  assert.equal(boundNode(renderTimeline(), 'onPickPlaceMonth', 'bindchange').attr.value, '2024-08')
+  dispatch(timeline, findByClass(renderTimeline(), 'timeline-more-filters'), 'bind:close')
   const [action] = clearLocation(empty)
   assert.ok(action)
   const before = filters.length
@@ -2231,11 +2521,13 @@ test('第208轮 组合筛选零结果只保留一个月份清除入口', async t
   t.after(() => timeline.onUnload())
   rows[0].images = ['https://example.test/july.jpg']
   await fixture.enter('独立足迹')
+  openTimelineFilters(timeline)
   dispatch(timeline, boundNode(renderTimeline(), 'onTogglePhotos'))
   await tick()
   const daily = nodes(renderTimeline()).find(node => node.attr?.bindtap === 'onPickFilter' && node.attr['data-key'] === 'daily')
   assert.ok(daily)
   dispatch(timeline, daily)
+  await dispatch(timeline, boundNode(renderTimeline(), 'onApplyTimelineFilters'))
   await tick()
   const input = () => boundNode(renderTimeline(), 'onSearchInput', 'bindinput')
   dispatch(timeline, input(), 'bindinput', { value: '合成文本' })
@@ -2265,7 +2557,9 @@ test('第208轮 组合筛选零结果只保留一个月份清除入口', async t
   const [clearMonth] = emptyActions
   assert.equal(clearMonth.tag, 'wx-button')
   assert.deepEqual(tapBindings(clearMonth), [['bindtap', 'onClearPlaceMonth']])
-  assert.equal(boundNode(emptyTree, 'onPickPlaceMonth', 'bindchange').attr.value, '2024-08')
+  openTimelineFilters(timeline)
+  assert.equal(boundNode(renderTimeline(), 'onPickPlaceMonth', 'bindchange').attr.value, '2024-08')
+  dispatch(timeline, findByClass(renderTimeline(), 'timeline-more-filters'), 'bind:close')
   const scope = { locationKey: placeKey, tag: 'daily', mediaFilter: 'image', keyword: '合成文本' }
   const queryScope = ({ locationKey, tag, mediaFilter, keyword, year, month }) =>
     ({ locationKey, tag, mediaFilter, keyword, year, month })

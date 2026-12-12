@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 const { loadCloud, post } = require('./verify-map-boundaries.cjs')
 
 const pagePath = path.join(__dirname, '../miniprogram/subpages/anniversaries/anniversaries')
@@ -128,7 +129,7 @@ function mountDetail({ moments, navigateBack, getAnniversaryScope, eventChannel,
     await navigateBack()
   }
   vm.runInNewContext(detailSource, {
-    Error, exports: {}, require: id => modules[id] ?? {},
+    Error, exports: {}, require: id => id === '../../utils/curated-sheet' ? loadCuratedSheet({}) : modules[id] ?? {},
     Page: definition => { detail = definition },
     wx: {
       getStorageSync() {},
@@ -1391,7 +1392,7 @@ async function verifyBackdatedRecapToAnniversary(round459 = false) {
         return () => session.openid === openid
       } },
     'services/page-boot': { ensureCloudReady: async () => true, ensureCloudReadyState: async () => 'ready' },
-    'services/cloud-api': { async callOurs(action, payload) {
+    'services/cloud-api': { getHomeWriteRevision: () => 0, async callOurs(action, payload) {
       if (round459 && action === 'getOnThisDay') {
         const { date, historyMonthDay } = payload
         assert.equal(date, '2026-06-12')
@@ -1457,6 +1458,7 @@ async function verifyBackdatedRecapToAnniversary(round459 = false) {
       Date: Clock, Error, Page, exports, wx, getCurrentPages: () => stack,
       require: id => {
         const key = path.relative(mini, path.resolve(path.dirname(filename), id))
+        if (key === 'utils/curated-sheet') return loadCuratedSheet(wx)
         return modules[key] ?? {}
       },
       setTimeout(callback, delay) {
@@ -5084,7 +5086,7 @@ async function verifyAnniversaryEntryFocus(onlyRefreshRetry = false) {
     const tree = () => render(page.data)
     const cardId = id => nodes(tree()).find(node => isCard(node) &&
       nodes(node).some(child => child.attr?.bindtap === 'onShowDayMemories' && child.attr['data-id'] === id))?.attr.id
-    page.onLoad(query ? { focus: query } : {})
+    page.onLoad(typeof query === 'object' ? query : query ? { focus: query } : {})
     const show = async () => {
       const pending = page.onShow()
       await new Promise(resolve => setImmediate(resolve))
@@ -5136,6 +5138,24 @@ async function verifyAnniversaryEntryFocus(onlyRefreshRetry = false) {
 
   if (onlyRefreshRetry) return verifyRefreshRetry()
   const checks = [
+    ['未来纪念日按年轮日期和标题定位、高亮，首页 focus 同样适用', async () => {
+      const css = fs.readFileSync(path.join(__dirname, '../miniprogram/subpages/anniversaries/anniversaries.wxss'), 'utf8')
+      assert.match(css, /\.head__title[^}]*font-size: 50rpx/)
+      const date = '2026-02-23'
+      for (const query of [{ date, title: encodeURIComponent(target.title) }, encode({ occurrenceDate: date })]) {
+        const run = mount({ query })
+        const { pending } = await run.show()
+        run.reads[0].resolve([decoy, { ...target, date, yearly: false }])
+        await pending
+        run.flush()
+        assert.equal(run.page.data.focusedCard, target.id)
+        assert.deepEqual(run.scrolls, [{ selector: '#' + run.cardId(target.id), duration: 320 }])
+        assert.ok(nodes(run.tree()).some(node => node.attr?.class?.includes('item--focused')))
+        run.page.onHide()
+        assert.equal(run.page.data.focusedCard, '')
+        run.page.onUnload()
+      }
+    }],
     ['旧刷新按钮不能重试后续失败', verifyRefreshRetry],
     ['仅在新列表渲染后定位一次，返页和下拉不重放', async () => {
       const run = mount({ query: JSON.stringify(focus), cached: rows, added: true })
@@ -5286,7 +5306,7 @@ async function verifyUpcomingAnniversaryHistory() {
     vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, '../miniprogram/services/store.ts'), 'utf8'), {
       compilerOptions: { module: ts.ModuleKind.CommonJS },
     }).outputText, { exports: store, require: id => ({
-      './session': { coupleId: () => 'space' }, './cloud-api': api,
+      './session': { coupleId: () => 'space', getSession: () => session }, './cloud-api': api, './date': { todayKey: () => businessDay },
     })[id] ?? {} })
     let page
     const scope = () => '["owner","space"]'
@@ -5347,7 +5367,101 @@ async function verifyUpcomingAnniversaryHistory() {
   }
 }
 
+function verifyRomanticMilestone() {
+  const datePath = path.join(__dirname, '../miniprogram/services/date.ts')
+  const dateModule = { exports: {} }
+  const dateSource = ts.transpileModule(fs.readFileSync(datePath, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS },
+  }).outputText
+  vm.runInNewContext(dateSource, dateModule, { filename: datePath })
+  const { daysBetween, todayKey } = dateModule.exports
+  let now = new Date('2026-04-09T15:59:59Z')
+  let startDate = '2026-01-01'
+  const scope = '["owner","space"]'
+  const toasts = []
+  let page
+  let writes = 0
+  const unexpectedWrite = () => { writes++; throw new Error('预填不应写入数据') }
+  const modules = {
+    '../../services/store': {
+      getCouple: () => ({ startDate }), getAnniversaryScope: () => scope,
+      isAnniversaryDate: value => typeof value === 'string' && daysBetween(value, '2026-01-01') > 0,
+    },
+    './anniversary-store': { addAnniversary: unexpectedWrite, persistPendingAnniversaryAdd: unexpectedWrite },
+    '../../services/date': { daysBetween, todayKey: () => todayKey(now) },
+    '../../services/theme': { getThemeStyle: () => '' },
+    '../../services/session': { captureCoupleWriteSession: () => ({ getCurrent: () => ({}) }) },
+    '../../utils/haptics': { lightHaptic() {} },
+  }
+  const context = vm.createContext({
+    exports: {}, require: id => modules[id] ?? {}, Page: value => { page = value },
+    wx: { showToast: toast => toasts.push(toast.title), setStorageSync: unexpectedWrite },
+  })
+  vm.runInContext(source, context, { filename: `${pagePath}.ts` })
+  Object.assign(page, { scope, setData(patch) { Object.assign(this.data, patch) } })
+  page.data.loading = false
+  const relationshipDayDate = context.relationshipDayDate
+  assert.equal(relationshipDayDate(startDate, 1), startDate)
+  assert.equal(daysBetween(startDate, relationshipDayDate(startDate, 1)), 1)
+  assert.equal(relationshipDayDate(startDate, 100), '2026-04-10')
+  assert.equal(daysBetween(startDate, '2026-04-10'), 100)
+  assert.equal(relationshipDayDate('2024-01-01', 100), '2024-04-09')
+  assert.equal(daysBetween('2024-01-01', '2024-04-09'), 100)
+  assert.equal(relationshipDayDate('2024-12-31', 100), '2025-04-09')
+  assert.equal(daysBetween('2024-12-31', '2025-04-09'), 100)
+  const next = context.nextRomanticMilestone
+  assert.equal(next(startDate, relationshipDayDate(startDate, 3650), []).day, 3650)
+  assert.equal(next(startDate, relationshipDayDate(startDate, 3651), []).day, 4000)
+  assert.equal(next(startDate, relationshipDayDate(startDate, 4000), []).daysLeft, 0)
+  assert.equal(next(startDate, relationshipDayDate(startDate, 4001), []).day, 4500)
+  assert.equal(next('2026-04-20', '2026-04-09', []).daysLeft, 110)
+
+  const view = () => render(page.data)
+  const label = () => text(byClass(view(), 'romantic-milestone__label'))
+  page.renderList([])
+  assert.equal(label(), '距离在一起第 100 天还有 1 天 · 2026.04.10')
+  now = new Date('2026-04-09T16:00:00Z')
+  page.renderList([])
+  assert.equal(label(), '今天是在一起第 100 天 ✦')
+  const record = { id: 'already', title: '同一天已有活动', date: '2026-04-10', yearly: true }
+  page.renderList([record])
+  assert.equal(text(byClass(view(), 'romantic-milestone__saved')), '已收入纪念日 ✓')
+  assert.equal(button(view(), '收入纪念日'), undefined)
+  page.onAddRomanticMilestone({ currentTarget: { dataset: { date: record.date } } })
+  assert.equal(page.data.showAdd, false)
+
+  page.renderList([{ ...record, date: '2025-04-10' }])
+  tap(page, button(view(), '收入纪念日'))
+  assert.equal(page.data.showAdd, true)
+  assert.equal(page.data.milestoneDrawerOpen, true)
+  assert.equal(page.data.titleDraft, '在一起第 100 天')
+  assert.equal(page.data.dateDraft, '2026-04-10')
+  assert.equal(page.data.addDateFixed, true)
+  assert.equal(page.data.yearlyDraft, false)
+  assert.ok(nodes(view()).some(node => node.tag === 'wx-bottom-sheet' && node.attr?.title === '添加纪念日'))
+  assert.equal(button(view(), '保存').attr.bindtap, 'onSubmitAdd')
+  page.onCloseMilestoneDrawer()
+  assert.equal(page.data.showAdd, false)
+  assert.equal(page.data.titleDraft, '在一起第 100 天')
+  page.data.titleDraft = '保留现有草稿'
+  tap(page, button(view(), '收入纪念日'))
+  assert.equal(page.data.titleDraft, '保留现有草稿')
+  assert.equal(page.data.showAdd, false)
+  assert.deepEqual(toasts, ['先完成当前的纪念日草稿'])
+  assert.equal(writes, 0)
+
+  now = new Date('2026-04-10T16:00:00Z')
+  page.renderList([])
+  assert.equal(page.data.romanticMilestone.day, 200)
+  for (startDate of ['', '2026-02-30']) {
+    page.renderList([])
+    assert.equal(byClass(view(), 'romantic-milestone'), undefined)
+  }
+  console.log('PASS: 里程碑按首页口径计算，覆盖闰年、跨年、当天命中、同日去重和零写入预填')
+}
+
 async function main() {
+  verifyRomanticMilestone()
   await verifyUpcomingAnniversaryHistory()
   await verifyAnniversaryEntryFocus()
   verifyAnniversaryBrowseGroups()

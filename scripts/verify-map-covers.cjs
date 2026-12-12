@@ -5,6 +5,7 @@ const path = require('node:path')
 const test = require('node:test')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 const { loadCloud, matches, project } = require('./verify-map-boundaries.cjs')
 
 const root = path.join(__dirname, '..')
@@ -116,6 +117,7 @@ function loadTS(fileName, modules, globals = {}) {
   const exports = {}
   vm.runInNewContext(source.get(fileName), {
     ...globals, exports, require(id) {
+      if (id === '../../utils/curated-sheet') return loadCuratedSheet(globals.wx)
       assert.ok(Object.hasOwn(modules, id), `Unexpected dependency ${id} from ${fileName}`)
       return modules[id]
     },
@@ -137,7 +139,7 @@ function mount(respond, sign = tempURLs, {
   const session = {
     coupleId: () => spaceId,
     getSession: () => ({ coupleId: spaceId, status: 'ready', openid, role: 'A' }),
-    requireSession: () => ({ ...session.getSession(), couple: { id: spaceId, memberA: { openid } } }),
+    requireSession: () => ({ ...session.getSession(), couple: { id: spaceId, memberA: { openid, nickname: '同名' }, memberB: { nickname: '同名' } } }),
     captureCoupleWriteSession() {
       const captured = generation
       return { getCurrent: () => captured === generation ? session.getSession() : null }
@@ -182,7 +184,10 @@ function mount(respond, sign = tempURLs, {
       return { result: { ok: false, error: error.message } }
     }
   }
-  let cloud = { callOurs: call }
+  const date = loadTS('services/date', {}, { Date: class extends Date {
+    constructor(value = now()) { super(value) }
+  } })
+  let cloud = { callOurs: call, getHomeWriteRevision: () => 0 }
   if (useReadDedup) {
     const activePage = {}
     cloud = loadTS('services/cloud-api', {}, { wx, getCurrentPages: () => [activePage], setTimeout, clearTimeout })
@@ -193,7 +198,7 @@ function mount(respond, sign = tempURLs, {
   })
   const truncate = loadTS('utils/truncate-text', {})
   const store = loadTS('services/store', {
-    './cloud-api': cloud, './session': session, './date': {}, './upload-cleanup': {}, './media-upload': {},
+    './cloud-api': cloud, './session': session, './date': date, './upload-cleanup': {}, './media-upload': {},
     '../utils/cloud-url-cache': cloudURLCache, '../utils/truncate-text': truncate,
   }, { wx })
   const listState = loadTS('services/moments-list-state', {
@@ -207,9 +212,6 @@ function mount(respond, sign = tempURLs, {
       hooks?.start?.()
     },
   })
-  const date = loadTS('services/date', {}, { Date: class extends Date {
-    constructor(value = now()) { super(value) }
-  } })
   const tags = loadTS('utils/tags', {})
   const momentTime = loadTS('utils/moment-time', { '../services/date': date })
   const timeline = loadTS('utils/moments-timeline', {
@@ -217,7 +219,7 @@ function mount(respond, sign = tempURLs, {
     './tags': tags, './moment-time': momentTime,
   })
   const shared = {
-    '../../services/store': store, '../../services/session': session,
+    '../../services/store': store, '../../services/session': session, '../../services/cloud-api': cloud,
     '../../utils/cloud-url-cache': cloudURLCache, '../../utils/moment-time': momentTime,
     '../../utils/truncate-text': truncate,
     '../../components/footprint-map/place-labels': loadTS('components/footprint-map/place-labels', {}),
@@ -2054,6 +2056,9 @@ test('旅行护照取用本地足迹，保存、印章筛选及离页清理不�
   page.onSavePassport()
   assert.equal(page.data.passportOpen, false)
   assert.equal(page.data.passportPostcardOpen, true)
+  assert.deepEqual([page.data.passportYouName, page.data.passportThemName], ['同名', '同名'])
+  const wxml = fs.readFileSync(path.join(root, 'miniprogram/subpages/map/map.wxml'), 'utf8')
+  assert.match(wxml, /mode="passport"[^>]+you-name="{{passportYouName}}" them-name="{{passportThemName}}"[^>]+bind:previewstart="onPostcardPreviewStart" bind:previewcancel="onPostcardPreviewCancel"/)
   page.onCloseTravelPostcard()
   page.onOpenPassport()
   page.onPassportCity({ currentTarget: { dataset: { city: '上海市' } } })
@@ -2065,7 +2070,7 @@ test('旅行护照取用本地足迹，保存、印章筛选及离页清理不�
   assert.equal(page.data.passportOpen, false)
 })
 
-test('护照预览与导出画布只画九枚章，超出的城市在汇总线前标明', async () => {
+test('护照预览与导出每页最多九枚章，汇总线前标页码，余下城市可翻页查看', async () => {
   let component, exported, previewed
   const drawn = []
   const context = new Proxy({
@@ -2078,10 +2083,11 @@ test('护照预览与导出画布只画九枚章，超出的城市在汇总线�
     canvasToTempFilePath: ({ canvas, success }) => { exported = canvas; success({ tempFilePath: 'mock-passport.png' }) },
     previewImage: ({ current, success }) => { previewed = current; success() },
   }
-  loadTS('components/postcard-sheet/postcard-sheet', {
-    '../../services/theme': { getThemeId: () => '', getThemeColor: () => '#000' },
-    '../../services/date': {}, '../../utils/cloud-url-cache': {}, '../../utils/haptics': {},
-    '../../utils/truncate-text': loadTS('utils/truncate-text', {}),
+  loadTS('subpages/curated/components/postcard-sheet/postcard-sheet', {
+    '../../../../services/theme': { getThemeId: () => '', getThemeColor: () => '#000' },
+    '../../../../services/date': {}, '../../../../utils/cloud-url-cache': {}, '../../../../utils/haptics': { lightHaptic() {} },
+    '../../../../utils/truncate-text': loadTS('utils/truncate-text', {}),
+    '../../../../utils/canvas-text': loadTS('utils/canvas-text', { './truncate-text': loadTS('utils/truncate-text', {}) }),
   }, { Component: definition => { component = definition }, wx })
   const cities = Array.from({ length: 12 }, (_, index) => ({ name: `城${index + 1}`, count: 1 }))
   const view = { ...component.methods, properties: { mode: 'passport', visible: true, passportCities: cities },
@@ -2090,19 +2096,27 @@ test('护照预览与导出画布只画九枚章，超出的城市在汇总线�
   view.updateArt()
   view.refreshPreview()
   await flush()
-  const overflow = drawn.find(({ value }) => value === '+ 其余 3 座城市印记')
-  assert.ok(overflow && overflow.y > 395 && overflow.y < 416)
-  assert.equal(drawn.filter(({ value }) => /^城\d+$/.test(value)).length, 9)
-  assert.match(view.data.art.description, /\+ 其余 3 座城市印记/)
+  const assertPage = (page, expected) => {
+    const label = `第 ${page} / 2 页`
+    assert.ok(drawn.some(({ value, y }) => value === label && y > 395 && y < 416))
+    assert.deepEqual(drawn.map(({ value }) => value).filter(value => /^城\d+$/.test(value)), expected.map(city => city.name))
+    assert.ok(view.data.art.description.includes(label))
+    assert.match(view.data.art.description, /走过 12 座城 · 12 篇足迹/)
+  }
+  assertPage(1, cities.slice(0, 9))
   await view.onPreview()
   assert.equal(exported, canvas)
   assert.equal(previewed, 'mock-passport.png')
+  drawn.length = 0
+  view.onPassportPage({ currentTarget: { dataset: { step: 1 } } })
+  assertPage(2, cities.slice(9))
   view.properties.passportCities = cities.slice(0, 9)
   drawn.length = 0
   view.updateArt()
   view.paintPreview()
-  assert.ok(!drawn.some(({ value }) => value.includes('其余')))
-  assert.doesNotMatch(view.data.art.description, /其余/)
+  assert.equal(drawn.filter(({ value }) => /^城\d+$/.test(value)).length, 9)
+  assert.ok(!drawn.some(({ value }) => /其余|第 .* 页/.test(value)))
+  assert.doesNotMatch(view.data.art.description, /其余|第 .* 页/)
 })
 
 test('站点放映可读取没有首页封面的图文故事，过滤未拆封并可转为明信片', async () => {
@@ -2132,6 +2146,17 @@ test('站点放映可读取没有首页封面的图文故事，过滤未拆封�
   [['open', url('open'), '一起走过', '晴', url('voice'), 12]])
   page.onReelPostcard({ detail: { slide: page.data.reelSlides[0] } })
   assert.equal(page.data.postcardFrame.momentId, 'open')
+  const wxml = fs.readFileSync(path.join(root, 'miniprogram/subpages/map/map.wxml'), 'utf8')
+  assert.match(wxml, /wx:if="{{postcardFrame}}"[^>]+mood-label="{{postcardFrame.moodLabel}}"[^>]+bind:previewstart="onPostcardPreviewStart" bind:previewcancel="onPostcardPreviewCancel"/)
+  page.onPostcardPreviewStart()
+  page.onHide()
+  page.onPostcardPreviewCancel()
+  assert.equal(page.data.postcardFrame.momentId, 'open')
+  await page.onShow()
+  assert.equal(page.postcardPreviewing, '')
+  assert.equal(page.data.postcardFrame.momentId, 'open')
+  page.onPostcardPreviewStart()
+  page.onPostcardPreviewCancel()
   page.onHide()
   assert.equal(page.data.postcardFrame, null)
   assert.equal(page.data.reelSlides.length, 0)

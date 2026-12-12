@@ -1,0 +1,10 @@
+{
+  "navigationStyle": "custom",
+  "backgroundColor": "#F6F2EC",
+  "usingComponents": {
+    "nav-bar": "/components/nav-bar/nav-bar",
+    "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
+    "empty-state": "/components/empty-state/empty-state",
+    "ui-icon": "/components/ui-icon/ui-icon"
+  }
+}

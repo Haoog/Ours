@@ -3,7 +3,9 @@ import {
   exceedsBackupManifestLimit, listEditorDrafts, readEditorDraft, writeEditorDraft
 } from './storage.js';
 import { createSyncController, normalizeOrigin } from './sync.js';
-import { createBackup, readBackup, validDate, MAX_MEDIA, MAX_RECORDS, MAX_MANIFEST } from './backup.js';
+import {
+  createBackup, readBackup, validDate, editorMediaAccept, selectedMediaType, MAX_MEDIA, MAX_RECORDS, MAX_MANIFEST
+} from './backup.js';
 import { parseWxBackup } from './wx-import.js';
 import { prepareWxMemories } from './wx-prepare.js';
 
@@ -79,6 +81,8 @@ const dateInput = $('#memory-date');
 const textInput = $('#memory-text');
 const mediaInput = $('#media-input');
 const quickMedia = $('#quick-media');
+const homeMedia = $('#home-media');
+for (const input of [mediaInput, quickMedia, homeMedia]) input.accept = editorMediaAccept;
 const editorError = $('#editor-error');
 const backupStatus = $('#backup-status');
 const importInput = $('#import-input');
@@ -769,9 +773,15 @@ function emptyState(searching) {
   if (!searching) {
     const photo = el('button', 'button button-quiet empty-photo-picker', '选照片');
     photo.type = 'button';
-    photo.addEventListener('click', () => {
+    const openPhotoPicker = () => {
       photoPickerOpener = photo;
       quickMedia.click();
+    };
+    photo.addEventListener('click', openPhotoPicker);
+    photo.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.repeat) return;
+      event.preventDefault();
+      openPhotoPicker();
     });
     actions.append(photo);
   }
@@ -2350,29 +2360,14 @@ function renderEditorMedia() {
     container.append(box);
   });
 }
-const mediaTypes = new Map(Object.entries({
-  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp',
-  avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon', tif: 'image/tiff', tiff: 'image/tiff',
-  heic: 'image/heic', heif: 'image/heif', mp4: 'video/mp4', m4v: 'video/x-m4v', mov: 'video/quicktime',
-  webm: 'video/webm', ogv: 'video/ogg', mpg: 'video/mpeg', mpeg: 'video/mpeg', mkv: 'video/x-matroska',
-  '3gp': 'video/3gpp', '3g2': 'video/3gpp2'
-}));
-const allowedMediaTypes = new Set([...mediaTypes.values(), 'image/vnd.microsoft.icon', 'image/x-ms-bmp']);
-function selectedMediaType(file) {
-  const declared = file.type.toLowerCase();
-  if (declared === 'image/svg+xml' || /\.svgz?$/i.test(file.name)) return '';
-  if (declared) return declared;
-  const extension = /\.([a-z0-9]+)$/i.exec(file.name)?.[1];
-  return extension && mediaTypes.get(extension.toLowerCase());
-}
 function addEditorMedia(files) {
   if (draftMedia.length + files.length > MAX_ATTACHMENTS) {
     setMediaError(`每条回忆最多添加 ${MAX_ATTACHMENTS} 个照片或视频。可先移除一些，再重新选择。`);
     return false;
   }
   const items = files.map(file => ({ file, type: selectedMediaType(file) }));
-  if (items.some(({ file, type }) => !allowedMediaTypes.has(type) || !file.size || file.size > MAX_MEDIA || file.name.length > 255)) {
-    setMediaError('请选择非 SVG 的有效图片或视频，单个文件不超过 100 MB，文件名不超过 255 字。');
+  if (items.some(({ file, type }) => !type || !file.size || file.size > MAX_MEDIA || file.name.length > 255)) {
+    setMediaError('请选择支持的图片或视频格式，单个文件不超过 100 MB，文件名不超过 255 字。');
     return false;
   }
   draftMedia.push(...items.map(({ file, type }) => ({
@@ -2447,7 +2442,7 @@ function enterJournal(entry, opener) {
   location.hash = '#/app';
 }
 $('#home-write').addEventListener('click', event => enterJournal({ focusText: true }, event.currentTarget));
-$('#home-media').addEventListener('change', event => {
+homeMedia.addEventListener('change', event => {
   const files = [...event.target.files];
   event.target.value = '';
   if (files.length) enterJournal({ files }, event.currentTarget);

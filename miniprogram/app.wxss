@@ -7,6 +7,8 @@ page {
   --c-accent-rgb: 139,74,59;
   --c-deep-rgb: 110,54,41;
   --c-text-rgb: 35,31,29;
+  --c-paper: #FBF5EB;
+  --c-paper-edge: #D9CBBB;
   --c-bg:           #F6F2EC;
   --c-surface:      #FFFDFA;
   --c-surface-soft: #EDE7DE;
@@ -32,7 +34,7 @@ page {
   --r-card:  28rpx;
   --r-pill:  999rpx;
   --space-edge: 36rpx;
-  --tabbar-space: calc(124rpx + env(safe-area-inset-bottom));
+  --tabbar-space: calc(clamp(56px, 124rpx, 66px) + env(safe-area-inset-bottom));
 
   --fs-tag:   24rpx;
   --fs-body:  28rpx;
@@ -49,17 +51,17 @@ page {
 }
 
 .anim-heart-pop {
-  animation: heart-pop 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: heart-pop 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @keyframes heart-pop {
   0%, 100% { transform: scale(1); }
-  38% { transform: scale(1.26); }
-  72% { transform: scale(0.94); }
+  38% { transform: scale(1.16); }
+  72% { transform: scale(0.98); }
 }
 
 .anim-card-rise {
-  animation: card-rise 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: card-rise 280ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 @keyframes card-rise {
@@ -105,9 +107,13 @@ page {
 .tag--accent { color: var(--c-accent-deep); }
 
 .serif {
-  font-family: 'Songti SC', 'STSong', Georgia, 'PingFang SC', serif;
+  font-family: 'Songti SC', 'STSong', 'Noto Serif CJK SC', Georgia, 'PingFang SC', serif;
   font-weight: 600;
 }
+
+.display-num, .mono-num { font-variant-numeric: tabular-nums; }
+.display-num { font-family: Georgia, 'Times New Roman', serif; }
+.mono-num { font-family: 'SFMono-Regular', Menlo, Consolas, monospace; }
 
 .reel {
   padding: 0 var(--space-edge);
@@ -227,8 +233,9 @@ button.btn-action { width: auto; }
 /* 通用按压反馈 */
 .u-press {
   opacity: 0.84;
-  transform: scale(0.985);
+  transform: scale(0.978);
 }
+.u-press--photo { opacity: 1; transform: scale(0.994); }
 
 /* 二级 Tab / 筛选：清爽分段栏 */
 .seg-strip {
@@ -283,6 +290,8 @@ button.btn-action { width: auto; }
 @media (prefers-reduced-motion: reduce) {
   .anim-heart-pop, .anim-card-rise, .fade-in { animation: none; }
   .fab-sticker, .seg-sticker { transition: none; }
+  .u-press, .u-press--photo, .action-ring:active, .fab-sticker:active,
+  .seg-sticker:active, .sticker-send:active { transform: none !important; }
 }
 
 /* 弹层内发送：胶囊形主按钮 */

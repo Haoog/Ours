@@ -8,6 +8,7 @@ const path = require('node:path')
 const { test } = require('node:test')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 
 const root = path.join(__dirname, '../miniprogram')
 const template = './pages/moments/moments.wxml'
@@ -46,6 +47,7 @@ function loadTs(file, globals = {}, stubs = {}) {
   vm.runInNewContext(outputText, {
     ...globals, exports,
     require(id) {
+      if (id === '../../utils/curated-sheet') return loadCuratedSheet(globals.wx)
       if (Object.hasOwn(stubs, id)) return stubs[id]
       if (file === 'components/thumbnail-image/thumbnail-image' && id === '../../utils/cloud-url-cache') {
         return { peekCachedUrl: () => undefined, invalidateCachedUrl() {} }
@@ -114,6 +116,7 @@ function loadPage(name, wx = {}, store = {}, overrides = {}, clock = {}) {
   }, {
     '../../app': {},
     '../../services/store': store,
+    '../../services/cloud-api': { getHomeWriteRevision: () => 0 },
     '../../services/page-boot': {},
     '../../services/session': { getSession: () => null },
     '../../services/date': loadTs('services/date', clock),
@@ -282,10 +285,19 @@ test('月回顾使用真实页面数据与模板，保留封面、文字摘要�
   assert.equal(byClass(grid, 'scene__photo-placeholder').length, 0)
   assert.equal(nodes(panel).some(node => node.tag === 'wx-bottom-sheet'), false)
   const covers = byClass(panel, 'recap-cover')
-  const [cover, ...extraActiveCovers] = covers.filter(node => !node.attr.ariaHidden && !node.attr.disabled)
-  assert.equal(extraActiveCovers.length, 0)
+  const [cover, ...extraVisibleCovers] = covers.filter(node => !node.attr.ariaHidden)
+  assert.equal(extraVisibleCovers.length, 0)
   assert.equal(cover.attr['data-key'], '2026-11')
-  assert.ok(covers.filter(node => node !== cover).every(node => node.attr.ariaHidden && node.attr.disabled))
+  for (const card of covers) {
+    const [open, ...extraActions] = byClass(card, 'recap-cover__open')
+    assert.equal(extraActions.length, 0)
+    assert.equal(open.tag, 'wx-button')
+    assert.equal(open.attr.bindtap, 'onTapRecapCover')
+    assert.equal(open.attr['data-key'], card.attr['data-key'])
+    assert.equal(card.attr.ariaHidden, card !== cover)
+    assert.equal(open.attr.disabled, card !== cover)
+  }
+  assert.equal(byClass(cover, 'recap-cover__open')[0].attr.ariaLabel, '查看 2026 年 11 月全部回忆')
   expandRecapDetails(page)
   assert.equal(nodes(renderPage(page.data)).find(node => node.tag === 'wx-bottom-sheet')?.attr.visible, true)
   assert.deepEqual(byClass(cover, 'recap-cover__number').map(text), ['2'])
@@ -819,7 +831,7 @@ test('单图、拼贴和胶片都保留失败照片槽位，刷新照常替换�
 test('月回顾的 12 个月都可直接点选，切走再回来仍高亮所选月', async () => {
   const [, monthGrid] = css.match(/\.recap-months\s*\{([^}]+)\}/)
   assert.match(monthGrid, /display:\s*grid;/)
-  assert.match(monthGrid, /grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\);/)
+  assert.match(monthGrid, /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/)
   const page = timelinePage({
     getOldestRecapYear: async () => null,
     getMomentsStats: async () => ({ total: 0, countA: 0, countB: 0, placeCount: 0 }),

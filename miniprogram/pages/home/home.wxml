@@ -17,8 +17,19 @@
 <view class="page grain" style="{{themeStyle}}" wx:if="{{ready}}">
   <nav-bar><text class="home-wordmark serif">OURS</text></nav-bar>
   <view class="home-masthead">
+    <view class="home-masthead__glow" style="background-image: {{daylightGlow}}" aria-hidden="{{true}}" />
     <view class="hero hero__row">
-      <view class="hero__copy">
+      <button wx:if="{{relationshipTime}}" class="hero__copy hero__time-toggle" hover-class="u-press"
+        aria-label="在一起 {{days}} 天，{{relationshipTimeOpen ? '收起' : '展开'}}时光换算"
+        aria-expanded="{{relationshipTimeOpen}}" bindtap="onToggleRelationshipTime">
+        <text class="hero__day-label">在一起</text>
+        <view class="hero__day">
+          <text class="hero__day-num serif">{{days}}</text>
+          <text class="hero__day-unit">天</text>
+          <ui-icon name="chevron-down" color="muted" size="21" aria-hidden="{{true}}" />
+        </view>
+      </button>
+      <view wx:else class="hero__copy">
         <text class="hero__day-label">在一起</text>
         <view class="hero__day">
           <text class="hero__day-num serif">{{days}}</text>
@@ -35,6 +46,9 @@
           <image wx:if="{{themAvatar}}" src="{{themAvatar}}" mode="aspectFill" webp="{{true}}" data-src="{{themAvatar}}" binderror="onThemAvatarError" />
         </view>
       </view>
+    </view>
+    <view wx:if="{{relationshipTime && relationshipTimeOpen}}" class="hero__time-slip" aria-role="status">
+      <text class="serif">{{relationshipTime}}</text>
     </view>
     <view wx:if="{{startDate || sessionError || nextAnn.isToday}}" class="home-relationship">
       <text class="hero__since" wx:if="{{startDate}}">始于 {{mastheadDate}}</text>
@@ -60,11 +74,13 @@
           <text wx:if="{{unreadCount > 1 && !deskStamped}}" class="desk-note__signature">还有 {{unreadCount - 1}} 张未读</text>
         </view>
         <view class="desk-note__actions">
-          <text wx:if="{{deskStamped}}" class="desk-note__receipt" aria-role="status">已阅 ✓</text>
-          <button wx:else class="home-ritual-button desk-note__action" disabled="{{deskBusy}}" hover-class="u-press" bindtap="onAcceptDeskNote">收下 ✓</button>
+          <text wx:if="{{deskStamped && !deskNextFailed}}" class="desk-note__receipt" aria-role="status">已阅 ✓</text>
+          <button wx:elif="{{!deskStamped}}" class="home-ritual-button desk-note__action" disabled="{{deskBusy}}" hover-class="u-press" bindtap="onAcceptDeskNote">收下 ✓</button>
           <button class="home-ritual-button desk-note__action" hover-class="u-press" bindtap="onOpenDesk">回一张</button>
         </view>
       </view>
+      <button wx:if="{{deskNextFailed}}" class="home-ritual-button desk-note__retry" disabled="{{deskBusy}}" hover-class="u-press"
+        bindtap="onRetryNextDeskNote">已收下 ✓ · 还有来信，轻触重试</button>
     </view>
     <button wx:else class="home-ritual-button desk-note__pill" aria-label="桌边小纸条" hover-class="u-press" bindtap="onOpenDesk">
       <ui-icon name="note" color="accent" size="26" aria-hidden="{{true}}" />
@@ -84,6 +100,7 @@
     <view class="recent__heading recent__heading-top">
       <text class="recent__title serif">{{recentOrder === 'published' ? '最近发布' : '最近回忆'}}</text>
       <view class="recent__links">
+        <text wx:if="{{recent.length > 1}}" class="recent__position">{{recentPosition < 10 ? '0' : ''}}{{recentPosition}} / {{recent.length < 10 ? '0' : ''}}{{recent.length}}</text>
         <button wx:if="{{recent.length > 1 && recentScroll !== 'start'}}" class="recent__return" aria-label="回到最新记录" disabled="{{navigating || recentScroll === 'returning'}}" hover-class="u-press" bindtap="onReturnToNewestRecent">回到最新</button>
         <button class="recent__more" aria-label="全部回忆" disabled="{{navigating}}" hover-class="u-press" bindtap="onTapMoments">全部回忆<ui-icon name="chevron-right" color="accent" size="24" /></button>
       </view>
@@ -92,7 +109,7 @@
     <scroll-view wx:if="{{hasRecent}}" class="recent__scroller {{recent.length === 1 ? 'recent__scroller--single' : ''}}" scroll-x="{{recent.length > 1}}" enhanced show-scrollbar="{{false}}"
       scroll-into-view="{{recentScroll === 'returning' ? 'home-recent-start' : recentScrollTarget}}" scroll-with-animation="{{recentScroll === 'returning'}}" bindscroll="onRecentScroll" bindtouchmove="onRecentTouchMove">
       <view id="home-recent-start" class="recent__track">
-        <view class="recent-card anim-card-rise {{item.capsuleLocked ? 'recent-card--sealed' : item.cover || item.coverState || item.hasVideo ? 'recent-card--has-media' : 'recent-card--text-only'}} {{!item.cover && !item.coverState && !item.hasVideo && item.hasVoice && !item.caption ? 'recent-card--voice-only' : ''}}" wx:for="{{recent}}" wx:key="id" id="{{index === 0 ? 'home-recent-first' : 'home-recent-card-' + index}}" data-id="{{item.id}}" data-token="{{item.entryToken}}" hover-class="u-press" bindtap="onTapMoment"
+        <view class="recent-card anim-card-rise {{item.capsuleLocked ? 'recent-card--sealed' : item.cover || item.coverState || item.hasVideo ? 'recent-card--has-media' : 'recent-card--text-only'}} {{!item.cover && !item.coverState && !item.hasVideo && item.hasVoice && !item.caption ? 'recent-card--voice-only' : ''}}" wx:for="{{recent}}" wx:key="id" id="{{index === 0 ? 'home-recent-first' : 'home-recent-card-' + index}}" data-id="{{item.id}}" data-token="{{item.entryToken}}" hover-class="u-press--photo" bindtap="onTapMoment"
           aria-label="{{item.capsuleLocked ? '寄给未来的时光胶囊，还有 ' + item.capsuleDaysLeft + ' 天拆封' : '查看回忆，' + item.dateLabel + (item.isBackfill ? '，补记，所示为发生日期' : '') + '，' + item.authorLabel + '，第 ' + (index + 1) + ' 条'}}">
           <view wx:if="{{item.capsuleLocked}}" class="recent-capsule">
             <view class="capsule-seal__wax recent-capsule__wax" aria-hidden="{{true}}"><ui-icon name="envelope" color="white" size="29" /></view>
@@ -299,25 +316,49 @@
       </view>
     </view>
   </view>
-  <button wx:if="{{bound && !sessionError}}" class="home-ritual-button home-wishes" bindtap="onOpenWishes" disabled="{{navigating}}" hover-class="u-press">
-    <ui-icon name="checklist" color="accent" size="30" aria-hidden="{{true}}" />
-    <view class="home-ritual-copy"><text>未赴之约</text><text class="home-ritual-sub">{{wishProgress || '下次想一起做的小事'}}</text></view>
-    <ui-icon name="chevron-right" color="accent" size="24" aria-hidden="{{true}}" />
-  </button>
-  <postcard-sheet wx:if="{{postcardExport}}" visible="{{true}}" image-url="{{postcardExport.cover || postcardExport.coverSource}}"
+  <view wx:if="{{bound && !sessionError}}" class="home-bento home-bento--shortcuts">
+    <button class="home-ritual-button home-wishes" bindtap="onOpenWishes" disabled="{{navigating}}" hover-class="u-press">
+      <ui-icon name="checklist" color="accent" size="30" aria-hidden="{{true}}" />
+      <text class="home-bento__title serif">未赴之约</text>
+      <ui-icon name="chevron-right" color="muted" size="20" aria-hidden="{{true}}" />
+      <text class="home-ritual-sub">{{wishProgress || '下次想一起做的小事'}}</text>
+    </button>
+    <button class="home-ritual-button home-picks" bindtap="onOpenPicks" disabled="{{navigating}}" hover-class="u-press"
+      aria-label="今日签筒，{{pickedTicket.subtitle || '今晚吃什么 · 周末去哪，摇一签'}}">
+      <ui-icon name="ticket" color="accent" size="30" aria-hidden="{{true}}" />
+      <text class="home-bento__title serif">今日签筒</text>
+      <ui-icon name="chevron-right" color="muted" size="20" aria-hidden="{{true}}" />
+      <text class="home-ritual-sub">{{pickedTicket.subtitle || '今晚吃什么 · 周末去哪，摇一签'}}</text>
+    </button>
+  </view>
+  <postcard-sheet mount-attempt="{{sheetAttempt}}" bind:sheetready="onCuratedSheetReady" wx:if="{{postcardExport}}" visible="{{true}}" image-url="{{postcardExport.cover || postcardExport.coverSource}}"
     caption="{{postcardExport.caption}}" date-label="{{postcardExport.date}}" author="{{postcardExport.authorLabel}}" mood-label="{{postcardExport.moodLabel}}" location="{{postcardExport.location}}" bindclose="onClosePostcardExport" />
-  <bottom-sheet wx:if="{{bound && !sessionError}}" visible="{{deskOpen}}" title="桌边小纸条" bindclose="onCloseDesk">
+  <bottom-sheet wx:if="{{bound && !sessionError}}" visible="{{deskOpen}}" max-height="90vh" title="双人来信便签簿" bindclose="onCloseDesk">
     <view wx:if="{{deskOpen}}" class="desk-sheet" style="{{themeStyle}}">
-      <text wx:if="{{deskLoading}}" aria-role="status">正在翻找往来的纸条…</text>
-      <text wx:elif="{{!deskRows.length && !deskError}}">给 TA 留第一句话吧。</text>
-      <view wx:for="{{deskRows}}" wx:key="id" class="desk-sheet__row">
-        <text class="desk-note__signature">{{item.author}} · {{item.time}}</text>
-        <text class="desk-note__message serif">{{item.content}}</text>
+      <scroll-view class="desk-sheet__history" scroll-y="{{true}}" scroll-into-view="{{deskScrollTarget}}">
+        <text wx:if="{{deskLoading}}" aria-role="status">正在翻找往来的纸条…</text>
+        <text wx:elif="{{deskError}}" aria-role="status">{{deskError}}</text>
+        <text wx:elif="{{!deskRows.length}}">给 TA 留第一句话吧。</text>
+        <view wx:for="{{deskRows}}" wx:key="id" id="desk-{{item.id}}"
+          class="desk-sheet__row {{item.isMine ? 'desk-sheet__row--mine' : ''}} {{item.delivery === 'pending' ? 'desk-sheet__row--pending' : ''}}">
+          <text class="desk-note__message serif">{{item.content}}</text>
+          <view class="desk-sheet__signature">
+            <text class="desk-note__signature serif">{{item.author}}{{item.time ? ' · ' + item.time : ''}}</text>
+            <text wx:if="{{item.delivery === 'pending'}}" aria-role="status">投递中</text>
+            <button wx:elif="{{item.delivery === 'failed'}}" class="home-ritual-button desk-sheet__retry" data-id="{{item.id}}"
+              disabled="{{deskBusy}}" hover-class="u-press" bindtap="onRetryDeskNote" aria-label="纸条没送达，重新送出">重新送出</button>
+            <text wx:elif="{{item.readAt}}" class="desk-note__receipt">已阅 ✓</text>
+          </view>
+        </view>
+      </scroll-view>
+      <view class="desk-sheet__short-notes" aria-role="group" aria-label="快捷发送纸条">
+        <button wx:for="{{deskShortNotes}}" wx:key="*this" class="home-ritual-button desk-sheet__short-note"
+          aria-label="发送纸条：{{item}}" data-note="{{item}}" disabled="{{deskBusy || deskLoading}}"
+          hover-class="u-press" bindtap="onSendDeskShortNote">{{item}}</button>
       </view>
       <textarea class="desk-sheet__input" aria-label="写一张纸条" placeholder="想对 TA 说什么？" placeholder-class="desk-sheet__placeholder"
-        value="{{deskInput}}" maxlength="120" disabled="{{deskBusy}}" bindinput="onDeskInput" />
-      <text wx:if="{{deskError}}" aria-role="status">{{deskError}}</text>
-      <button class="home-ritual-button desk-sheet__send" disabled="{{deskBusy || !deskInput}}" hover-class="u-press" bindtap="onSendDeskNote">{{deskBusy ? '正在送纸条…' : '送给 TA'}}</button>
+        value="{{deskInput}}" maxlength="120" cursor-spacing="36" bindinput="onDeskInput" />
+      <button class="home-ritual-button desk-sheet__send" disabled="{{deskBusy || !deskInput}}" hover-class="u-press" bindtap="onSendDeskNote">送给 TA</button>
     </view>
   </bottom-sheet>
   <view wx:if="{{!nextAnn && !annLoading && !annError}}" class="ann-entry-wrap">

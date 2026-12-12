@@ -1,5 +1,5 @@
 <view class="map-frame {{themeId === 'darkroom' ? 'map-frame--darkroom' : ''}}">
   <map id="footprint-map" class="map" latitude="{{latitude}}" longitude="{{longitude}}" scale="{{overview ? overviewScale : 14}}"
-    markers="{{markers}}" show-location="{{false}}" enable-poi="{{false}}"
+    markers="{{markers}}" polyline="{{polyline}}" show-location="{{false}}" enable-poi="{{false}}"
     enable-zoom enable-scroll bindmarkertap="onMarkerTap" bindcallouttap="onCalloutTap" />
 </view>

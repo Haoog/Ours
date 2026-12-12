@@ -102,10 +102,11 @@ function scenario(disk = { storage: new Map(), files: new Set(['/image.jpg', '/v
       navigations.push(options.url)
       controls.onNavigateTo?.(options)
     },
-    async navigateBack() {
+    async navigateBack(options = {}) {
       controls.beforeNavigateBack?.()
       navigations.push('back')
-      await controls.onNavigateBack?.()
+      await controls.onNavigateBack?.(options)
+      options.success?.({ errMsg: 'navigateBack:ok' })
     },
     switchTab(options) {
       navigations.push(options.url)
@@ -145,6 +146,7 @@ function scenario(disk = { storage: new Map(), files: new Set(['/image.jpg', '/v
       accessSync(file) { assert.ok(files.has(file)) },
       readdirSync(dir) { return [...files].filter(file => file.startsWith(`${dir}/`)).map(file => path.basename(file)) },
       unlinkSync: file => files.delete(file),
+      unlink: ({ filePath }) => files.delete(filePath),
       rmdirSync(dir) { for (const file of files) if (file.startsWith(`${dir}/`)) files.delete(file) },
     }),
     cloud: {
@@ -163,6 +165,8 @@ function scenario(disk = { storage: new Map(), files: new Set(['/image.jpg', '/v
         else success({ fileID })
       },
     },
+    get getImageInfo() { return controls.getImageInfo },
+    get compressImage() { return controls.compressImage },
     getVideoInfo({ success, fail }) {
       if (controls.badVideo) fail(new Error('unreadable video'))
       else success({ width: 1280, height: 720, bitrate: 1800, fps: 30 })
@@ -219,14 +223,24 @@ function scenario(disk = { storage: new Map(), files: new Set(['/image.jpg', '/v
   const components = new Map()
   let timerId = 0
   const timers = new Set()
+  const removalTimers = new Map()
   const context = vm.createContext({
     wx, console: { warn() {} }, Date: clock, Error,
     getCurrentPages: () => controls.pages || [],
     setTimeout(callback, delay) {
       const id = ++timerId
+      if (delay === 6000) {
+        removalTimers.set(id, callback)
+        return id
+      }
       if (delay === 3000 && controls.onWishDeadline) {
         timers.add(id)
         controls.onWishDeadline(() => { if (timers.delete(id)) callback() })
+        return id
+      }
+      if (delay === 250 && controls.compressImage) {
+        timers.add(id)
+        setImmediate(() => { if (timers.delete(id)) callback() })
         return id
       }
       // The real URL cache settles through controlled SDK responses in these scenarios.
@@ -236,7 +250,7 @@ function scenario(disk = { storage: new Map(), files: new Set(['/image.jpg', '/v
       }
       return id
     },
-    clearTimeout: id => timers.delete(id), setInterval: () => 1, clearInterval() {},
+    clearTimeout(id) { timers.delete(id); removalTimers.delete(id) }, setInterval: () => 1, clearInterval() {},
   })
   const modules = new Map()
   function load(file) {
@@ -275,6 +289,15 @@ function scenario(disk = { storage: new Map(), files: new Set(['/image.jpg', '/v
   }
   return {
     calls, uploads, releases, controls, toasts, navigations, authorizations, modals, settings, mediaPicks, pageScrolls, files, storage,
+    async expirePhotoRemoval(page) {
+      const expire = removalTimers.get(page.removalTimer)
+      assert.equal(page.data.undoLabel, '已移除一张照片')
+      assert.ok(expire, '应提供 6 秒撤销窗口')
+      removalTimers.delete(page.removalTimer)
+      expire()
+      assert.equal(page.data.undoLabel, '')
+      await page.draftSaveQueue
+    },
     get session() { return session },
     readDraft: load('services/compose-draft.ts').readComposeDraft,
     waitForDraft: load('services/compose-draft.ts').waitForComposeDraftSave,
@@ -355,7 +378,7 @@ test('G2-C: recover a mood and seal a photo capsule without a fresh Polaroid mar
   assert.equal(restarted.consumeFreshPublishPolaroid('sealed-photo'), false)
 })
 
-test('G2-C: a wish photo publication refreshes a conflicting version before returning and marks the published photo', async t => {
+test('G2-C: a wish photo publication refreshes a conflicting version and keeps its receipt until manual return', async t => {
   const h = scenario()
   h.controls.verifiedDraftSession = true
   const { token } = h.prepareWishFulfillDraft({ coupleId: h.session.coupleId, wishId: 'wish-one', title: '去海边', version: 4 })
@@ -395,6 +418,14 @@ test('G2-C: a wish photo publication refreshes a conflicting version before retu
   await submitting
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(form.data.saved, true, form.data.uploadFailure)
+  assert.deepEqual(h.navigations, [])
+  assert.equal(form.data.savedPublishId, 'wish-photo')
+  const back = compiledComposeAction(form, 'onReturnAfterSave')
+  const text = node => typeof node === 'string' ? node : node.children.map(text).join('')
+  assert.match(text(renderCompose(form.data)), /终于一起做到了/)
+  assert.equal(text(back).trim(), '回到心愿清单')
+  assert.notEqual(back.attr.disabled, true)
+  await form[back.attr.bindtap]({ currentTarget: { dataset: { recovery: back.attr['data-recovery'] } } })
   assert.deepEqual(h.navigations, ['back'])
   const wishCalls = h.calls.filter(([action]) => ['fulfillWish', 'listWishes'].includes(action))
   assert.deepEqual(wishCalls.map(([action]) => action), ['fulfillWish', 'listWishes', 'fulfillWish'])
@@ -432,7 +463,9 @@ test('A6: retry uploads only the failed photo from the same saved draft', async 
   assert.equal(form.data.saved, true)
   assert.equal(harness.uploads.filter(file => file.filePath === firstPhoto).length, 1)
   assert.equal(harness.uploads.filter(file => file.filePath === secondPhoto).length, 4)
-  assert.equal(harness.calls.filter(([action]) => action === 'registerUploadIntent').length, 3)
+  const registrations = harness.calls.filter(([action]) => action === 'registerUploadIntent').map(([, payload]) => payload)
+  assert.equal(registrations.filter(payload => payload.cloudPaths).length, 1, '旧桩首批已降级')
+  assert.equal(registrations.filter(payload => payload.cloudPath).length, 3, '重试只登记尚未上传的照片')
   const committed = harness.calls.find(([action]) => action === 'addMoment')[1]
   assert.deepEqual(committed.images, [harness.uploads[0].fileID, harness.uploads.at(-1).fileID])
 })
@@ -766,13 +799,84 @@ test('T1:B1 #12 registration failure identifies the attachment and its form orde
   await form.onPickAlbum()
   h.mediaPicks.at(-1).success({ tempFiles: ['/image.jpg', '/second.jpg'].map(tempFilePath => ({ fileType: 'image', tempFilePath })) })
   let registrations = 0
-  h.controls.uploadIntent = payload => ++registrations === 2 ? { ok: false, error: 'offline' }
-    : { ok: true, data: { cloudPath: payload.cloudPath } }
+  h.controls.uploadIntent = payload => {
+    if (payload.cloudPaths) return { ok: false, error: '上传路径无效' }
+    return ++registrations === 2 ? { ok: false, error: 'offline' }
+      : { ok: true, data: { cloudPath: payload.cloudPath } }
+  }
   await form.onSubmit()
   assert.equal(form.data.uploadFailure, '第 2 张照片登记失败，请重试')
   assert.equal(h.uploads.length, 1)
   assert.equal(h.calls.some(([action]) => action === 'addMoment'), false)
 })
+
+for (const mode of ['batch', 'legacy', 'capacity', 'preview capacity', 'partial receipt']) {
+  test(`M1-B 九张照片登记回执 ${mode}`, async () => {
+    const h = scenario()
+    const photos = Array.from({ length: 9 }, (_, i) => `/photo-${i}.jpg`)
+    photos.forEach(file => h.files.add(file))
+    const form = await h.open()
+    await form.onPickAlbum()
+    h.mediaPicks.at(-1).success({ tempFiles: photos.map(tempFilePath => ({ fileType: 'image', tempFilePath })) })
+    await form.draftSaveQueue
+    const withPreviews = mode === 'batch' || mode === 'preview capacity'
+    if (withPreviews) {
+      h.controls.getImageInfo = ({ src, success }) => {
+        const width = src.startsWith('/compressed-') ? 500 : 1500
+        success({ width, height: width })
+      }
+      h.controls.compressImage = ({ src, success }) => {
+        const tempFilePath = `/compressed-${path.basename(src)}`
+        h.files.add(tempFilePath)
+        success({ tempFilePath })
+      }
+    }
+    const registered = new Set()
+    h.controls.makeCloudFileId = cloudPath => {
+      assert.ok(registered.has(cloudPath), '先确认登记，再开始上传')
+      return `cloud://fixture/${cloudPath}`
+    }
+    h.controls.uploadIntent = ({ cloudPaths, cloudPath }) => {
+      if (cloudPaths) {
+        assert.equal(h.uploads.length, 0)
+        if (mode === 'legacy') return { ok: false, error: '上传路径无效' }
+        if (mode === 'capacity' || (mode === 'preview capacity' && cloudPaths.length > 9)) {
+          return { ok: false, error: '媒体清理队列已满，请清理后重试' }
+        }
+        if (mode === 'partial receipt') return { ok: true, data: { cloudPaths: cloudPaths.slice(1) } }
+        cloudPaths.forEach(id => registered.add(id))
+        return { ok: true, data: { cloudPaths: [...cloudPaths].reverse() } }
+      }
+      assert.equal(mode, 'legacy')
+      assert.ok(cloudPath)
+      registered.add(cloudPath)
+      return { ok: true, data: { cloudPath } }
+    }
+    h.controls.cloud = (action, payload) => action === 'addMoment' ? saved(payload) : absent
+    await form.onSubmit()
+    const registrations = h.calls.filter(([action]) => action === 'registerUploadIntent').map(([, payload]) => payload)
+    const batches = registrations.filter(payload => payload.cloudPaths)
+    assert.deepEqual(batches.map(payload => payload.cloudPaths.length),
+      mode === 'preview capacity' ? [18, 9] : [withPreviews ? 18 : 9])
+    assert.ok(batches.every(payload => payload.coupleId === h.session.coupleId))
+    assert.equal(registrations.filter(payload => payload.cloudPath).length, mode === 'legacy' ? 9 : 0)
+    if (mode === 'capacity' || mode === 'partial receipt') {
+      assert.match(form.data.uploadFailure, mode === 'capacity' ? /媒体清理队列已满/ : /登记结果未确认/)
+      assert.equal(h.uploads.length, 0)
+      assert.equal(h.calls.some(([action]) => action === 'addMoment'), false)
+      assert.equal(h.readDraft().images.length, 9)
+    } else {
+      assert.equal(form.data.saved, true, form.data.uploadFailure)
+      const committed = h.calls.find(([action]) => action === 'addMoment')[1]
+      assert.equal(committed.images.length, 9)
+      assert.equal(registered.size, mode === 'batch' ? 18 : 9)
+      assert.equal(h.uploads.length, registered.size)
+      assert.equal(committed.imagePreviews?.length || 0, mode === 'batch' ? 9 : 0)
+      assert.deepEqual(committed.images, h.uploads.filter(item => !item.filePath.startsWith('/compressed-')).map(item => item.fileID))
+      assert.ok([...h.files].every(file => !file.startsWith('/compressed-')), '预览临时文件已清理')
+    }
+  })
+}
 
 test('T1:B1 #6 an unscoped legacy draft stays in place until an explicit import', async () => {
   const h = scenario()
@@ -923,6 +1027,7 @@ test('A4: published photo and video changes are restored, uploaded and retried o
   await form.onPickVideo()
   harness.mediaPicks.at(-1).success({ tempFiles: [{ fileType: 'video', tempFilePath: '/video.mp4', thumbTempFilePath: '/poster.jpg' }] })
   await form.draftSaveQueue
+  await harness.expirePhotoRemoval(form)
   const reopened = await harness.open({ id: original.id })
   assert.deepEqual([...reopened.data.images], [photos[2], photos[1]])
   assert.match(reopened.data.video, /^\/data\/ours-draft-/)
@@ -1927,7 +2032,8 @@ async function openTimelineFilters(timeline, action, dispatch) {
 
 async function pickTimelineMonth(timeline, action, dispatch, value) {
   await openTimelineFilters(timeline, action, dispatch)
-  return dispatch(timeline, action(timeline, 'onPickPlaceMonth', 'bindchange'), 'bindchange', { value })
+  await dispatch(timeline, action(timeline, 'onPickPlaceMonth', 'bindchange'), 'bindchange', { value })
+  return dispatch(timeline, action(timeline, 'onApplyTimelineFilters'))
 }
 
 async function collectionTagComposeFixture(t, extraRoutes = [], cloudOptions) {
@@ -2059,6 +2165,7 @@ test('第365轮：从主题合辑结果直接写同主题回忆', async t => {
   await openTimelineFilters(timeline, action, dispatch)
   const plainTravel = render(timeline).find(node => node.attr?.bindtap === 'onPickFilter' && node.attr['data-key'] === 'travel')
   dispatch(timeline, plainTravel)
+  await tap(timeline, 'onApplyTimelineFilters')
   await flush()
   assert.equal(entry(), undefined, '普通时间线标签筛选不出现入口')
   await tab('collections')
@@ -2103,6 +2210,7 @@ test('第365轮：从主题合辑结果直接写同主题回忆', async t => {
   await openTimelineFilters(timeline, action, dispatch)
   const picker = action(timeline, 'onPickPlaceMonth', 'bindchange')
   await dispatch(timeline, picker, 'bindchange', { value: '2024-11' })
+  await tap(timeline, 'onApplyTimelineFilters')
   const queriesBeforeCancel = listReads().length
   const aggregatesBeforeCancel = collectionReads()
   const empty = await launchWithPriorDrafts()
@@ -2183,6 +2291,7 @@ test('第365轮：从主题合辑结果直接写同主题回忆', async t => {
     if (!timeline.data.timelineFiltersOpen) tap(timeline, 'onToggleTimelineFilters')
     const filter = render(timeline).find(node => node.attr?.bindtap === 'onPickFilter' && node.attr['data-key'] === tag)
     dispatch(timeline, filter)
+    await tap(timeline, 'onApplyTimelineFilters')
     await flush()
   }
   assert.equal(timeline.data.filterTag, 'travel')
@@ -2550,6 +2659,9 @@ for (const recover of [false, true]) {
     await dispatch(form, remove, 'catchtap')
     await flush()
     await form.draftSaveQueue
+    assert.deepEqual(Array.from(form.data.images), [initial[0], initial[2]])
+    assert.deepEqual(readDraft().images, [first, removed, third])
+    await h.expirePhotoRemoval(form)
     assert.deepEqual(readDraft().images, [first, third])
     assert.equal(form.data.mediaRemaining, slotsBeforeDelete + 1)
     if (recover) {
@@ -2668,6 +2780,8 @@ test('第445轮：普通时间线的原生照片按钮切换筛选并拒绝旧�
   rows[1].momentDate = '2024-11-19'
   await pickTimelineMonth(timeline, action, dispatch, '2024-11')
   const controls = () => render(timeline).filter(node => node.attr?.bindtap === 'onTogglePhotos')
+  const apply = () => dispatch(timeline, action(timeline, 'onApplyTimelineFilters'))
+  await openTimelineFilters(timeline, action, dispatch)
   const [off] = controls()
   assert.equal(controls().length, 1)
   assert.equal(text(off), '只看照片')
@@ -2675,6 +2789,10 @@ test('第445轮：普通时间线的原生照片按钮切换筛选并拒绝旧�
   assert.ok(visible('theme-daily'))
   const before = listReads().length
   await dispatch(timeline, off)
+  assert.equal(listReads().length, before)
+  assert.ok(visible('theme-daily'))
+  await apply()
+  await openTimelineFilters(timeline, action, dispatch)
   const [on] = controls()
   assert.equal(controls().length, 1)
   assert.equal(on.attr.ariaPressed, true)
@@ -2684,6 +2802,8 @@ test('第445轮：普通时间线的原生照片按钮切换筛选并拒绝旧�
   assert.equal(controls()[0].attr.ariaPressed, true)
   await dispatch(timeline, on)
   assert.equal(controls()[0].attr.ariaPressed, false)
+  assert.equal(listReads().length, before + 1)
+  await apply()
   assert.ok(visible('theme-daily'))
   const queries = listReads().slice(before).map(([, { year, month, mediaFilter }]) => [year, month, mediaFilter ?? ''])
   assert.deepEqual(queries, [[2024, 11, 'image'], [2024, 11, '']])
@@ -2906,7 +3026,8 @@ test('round 253: a located recap draft stays editable after rejection and recove
   await profile.onShow()
   assert.equal(profile.data.profileError, '')
   const footprintEntry = one(profile, 'bindtap', 'onTapMap')
-  assert.equal(footprintEntry.attr.ariaLabel, '我们的足迹')
+  assert.equal(footprintEntry.tag, 'wx-button')
+  assert.equal(footprintEntry.attr.ariaLabel, '我们的足迹，一起走过的城与地')
   tap(profile, footprintEntry)
   assert.deepEqual(third.navigations.slice(2), ['/subpages/map/map'])
   profile.onHide()
@@ -2954,8 +3075,10 @@ test('round 253: a located recap draft stays editable after rejection and recove
   assert.ok(render(timeline).some(node => node.attr?.['data-id'] === 'other-month' && node.attr.bindtap === 'onTapScene'))
   await timeline[monthPicker.attr.bindchange]({
     detail: { value: '2024-11' },
-    currentTarget: { dataset: { pickerRevision: monthPicker.attr['data-picker-revision'] } },
+    currentTarget: { dataset: { pickerRevision: monthPicker.attr['data-picker-revision'], draftRevision: monthPicker.attr['data-draft-revision'] } },
   })
+  const apply = one(timeline, 'bindtap', 'onApplyTimelineFilters')
+  await tap(timeline, apply, { draftRevision: apply.attr['data-draft-revision'], actionRevision: apply.attr['data-action-revision'] })
   const scenes = render(timeline).filter(node => node.attr?.bindtap === 'onTapScene')
   assert.deepEqual(scenes.map(node => node.attr['data-id']), [published._id])
   assert.ok(text(scenes[0]).includes(corrected))
@@ -7972,6 +8095,8 @@ test('T1 B1 成稿确认上传失败后可预览原图并进入整理移除照�
   assert.ok(remove)
   remove()
   await page.draftSaveQueue
+  assert.deepEqual(h.readDraft().images, round350Photos)
+  await h.expirePhotoRemoval(page)
   assert.deepEqual(h.readDraft().images, [round350Photos[0], round350Photos[2]])
   assert.equal(h.readDraft().content, round254Body)
 })
@@ -8589,6 +8714,7 @@ for (const loseReply of [false, true]) test(`T3:B1 author appends a photo and ke
   const comments = [{ _id: 'existing-comment', coupleId: 'space', momentId, content: '保留原评论', authorRole: 'B', createdAt: 40 }]
   const measured = []
   const cloud = loadCloud(records, comments, {
+    usageVersion: 3, usage: { momentCount: 1, mediaItems: 1, storageBytes: 100 },
     sign: async ({ fileList }) => ({ fileList: fileList.map(fileID => ({ fileID, tempFileURL: fileID })) }),
     measureFile: url => { measured.push(url); return 17 },
   })

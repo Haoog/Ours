@@ -1,0 +1,142 @@
+<view class="lover-notes grain" style="{{themeStyle}}">
+  <nav-bar borderless="{{true}}">
+    <button class="lover-button lover-icon-button" aria-label="返回" bindtap="onBack" hover-class="u-press">
+      <ui-icon name="chevron-left" color="text" size="34" aria-hidden="{{true}}" />
+    </button>
+  </nav-bar>
+
+  <view class="lover-body">
+    <view class="lover-masthead">
+      <text class="lover-page-title serif" aria-role="heading">偏爱手账</text>
+      <text class="lover-subtitle">把彼此喜欢的小事记下来</text>
+    </view>
+    <view wx:if="{{error}}" class="lover-status" aria-role="status">
+      <text>{{error}}</text>
+      <button class="lover-button lover-retry" bindtap="retryRead" disabled="{{loading || busy}}">重试</button>
+    </view>
+    <view wx:if="{{loading && !ready}}" class="lover-loading" aria-role="status">正在翻开手账…</view>
+
+    <block wx:if="{{ready}}">
+      <view class="lover-subjects seg-strip" aria-label="选择手账人物">
+        <button wx:for="{{subjects}}" wx:key="role" class="lover-button lover-subject seg-sticker {{aboutRole === item.role ? 'is-on' : ''}}"
+          data-role="{{item.role}}" aria-pressed="{{aboutRole === item.role}}" aria-label="{{item.subjectLabel}}" bindtap="chooseSubject" hover-class="u-press">{{item.subjectLabel}}</button>
+      </view>
+
+      <view class="lover-toolbar">
+        <view class="lover-search">
+          <ui-icon name="search" color="muted" size="30" aria-hidden="{{true}}" />
+          <input class="lover-search__input" value="{{query}}" maxlength="140" aria-label="搜索偏爱" placeholder="搜标题或内容"
+            placeholder-class="lover-placeholder" confirm-type="search" bindinput="search" />
+          <button wx:if="{{query}}" class="lover-button lover-icon-button lover-clear" aria-label="清空搜索" bindtap="clearSearch" hover-class="u-press">
+            <ui-icon name="close" color="muted" size="28" aria-hidden="{{true}}" />
+          </button>
+        </view>
+        <button class="lover-button lover-primary lover-add" disabled="{{loading || busy}}" bindtap="newNote" hover-class="u-press">
+          <ui-icon name="plus" color="{{loading || busy ? 'muted' : '#FFFFFF'}}" size="30" aria-hidden="{{true}}" />
+          <text>记一条</text>
+        </button>
+      </view>
+
+      <scroll-view class="lover-index" scroll-x="{{true}}" enhanced="{{true}}" show-scrollbar="{{false}}">
+        <view class="lover-index__tabs seg-strip" aria-label="偏爱分类">
+          <button wx:for="{{tabs}}" wx:key="id" class="lover-button lover-tab seg-sticker {{category === item.id ? 'is-on' : ''}}"
+            data-id="{{item.id}}" aria-pressed="{{category === item.id}}" aria-label="{{item.label}}，{{item.count}} 条" bindtap="chooseCategory" hover-class="u-press">
+            <text>{{item.label}}</text><text class="lover-tab__count" aria-hidden="true">{{item.count}}</text>
+          </button>
+        </view>
+      </scroll-view>
+
+      <view wx:for="{{cards}}" wx:key="id" class="lover-card">
+        <view class="lover-card__binding" aria-hidden="true"><view class="lover-hole" /><view class="lover-hole" /></view>
+        <view wx:if="{{item.pinned}}" class="lover-card__pin" aria-hidden="true" />
+        <button class="lover-button lover-card__face" bindtouchstart="startCard" bindtouchmove="moveCard" bindtouchcancel="cancelCard" bindlongpress="longCopy" data-id="{{item.id}}" bindtap="openMenu" hover-class="u-press"
+          aria-label="{{item.label}}，{{item.value}}，{{item.recorder}} 记下{{item.pinned ? '，已置顶' : ''}}">
+          <text class="lover-card__label serif">{{item.label}}</text>
+          <text class="lover-card__value">{{item.value}}</text>
+          <view class="lover-card__footer"><text>{{item.categoryLabel}}</text><text>{{item.recorder}} 记下</text></view>
+        </button>
+        <text wx:if="{{copiedId === item.id}}" class="lover-copied" aria-role="status">已复制</text>
+        <button class="lover-button lover-icon-button lover-more" bindtouchstart="startCard" data-id="{{item.id}}" aria-label="{{item.label}}的更多操作" bindtap="openMenu" hover-class="u-press">···</button>
+      </view>
+
+      <view wx:if="{{!subjectTotal && !query}}" class="lover-empty">
+        <empty-state illustration="book" title="这一页等你来写" subtitle="从一个想记住的小细节开始" />
+        <view class="lover-inspirations" aria-label="填入灵感标题">
+          <button wx:for="{{inspirations}}" wx:key="label" class="lover-button lover-inspiration" data-index="{{index}}"
+            disabled="{{loading || busy}}" bindtap="useInspiration" hover-class="u-press">{{item.label}}</button>
+        </view>
+      </view>
+      <block wx:elif="{{!cards.length && keyword}}">
+        <empty-state size="compact" illustration="book" title="没找到这条偏爱" />
+        <button wx:if="{{tabs[0].count}}" class="lover-button lover-sheet-button" bindtap="chooseCategory" data-id="all">在全部分类中查看</button>
+        <button wx:else class="lover-button lover-sheet-button lover-from-search" bindtap="createFromSearch" disabled="{{loading || busy}}">＋ 给{{subjectWord}}记一条『{{keyword}}』偏爱</button>
+      </block>
+      <empty-state wx:elif="{{!cards.length}}" illustration="book" title="{{query ? '没找到这条偏爱' : '这个分类还是空的'}}"
+        action-text="{{query ? '清空搜索' : ''}}" bind:action="clearSearch" />
+    </block>
+  </view>
+
+  <bottom-sheet visible="{{!!menuId}}" title="{{menuCard ? menuCard.label : '这条偏爱'}}" bind:close="closeMenu">
+    <view class="lover-menu">
+      <text wx:if="{{!menuCard && !sheetError}}" class="lover-sheet-status" aria-role="status">这条记录已被删除。</text>
+      <text wx:if="{{sheetError}}" class="lover-sheet-status" aria-role="status">{{sheetError}}</text>
+      <button wx:if="{{conflictNeedsRead}}" class="lover-button lover-sheet-button" bindtap="retryConflict" disabled="{{loading || busy}}">刷新记录</button>
+      <block wx:elif="{{menuCard}}">
+        <text wx:if="{{conflict}}" class="lover-latest__value">{{menuCard.value}}</text>
+        <button class="lover-button lover-sheet-button" bindtap="togglePin" disabled="{{loading || busy}}">{{menuCard.pinned ? '取消置顶' : '置顶'}}</button>
+        <button class="lover-button lover-sheet-button" bindtap="editNote" disabled="{{loading || busy}}">编辑</button>
+        <button class="lover-button lover-sheet-button" bindtap="copyNote" disabled="{{loading || busy}}">复制内容</button>
+        <button class="lover-button lover-sheet-button lover-delete" bindtap="confirmDelete" disabled="{{loading || busy}}">删除</button>
+      </block>
+    </view>
+  </bottom-sheet>
+
+  <bottom-sheet visible="{{editing}}" title="{{editId ? '编辑偏爱' : '记下一条偏爱'}}" max-height="88vh" bind:close="stashEditor">
+    <button wx:if="{{restored && editing}}" class="lover-button lover-sheet-button" bindtap="closeEditor" disabled="{{busy}}">舍弃草稿</button>
+    <scroll-view class="lover-form-scroll" scroll-y="{{true}}" enhanced="{{true}}" show-scrollbar="{{false}}">
+      <view class="lover-form">
+        <text class="lover-form__label">关于谁</text>
+        <view class="lover-form__choices" aria-label="关于谁">
+          <button wx:for="{{subjects}}" wx:key="role" class="lover-button lover-choice {{form.aboutRole === item.role ? 'is-selected' : ''}}"
+            data-role="{{item.role}}" aria-pressed="{{form.aboutRole === item.role}}" aria-label="{{item.subjectLabel}}" bindtap="formSubject" disabled="{{busy || unresolvedFields}}">{{item.subjectLabel}}</button>
+        </view>
+        <text class="lover-form__label">分类</text>
+        <view class="lover-form__choices lover-form__choices--categories" aria-label="分类">
+          <button wx:for="{{categories}}" wx:key="id" class="lover-button lover-choice {{form.category === item.id ? 'is-selected' : ''}}"
+            data-id="{{item.id}}" aria-pressed="{{form.category === item.id}}" bindtap="formCategory" disabled="{{busy || unresolvedFields}}">{{item.label}}</button>
+        </view>
+        <view class="lover-form__label lover-form__label--count"><text>标题</text><text>{{labelCount}} / 24</text></view>
+        <input class="lover-field" value="{{form.label}}" maxlength="-1" cursor-spacing="36" aria-label="标题，最多 24 字" placeholder="例如 奶茶甜度" placeholder-class="lover-placeholder" disabled="{{busy || unresolvedFields}}" bindinput="labelInput" />
+        <view class="lover-form__label lover-form__label--count"><text>内容</text><text>{{valueCount}} / 140</text></view>
+        <textarea class="lover-field lover-field--value" value="{{form.value}}" maxlength="-1" cursor-spacing="36" aria-label="内容，最多 140 字" placeholder="例如 去冰，三分糖" placeholder-class="lover-placeholder" disabled="{{busy || unresolvedFields}}" bindinput="valueInput" />
+        <button class="lover-button lover-form__pin {{form.pinned ? 'is-selected' : ''}}" aria-pressed="{{form.pinned}}" bindtap="toggleFormPin" disabled="{{busy || unresolvedFields}}">
+          <text>置顶这条偏爱</text><text class="lover-toggle" aria-hidden="true" />
+        </button>
+        <text wx:if="{{sheetError}}" class="lover-sheet-status" aria-role="status">{{sheetError}}</text>
+        <view wx:if="{{conflict && latestCard}}" class="lover-latest">
+          <text class="lover-latest__label">最新记录 · {{latestCard.subjectName}} · {{latestCard.categoryLabel}}{{latestCard.pinned ? ' · 置顶' : ''}}</text>
+          <text class="lover-latest__value">{{latestCard.label}} · {{latestCard.value}}</text>
+        </view>
+        <view wx:for="{{fieldConflicts}}" wx:key="key" class="lover-latest lover-conflict" aria-label="{{item.label}}冲突">
+          <text class="lover-latest__label">{{item.label}}</text>
+          <view class="lover-form__choices">
+            <button class="lover-button lover-choice {{item.choice === 'mine' ? 'is-selected' : ''}}"
+              data-key="{{item.key}}" data-choice="mine" aria-pressed="{{item.choice === 'mine'}}"
+              bindtap="chooseConflictField" disabled="{{loading || busy || conflictNeedsRead}}">
+              <text class="lover-latest__label">我改的</text><text class="lover-latest__value">{{item.mine}}</text>
+            </button>
+            <button class="lover-button lover-choice {{item.choice === 'latest' ? 'is-selected' : ''}}"
+              data-key="{{item.key}}" data-choice="latest" aria-pressed="{{item.choice === 'latest'}}"
+              bindtap="chooseConflictField" disabled="{{loading || busy || conflictNeedsRead}}">
+              <text class="lover-latest__label">对方最新的</text><text class="lover-latest__value">{{item.latest}}</text>
+            </button>
+          </view>
+        </view>
+        <button wx:if="{{conflictNeedsRead}}" class="lover-button lover-sheet-button" bindtap="retryConflict" disabled="{{loading || busy}}">刷新记录</button>
+        <button wx:elif="{{!conflict || latestCard}}" class="lover-button lover-primary lover-sheet-button" bindtap="saveNote" disabled="{{loading || busy || unresolvedFields}}">
+          {{busy ? '正在保存…' : (conflict ? '确认保存' : '保存偏爱')}}
+        </button>
+      </view>
+    </scroll-view>
+  </bottom-sheet>
+</view>

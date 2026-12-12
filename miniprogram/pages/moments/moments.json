@@ -15,7 +15,11 @@
     "thumbnail-image": "/components/thumbnail-image/thumbnail-image",
     "ui-icon": "/components/ui-icon/ui-icon",
     "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
-    "memory-reel": "/components/memory-reel/memory-reel",
-    "postcard-sheet": "/components/postcard-sheet/postcard-sheet"
+    "memory-reel": "/subpages/curated/components/memory-reel/memory-reel",
+    "postcard-sheet": "/subpages/curated/components/postcard-sheet/postcard-sheet"
+  },
+  "componentPlaceholder": {
+    "memory-reel": "view",
+    "postcard-sheet": "view"
   }
 }

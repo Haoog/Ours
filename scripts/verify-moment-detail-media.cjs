@@ -8,6 +8,7 @@ const path = require('node:path')
 const test = require('node:test')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 
 const pagePath = path.join(__dirname, '../miniprogram/pages/moment-detail/moment-detail')
 const source = ts.transpileModule(fs.readFileSync(`${pagePath}.ts`, 'utf8'), {
@@ -64,7 +65,7 @@ function mount({
   livePhotos = live ? [{ cover: liveCover, video: liveVideo, duration: 2 }] : [],
   openerChannel, waitForMoment, staticMoment, nextMoment, listState, holdPreview = false, role = 'A',
   resolveVoice, downloadVoice, navigateBack, createVideoContext, deferAudioPause = false, audioTimeUpdates = true,
-  resolveOriginal, storage = new Map(), lightHaptic = () => {},
+  resolveOriginal, storage = new Map(), lightHaptic = () => {}, clock = { setTimeout, clearTimeout },
 } = {}) {
   let page
   const requests = []
@@ -211,8 +212,12 @@ function mount({
   }
   if (!audioSupported) delete wx.createInnerAudioContext
   vm.runInNewContext(source, {
-    require(id) { assert.ok(modules[id], `Unexpected dependency ${id}`); return modules[id] },
-    exports: {}, wx, setTimeout, clearTimeout, Page(definition) { page = definition },
+    require(id) {
+      if (id === '../../utils/curated-sheet') return loadCuratedSheet(wx)
+      assert.ok(modules[id], `Unexpected dependency ${id}`)
+      return modules[id]
+    },
+    exports: {}, wx, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, Page(definition) { page = definition },
   })
   if (openerChannel) page.getOpenerEventChannel = () => openerChannel
   page.setData = function (patch, onRender) {
@@ -277,7 +282,7 @@ const mixedMediaMoment = {
   livePhotos: [{ cover: liveCover, video: liveVideo, duration: 2 }],
   videos: [video], voices: [{ fileID: voice, duration: 3 }],
 }
-const mixedMediaClasses = ['live-gallery', 'video-wrap', 'voice-play']
+const mixedMediaClasses = ['live-gallery__item', 'video-wrap', 'voice-play']
 
 test('第231轮 混合媒体的第 3 张照片可在播放区前一键打开', async t => {
   const [render] = compileTemplates(t, `${detailFile}.wxml`)
@@ -294,7 +299,9 @@ test('第231轮 混合媒体的第 3 张照片可在播放区前一键打开', a
   const opening = page.onLoad({ id: 'a' })
   await flush()
   const pending = render(page.data)
-  assert.equal(withClass(pending, 'gallery').length, 0, '还没有签链时不展示空选片区')
+  assert.equal(withClass(pending, 'widescreen').length, 0, '未签链的照片不能预览')
+  assert.deepEqual(withClass(pending, 'gallery__loading').map(textContent), ids.map(() => '正在加载照片…'))
+  assert.equal(withClass(pending, 'gallery__counter')[0].attr.ariaLabel, '第 1 张，共 4 张')
   assert.equal(withClass(pending, 'voice-play').length, 1)
   takeURLs(...ids, liveCover, video).resolve({ [ids[1]]: second, [ids[2]]: third })
   await opening
@@ -436,6 +443,7 @@ test('第264轮 筛选时间线续页打开图文，单图重试与原图预览�
   let timeline
   const modules = new Map(Object.entries({
     'services/store': store,
+    'services/cloud-api': { getHomeWriteRevision: () => 0 },
     'services/page-boot': { ensureCloudReadyState: async () => 'ready' },
     'services/session': { getSession: () => null },
     'services/theme': { getThemeStyle: () => '', getThemeId: () => '', syncTheme() {} },
@@ -443,7 +451,7 @@ test('第264轮 筛选时间线续页打开图文，单图重试与原图预览�
   const localModules = new Set([
     timelineFile, 'services/moments-list-state', 'services/moments-feed-cache', 'services/date', 'services/format',
     'components/footprint-map/place-labels',
-    'utils/cloud-url-cache', 'utils/moments-timeline', 'utils/moment-time', 'utils/tags', 'utils/haptics',
+    'utils/cloud-url-cache', 'utils/moments-timeline', 'utils/moment-time', 'utils/tags', 'utils/haptics', 'utils/curated-sheet',
   ])
   function load(name) {
     if (modules.has(name)) return modules.get(name)
@@ -632,8 +640,19 @@ test('G2-C: locked capsules hide payload media and the first unseal is persisted
   const haptics = []
   const item = { id: 'capsule-test', content: '拆封正文', authorRole: 'A', createdAt: Date.UTC(2026, 0, 2),
     images: [], voices: [{ fileID: voice, duration: 3 }], mood: 'healing', unlockDate: '2026-02-10' }
+  const timers = new Map()
+  const clock = {
+    setTimeout(fn, delay) { const id = Symbol(); timers.set(id, { fn, delay }); return id },
+    clearTimeout(id) { timers.delete(id) },
+  }
+  const fire = (id, delay) => {
+    const task = timers.get(id)
+    assert.equal(task?.delay, delay)
+    timers.delete(id)
+    task.fn()
+  }
   const open = async patch => {
-    const fixture = mount({ staticMoment: { ...item, ...patch }, storage, lightHaptic: () => haptics.push('light') })
+    const fixture = mount({ staticMoment: { ...item, ...patch }, clock, storage, lightHaptic: () => haptics.push('light') })
     t.after(() => fixture.page.onUnload())
     await fixture.page.onLoad({ id: item.id })
     return fixture
@@ -657,8 +676,12 @@ test('G2-C: locked capsules hide payload media and the first unseal is persisted
   assert.deepEqual(interactions(ready), [])
   await dispatch(ready.page, withClass(view, 'capsule-letter--ready')[0], 'bindtap')
   assert.equal(ready.page.data.capsuleOpening, true)
-  await new Promise(resolve => setTimeout(resolve, 275))
-  assert.deepEqual(haptics, ['light', 'light'])
+  assert.equal(storage.has('ours_capsule_opened_v1'), false)
+  fire(ready.page.capsuleTimer, 420)
+  await flush()
+  assert.equal(ready.page.data.capsuleBurst, true)
+  assert.equal(storage.has('ours_capsule_opened_v1'), false)
+  assert.deepEqual(haptics, ['light'])
   view = render(ready.page.data)
   assert.match(textContent(view), /时光胶囊 · 已拆封.*拆封正文/)
   assert.equal(ready.page.data.moodLabel, '治愈')
@@ -668,6 +691,9 @@ test('G2-C: locked capsules hide payload media and the first unseal is persisted
   await dispatch(ready.page, vinyl, 'bindtap')
   ready.audios[0].started()
   assert.equal(withClass(render(ready.page.data), 'detail-vinyl--playing').length, 1)
+  fire(ready.page.capsuleBurstTimer, 640)
+  assert.equal(ready.page.data.capsuleBurst, false)
+  assert.equal(storage.get('ours_capsule_opened_v1').length, 1)
   const reopened = await open({ capsuleUnlocked: true })
   assert.equal(reopened.page.data.capsuleCover, false)
   assert.equal(storage.get('ours_capsule_opened_v1').length, 1)
@@ -1647,12 +1673,15 @@ test('#63 实况坏封面向详情报告，局部重签支持相同 URL 并忽�
   takeURLs(healthy, broken, missing, video, liveCover).resolve({ [missing]: '/ok.jpg', [liveCover]: url })
   await opening
   const old = page.data.item.livePhotos[0].cover
-  const liveTag = template.match(/<live-photo\s[^>]+>/)?.[0]
+  const liveTags = template.match(/<live-photo\s[^>]+>/g)
+  const liveTag = liveTags.find(tag => tag.includes('cover-key="{{item.livePhotos[slot.liveIndex].cover.key}}"'))
+  const single = liveTags.find(tag => tag.includes('cover-key="{{item.cover.key}}"'))
+  assert.ok(liveTag && single)
   const error = liveTag.match(/bind:covererror="(\w+)"/)[1]
   const retry = liveTag.match(/bind:coverretry="(\w+)"/)[1]
-  assert.match(liveTag, /cover-key="{{item.cover.key}}"/)
+  assert.ok(single.includes(`bind:covererror="${error}"`) && single.includes(`bind:coverretry="${retry}"`))
 
-  const componentPath = path.join(__dirname, '../miniprogram/components/live-photo/live-photo.ts')
+  const componentPath = path.join(__dirname, '../miniprogram/pages/moment-detail/components/live-photo/live-photo.ts')
   const componentSource = ts.transpileModule(fs.readFileSync(componentPath, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText
@@ -1675,7 +1704,7 @@ test('#63 实况坏封面向详情报告，局部重签支持相同 URL 并忽�
   assert.equal(component.data.coverFailed, true)
   assert.deepEqual(invalidated, [liveCover])
   assert.ok(page.data.mediaError)
-  const [renderComponent] = compileTemplates(t, 'components/live-photo/live-photo.wxml')
+  const [renderComponent] = compileTemplates(t, 'pages/moment-detail/components/live-photo/live-photo.wxml')
   const retryNode = () => withClass(renderComponent(component.data), 'live-photo__retry')[0]
   dispatch(component, retryNode(), 'catchtap')
   component.data.playing = true
@@ -2486,7 +2515,7 @@ test('第359轮 normal 详情缺少独立可见地址时不显示复制入口', 
 })
 
 test('第349轮 实况播放失败后可浏览同条其他附件，读完正文回到实况重试并返列表', async t => {
-  const [render, renderLive] = compileTemplates(t, `${detailFile}.wxml`, 'components/live-photo/live-photo.wxml')
+  const [render, renderLive] = compileTemplates(t, `${detailFile}.wxml`, 'pages/moment-detail/components/live-photo/live-photo.wxml')
   const channel = new EventEmitter()
   const back = []
   const content = Array.from({ length: 40 }, (_, index) => `合成正文第 ${index + 1} 行`).join('\n')
@@ -2549,7 +2578,10 @@ test('第349轮 实况播放失败后可浏览同条其他附件，读完正文�
 
   assert.equal(textContent(withClass(detail(), 'caption')[0]), content)
   assert.deepEqual(pageScrolls, [])
-  assert.equal(withClass(detail(), 'live-gallery')[0].attr.id, 'detail-live-gallery')
+  await dispatch(page, withClass(detail(), 'gallery__dot-control')[1], 'bindtap')
+  const gallery = withClass(detail(), 'gallery__swiper')[0]
+  assert.equal(gallery.attr.current, 1)
+  assert.equal(withClass(gallery, 'live-gallery__item')[0].attr.id, 'detail-photo-2')
   assert.deepEqual(liveReads, [liveVideo])
 
   await mounted.tap()
@@ -2569,7 +2601,7 @@ test('第349轮 实况播放失败后可浏览同条其他附件，读完正文�
 })
 
 test('T3 O8/V2 四类摘要定位，六向切换的合成回调结束后仅一个播放器活跃', async t => {
-  const [render, renderLive] = compileTemplates(t, `${detailFile}.wxml`, 'components/live-photo/live-photo.wxml')
+  const [render, renderLive] = compileTemplates(t, `${detailFile}.wxml`, 'pages/moment-detail/components/live-photo/live-photo.wxml')
   const image = 'https://media.test/t3-photo.jpg'
   const cover = 'https://media.test/t3-cover.jpg'
   const regular = 'https://media.test/t3-video.mp4'
@@ -2597,7 +2629,8 @@ test('T3 O8/V2 四类摘要定位，六向切换的合成回调结束后仅一�
   const ordered = nodes(tree())
   const position = id => ordered.findIndex(node => node.attr?.id === id)
   const caption = position('detail-caption')
-  const ids = ['detail-photo-gallery', 'detail-live-gallery', 'detail-video-player', 'detail-voice-player']
+  const ids = ['detail-photo-gallery', 'detail-photo-2', 'detail-video-player', 'detail-voice-player']
+  assert.equal(withClass(ordered[position('detail-photo-gallery')], 'live-gallery__item')[0].attr.id, 'detail-photo-2')
   assert.ok(caption >= 0)
   for (const id of ids) assert.ok(position(id) >= 0 && position(id) < caption, id)
   assert.equal(withClass(tree(), 'detail-media-summary__button').length, 0)
@@ -2673,13 +2706,15 @@ test('第422轮 三张照片部分缺签时仍可在照片编号和正文间往�
     const choices = entries.find(node => node.attr?.id === 'detail-photo-gallery')
     const jumps = entries.filter(node => ['caption', 'photos'].includes(node.attr?.['data-destination']))
     assert.equal(textContent(entries.find(node => node.attr?.id === 'detail-caption')), content)
-    assert.equal(Boolean(choices), Boolean(signed))
+    assert.equal(withClass(choices, 'widescreen').length, signed)
+    assert.deepEqual(withClass(choices, 'gallery__loading').map(textContent), Array(3 - signed).fill('照片暂不可用'))
+    assert.equal(withClass(choices, 'gallery__dot-control').length, 3)
     for (const jump of jumps) await dispatch(page, jump, 'bindtap')
     const scrolls = pageScrolls.map(({ selector }) => selector)
     t.diagnostic(`可用照片 ${signed}/3，往返入口 ${jumps.length} 个，定位 ${JSON.stringify(scrolls)}`)
     assert.deepEqual(scrolls, [])
     assert.equal(withClass(tree, 'media-retry').length, 1)
-    if (choices) {
+    if (signed) {
       const third = withClass(choices, 'widescreen').find(node => node.attr['data-photo-position'] === 3)
       await dispatch(page, third, 'bindtap')
       assert.equal(previews[0]?.current, urls[images[2]])
@@ -3736,11 +3771,11 @@ function failedCoverControl(page, signed, t) {
 }
 
 function mountLiveCover(t, cover, triggerEvent, { render, video = '', resolveCloudUrl, createVideoContext } = {}) {
-  const componentPath = path.join(__dirname, '../miniprogram/components/live-photo/live-photo')
+  const componentPath = path.join(__dirname, '../miniprogram/pages/moment-detail/components/live-photo/live-photo')
   const componentSource = ts.transpileModule(fs.readFileSync(`${componentPath}.ts`, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText
-  const renderComponent = render ?? compileTemplates(t, 'components/live-photo/live-photo.wxml')[0]
+  const renderComponent = render ?? compileTemplates(t, 'pages/moment-detail/components/live-photo/live-photo.wxml')[0]
   let definition, retrying
   vm.runInNewContext(componentSource, {
     exports: {}, setTimeout, clearTimeout, wx: { showToast() {}, createVideoContext },

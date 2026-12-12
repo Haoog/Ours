@@ -5,12 +5,21 @@ const HEADER_SIZE = 16;
 const MAX_MANIFEST = 8 * 1024 * 1024;
 const MAX_MEDIA = 100 * 1024 * 1024;
 const MAX_RECORDS = 10000;
-const SAFE_MEDIA_TYPES = new Set([
-  'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif',
-  'image/heic', 'image/heif', 'image/bmp',
-  'video/mp4', 'video/quicktime', 'video/webm', 'video/3gpp', 'video/x-m4v',
-]);
+const MEDIA_TYPES_BY_EXTENSION = new Map(Object.entries({
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif',
+  avif: 'image/avif', heic: 'image/heic', heif: 'image/heif', bmp: 'image/bmp',
+  mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', '3gp': 'video/3gpp', m4v: 'video/x-m4v',
+}));
+const SAFE_MEDIA_TYPES = new Set(MEDIA_TYPES_BY_EXTENSION.values());
+export const editorMediaAccept = [...MEDIA_TYPES_BY_EXTENSION.keys()].map(extension => `.${extension}`).join(',');
 export function isSafeMediaType(type) { return SAFE_MEDIA_TYPES.has(type); }
+export function normalizeMediaType(type) { return type === 'image/x-ms-bmp' ? 'image/bmp' : type; }
+export function selectedMediaType(file) {
+  const extension = /\.([a-z0-9]+)$/i.exec(file.name)?.[1].toLowerCase();
+  if (extension === 'svg' || extension === 'svgz') return '';
+  const type = normalizeMediaType(file.type.toLowerCase()) || MEDIA_TYPES_BY_EXTENSION.get(extension);
+  return isSafeMediaType(type) ? type : '';
+}
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
@@ -44,7 +53,7 @@ export { validDate, MAX_MEDIA, MAX_RECORDS, MAX_MANIFEST };
 export function backupManifestUpperBound(memories) {
   const records = memories.map(memory => ({
     id: memory.id, date: memory.date, text: memory.text, createdAt: memory.createdAt, updatedAt: memory.updatedAt,
-    media: memory.media.map(item => ({ id: item.id, name: item.name, type: item.type, size: item.blob.size, crc32: 4294967295 })),
+    media: memory.media.map(item => ({ id: item.id, name: item.name, type: normalizeMediaType(item.type), size: item.blob.size, crc32: 4294967295 })),
   }));
   return encoder.encode(JSON.stringify({ format: 'ours-web-backup', version: 1, exportedAt: '2000-01-01T00:00:00.000Z', memories: records })).byteLength;
 }
@@ -57,7 +66,7 @@ export async function createBackup(memories) {
     const media = [];
     for (const item of memory.media) {
       parts.push(item.blob);
-      media.push({ id: item.id, name: item.name, type: item.type, size: item.blob.size, crc32: await crcBlob(item.blob) });
+      media.push({ id: item.id, name: item.name, type: normalizeMediaType(item.type), size: item.blob.size, crc32: await crcBlob(item.blob) });
     }
     records.push({ id: memory.id, date: memory.date, text: memory.text, createdAt: memory.createdAt, updatedAt: memory.updatedAt, media });
   }
@@ -95,12 +104,13 @@ export async function readBackup(file) {
     const mediaIds = new Set();
     const media = [];
     for (const item of record.media) {
-      if (!item || !idOk(item.id) || mediaIds.has(item.id) || typeof item.name !== 'string' || item.name.length > 255 || !isSafeMediaType(item.type) || !Number.isSafeInteger(item.size) || item.size < 1 || item.size > MAX_MEDIA || !Number.isInteger(item.crc32) || item.crc32 < 0 || item.crc32 > 0xffffffff || offset + item.size > file.size) fail('媒体信息无效或文件不完整。');
+      const type = normalizeMediaType(item?.type);
+      if (!item || !idOk(item.id) || mediaIds.has(item.id) || typeof item.name !== 'string' || item.name.length > 255 || !isSafeMediaType(type) || !Number.isSafeInteger(item.size) || item.size < 1 || item.size > MAX_MEDIA || !Number.isInteger(item.crc32) || item.crc32 < 0 || item.crc32 > 0xffffffff || offset + item.size > file.size) fail('媒体信息无效或文件不完整。');
       mediaIds.add(item.id);
-      const blob = file.slice(offset, offset + item.size, item.type);
+      const blob = file.slice(offset, offset + item.size, type);
       offset += item.size;
       if (await crcBlob(blob) !== item.crc32) fail('媒体校验失败，请换用完整的备份。');
-      media.push({ id: item.id, name: item.name, type: item.type, blob });
+      media.push({ id: item.id, name: item.name, type, blob });
     }
     if (!record.text.trim() && !media.length) fail('备份包含没有内容的回忆。');
     records.push({ id: record.id, date: record.date, text: record.text, createdAt: record.createdAt, updatedAt: record.updatedAt, media });

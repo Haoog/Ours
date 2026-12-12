@@ -22,9 +22,9 @@ const emptyDayPage = ({ date }) => ({ ok: true, data: { date, timelineVersion: 0
 
 function setup(rows, {
   legacy = false, legacyPreview = false, beforeSearch, beforeList, transport, sign, memberB,
-  failRead, comments = [], likes = [], mergeReads = false, now,
+  failRead, comments = [], likes = [], mergeReads = false, now, cloudOptions,
 } = {}) {
-  const cloud = loadCloud(rows, comments, { sign, memberB, failRead, likes })
+  const cloud = loadCloud(rows, comments, { sign, memberB, failRead, likes, ...cloudOptions })
   const calls = []
   const listCalls = []
   const toasts = []
@@ -153,6 +153,47 @@ function setup(rows, {
     },
   }
 }
+
+test('同版回忆、合辑和足迹跨北京时间午夜重新读取并显示拆封胶囊', async () => {
+  const yesterday = '2026-11-20'
+  const today = '2026-11-21'
+  let time = Date.parse('2026-11-20T15:59:59.500Z')
+  const now = () => time
+  const id = 'midnight-capsule'
+  const requests = []
+  const run = setup([makePost(id, { unlockDate: today, content: '午夜拆封的原文' })], {
+    now, cloudOptions: { hasCapsules: true, now },
+    transport: (action, payload) => { requests.push({ action, ...structuredClone(payload) }) },
+  })
+  const { page, listMapPlaces } = run
+  const readMap = () => listMapPlaces({ deferCoverUrls: true })
+  await page.onShow()
+  const collections = await page.readCollections(page.currentLikeOwner(), false)
+  const map = await readMap()
+  assert.equal(page.timelineCachedDate, yesterday)
+  assert.equal(page.rawMoments.find(row => row.id === id).capsuleLocked, true)
+  assert.equal(collections.places.length, 0)
+  assert.equal(map.places.length, 0)
+  assert.equal(map.cachedDate, yesterday)
+  assert.strictEqual(await page.readCollections(page.currentLikeOwner(), false), collections)
+  assert.strictEqual(await readMap(), map)
+
+  time += 1_000
+  await page.refresh(true, false, 0, true)
+  const openCollections = await page.readCollections(page.currentLikeOwner(), false)
+  const openMap = await readMap()
+  assert.equal(page.timelineCachedDate, today)
+  assert.equal(page.rawMoments.find(row => row.id === id).content, '午夜拆封的原文')
+  assert.ok(openCollections.places.some(place => place.coverId === id))
+  assert.ok(openMap.places.some(place => place.latestMomentId === id))
+  assert.equal(openMap.cachedDate, today)
+  for (const action of ['listMoments', 'listMomentCollections', 'listMapPlaces']) {
+    const input = requests.findLast(call => call.action === action)
+    assert.equal(input.expectedTimelineVersion, 0, action)
+    assert.equal(input.expectedDate, yesterday, action)
+  }
+  page.onUnload()
+})
 
 const checkinMarker = { kind: 'system', systemKind: 'checkin' }
 const asMoment = ({ _id, ...row }) => ({ id: _id, ...row })
@@ -2526,8 +2567,20 @@ test('#152 实际 WXML 照片入口叠加年月、同名地点、标签和关键
   const { page, wx, calls, listCalls, cloudActions, openDetail, openHome, navigation, prefetch, listState } =
     setup(rows, { memberB: { openid: 'partner' } })
   const rendered = (data, match) => findRenderedNode(renderTimeline(data), match)
-  const toggle = () => rendered(page.data, attr => hasClass(attr, 'photo-filter'))
+  page.setData({ timelineFiltersOpen: false })
+  const toggle = () => {
+    openTimelineFilters(renderTimeline, page)
+    return rendered(page.data, attr => hasClass(attr, 'photo-filter'))
+  }
   const requestCount = () => calls.length + listCalls.length
+  const applyPhotoToggle = async () => {
+    const before = requestCount()
+    await tapRendered(page, toggle())
+    assert.equal(requestCount(), before, '只看照片尚未提交')
+    assert.equal(page.data.filterDraftChanged, true)
+    await tapRendered(page, timelineControl(renderTimeline, page, 'onApplyTimelineFilters'))
+    assert.equal(page.data.timelineFiltersOpen, false)
+  }
   const once = async action => {
     const before = requestCount()
     await action()
@@ -2540,16 +2593,18 @@ test('#152 实际 WXML 照片入口叠加年月、同名地点、标签和关键
   assert.equal(rendered({ ...page.data, viewMode: 'map' }, attr => hasClass(attr, 'photo-filter')), undefined)
   assert.equal(rendered({ ...page.data, bootState: 'offline' }, attr => hasClass(attr, 'photo-filter')), undefined)
 
+  await tapRendered(page, timelineControl(renderTimeline, page, 'onToggleTimelineFilters'))
   const scope = { locationKey: '30,121', year: 2024, month: 10, tag: 'travel', keyword: '周末 [a]' }
   page.setData({ locationKey: scope.locationKey, dateYear: scope.year, dateMonth: scope.month, filterTag: scope.tag })
   await submit(page, scope.keyword)
   page.onSearchInput({ detail: { value: '未提交的草稿' } })
-  await once(() => tapRendered(page, toggle()))
+  await once(applyPhotoToggle)
   const photoScope = { ...scope, mediaFilter: 'image' }
   const searchListProjection = true
   assert.deepEqual(calls.at(-1), { ...photoScope, coupleId: 'space', cursor: null, skip: 0, limit: 20, searchListProjection })
   assert.equal(toggle().attr.ariaPressed, true)
   assert.ok(hasClass(toggle().attr, 'is-on'))
+  await tapRendered(page, timelineControl(renderTimeline, page, 'onToggleTimelineFilters'))
   assert.equal(page.data.hasActiveFilters, true)
   assert.equal(page.data.draftKeyword, '未提交的草稿')
   assert.equal(page.data.total, 21)
@@ -2562,7 +2617,7 @@ test('#152 实际 WXML 照片入口叠加年月、同名地点、标签和关键
   await once(() => page.onReachBottom())
   assert.deepEqual(calls.at(-1), {
     ...photoScope, coupleId: 'space', cursor: { id: '02', momentDate: '2024-10-12', createdAt: timestamp }, skip: 20, limit: 20,
-    expectedTimelineVersion: 0, includeTotal: false, searchListProjection,
+    expectedTimelineVersion: 0, expectedDate: page.timelineCachedDate, includeTotal: false, searchListProjection,
   })
   assert.deepEqual(ids(page), [...photos].reverse().map(row => row._id))
   assert.equal(page.data.hasMore, false)
@@ -2588,14 +2643,14 @@ test('#152 实际 WXML 照片入口叠加年月、同名地点、标签和关键
   assert.equal(requestCount(), beforeReturn)
   assert.equal(toggle().attr.ariaPressed, true)
 
-  await once(() => tapRendered(page, toggle()))
+  await once(applyPhotoToggle)
   assert.deepEqual(calls.at(-1), { ...scope, coupleId: 'space', cursor: null, skip: 0, limit: 20, searchListProjection })
   assert.equal(toggle().attr.ariaPressed, false)
   assert.equal(page.data.draftKeyword, '未提交的草稿')
   assert.equal(page.data.total, 24)
   assert.ok(ids(page).includes('video'))
 
-  await once(() => tapRendered(page, toggle()))
+  await once(applyPhotoToggle)
   await submit(page, '没有这条回忆')
   assert.equal(page.data.empty, true)
   await once(() => tapRendered(page, rendered(page.data, attr => hasClass(attr, 'empty-stage__clear-filters'))))
@@ -2608,7 +2663,7 @@ test('#152 实际 WXML 照片入口叠加年月、同名地点、标签和关键
   // The home/compose prefetch key has no media field. A warm unfiltered page must not satisfy photo-only.
   prefetch({ cursor: null })
   await tick()
-  await once(() => tapRendered(page, toggle()))
+  await once(applyPhotoToggle)
   assert.deepEqual(listCalls.at(-1), { mediaFilter: 'image', coupleId: 'space', cursor: null, skip: 0, limit: 20 })
   assert.equal(page.data.total, 26)
   assert.equal(ids(page)[0], 'other-month')
@@ -2630,8 +2685,9 @@ test('#152 实际 WXML 照片入口叠加年月、同名地点、标签和关键
   assert.equal(page.data.hasActiveFilters, false)
   assert.deepEqual(listCalls.at(-1), { coupleId: 'space', cursor: null, skip: 0, limit: 20, timelineListProjection: true })
 
-  await once(() => tapRendered(page, toggle()))
+  await once(applyPhotoToggle)
   const beforeViewChange = requestCount()
+  openTimelineFilters(renderTimeline, page)
   const control = handler => rendered(page.data, attr => attr.bindtap === handler)
   const apply = control('onApplyTimelineFilters')
   assert.equal(apply.children.join(''), '查看回忆')
@@ -6258,8 +6314,17 @@ test('第166轮 500 条时间线中 24 次触底复用已加载 ID', async t => 
   assert.deepEqual([Array.from(emptyPlaceChoices), placeSearchOriginal, collectionFeature, collectionCoverVersion], [[], '', null, 0])
   assert.equal(hasCollectionsSnapshot, false, '分页不应加载合辑快照')
   assert.deepEqual([recapSameDayRetryWithPreview, recapSameDayNeedsStats], [false, false], '分页不应启动月回顾局部恢复')
+  const { openingAnnualZine, sheetAttempt, vinylLoadingId, timelineMoodDetails,
+    filterDraft, filterDraftRevision, filterDraftCount, filterDraftChanged, reelResumeLabel, ...historicalTimelineData } = timelineData
+  assert.deepEqual([filterDraft, filterDraftRevision, filterDraftCount, filterDraftChanged], [null, 0, 0, false],
+    '普通分页不创建筛选草稿、不变更版本或条件计数')
+  assert.ok(Array.isArray(timelineMoodDetails) || Object.keys(timelineMoodDetails).length > 0, '分页保留心情筛选详情')
+  assert.equal(vinylLoadingId, '', '分页不启动语音加载')
+  assert.equal(openingAnnualZine, false, '分页不锁定年度特刊入口')
+  assert.equal(sheetAttempt, 0, '分页不发起跨分包浮层挂载')
+  assert.equal(reelResumeLabel, '', '普通时间线分页不展示放映续播提示')
   const snapshots = { patches: patchHash.digest('hex'), data: createHash('sha256')
-    .update(serializeWithoutEditorial(timelineData)).digest('hex'), rendered: digest(rendered) }
+    .update(serializeWithoutEditorial(historicalTimelineData)).digest('hex'), rendered: digest(rendered) }
   t.diagnostic(JSON.stringify({ ...metrics, snapshots }))
   const expected = posts.map(post => post._id).reverse()
   assert.deepEqual(ids(page), expected)

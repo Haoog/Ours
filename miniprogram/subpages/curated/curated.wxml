@@ -13,6 +13,13 @@ module.exports.hasPhotos = function(items) {
   for (var i = 0; i < items.length; i++) if (items[i].hasPhoto && !items[i].unavailable) return true;
   return false;
 };
+module.exports.hasFilmPhotos = function(items) {
+  var count = 0;
+  for (var i = 0; i < items.length; i++) {
+    if (items[i].hasPhoto && !items[i].unavailable && !items[i].capsuleLocked && ++count === 2) return true;
+  }
+  return false;
+};
 </wxs>
 <view class="sheet grain" style="{{themeStyle}}">
   <view wx:if="{{error}}" class="notice">{{error}}<button class="link" bindtap="refresh" hover-class="u-press" disabled="{{busy}}">重新读取</button></view>
@@ -39,7 +46,7 @@ module.exports.hasPhotos = function(items) {
         <button class="btn-action" disabled="{{busy || !canCreate}}" bindtap="create" hover-class="u-press"><ui-icon name="plus" size="26" color="{{busy || !canCreate ? 'muted' : 'white'}}" />{{addingFromDetail ? '新建并收录' : '新建'}}</button>
       </view>
       <button class="book card-soft" wx:for="{{books}}" wx:key="id" data-id="{{item.id}}" bindtap="enter" hover-class="u-press" disabled="{{busy}}">
-        <collection-cover wx:if="{{item.coverId && item.coverHasPhoto !== false}}" class="book-cover" source-id="{{item.coverId}}" photo="{{true}}" compact="{{true}}" hide-excerpt="{{true}}" version="{{item.version || 0}}" />
+        <collection-cover wx:if="{{item.coverId && item.coverHasPhoto !== false}}" class="book-cover" source-id="{{item.coverId}}" photo="{{true}}" compact="{{true}}" hide-excerpt="{{true}}" version="{{item.version || 0}}" refresh-key="{{coverRefreshKeys[item.coverId] || 0}}" />
         <view wx:else class="book-mark"><ui-icon name="book" color="accent" /></view>
         <view class="book-copy"><text class="book-name serif">{{item.title}}</text><text class="meta">{{item.count}} 条回忆</text></view>
         <ui-icon name="chevron-right" size="28" color="muted" />
@@ -61,7 +68,11 @@ module.exports.hasPhotos = function(items) {
         </view>
       </view>
       <view wx:if="{{!picking && !organizing && selection.hasPhotos(book.items)}}" class="reader-reel-actions">
-        <button class="pill reader-reel" hover-class="u-press" disabled="{{busy || reelLoading}}" bindtap="openReel">{{reelLoading ? '正在准备照片…' : '▶ 放映这本合辑'}}</button>
+        <button wx:if="{{selection.hasFilmPhotos(book.items)}}" class="pill reader-film" hover-class="u-press"
+          disabled="{{busy || filmLoading || reelLoading}}" bindtap="openFilm">{{filmLoading ? '正在准备冲印…' : '暗房冲印'}}</button>
+        <button class="pill reader-reel" hover-class="u-press" disabled="{{busy || reelLoading || filmLoading}}" bindtap="openReel">{{reelLoading ? '正在准备照片…' : '▶ 放映这本合辑'}}</button>
+        <button wx:if="{{filmError}}" class="reader-film-error" bindtap="openFilm" hover-class="u-press"
+          disabled="{{busy || filmLoading || reelLoading}}">{{filmError}}</button>
       </view>
       <view wx:if="{{picking && (hasCandidates || query)}}" class="form candidate-search">
         <input type="text" cursor-spacing="24" confirm-type="search" aria-label="筛选已加载的回忆" placeholder="搜正文、日期或地点" placeholder-class="u-placeholder" value="{{query}}" bindinput="inputQuery" />
@@ -72,7 +83,7 @@ module.exports.hasPhotos = function(items) {
         class="btn-action reader-start" hover-class="u-press" disabled="{{busy}}"
         data-id="{{selection.firstAvailable(book.items)}}" bindtap="open"><ui-icon name="book" size="26" color="{{busy ? 'muted' : 'accent'}}" />从第 1 页翻阅</button>
       <view class="entry card-soft" wx:for="{{picking ? visibleRows : book.items}}" wx:key="id" data-id="{{item.id}}" aria-role="{{!picking && !organizing && !item.unavailable ? 'button' : ''}}" bindtap="open" hover-class="{{!picking && !organizing && !item.unavailable && !refreshingBook ? 'u-press' : 'none'}}">
-        <collection-cover wx:if="{{item.hasPhoto && !item.unavailable}}" class="entry-photo" lead="{{true}}" source-id="{{item.id}}" photo="{{true}}" hide-excerpt="{{true}}" version="{{book.version}}" />
+        <collection-cover wx:if="{{item.hasPhoto && !item.unavailable}}" class="entry-photo" lead="{{true}}" source-id="{{item.id}}" photo="{{true}}" hide-excerpt="{{true}}" version="{{book.version}}" refresh-key="{{coverRefreshKeys[item.id] || 0}}" />
         <view class="entry-copy">
           <view class="entry-text">
             <text wx:if="{{!picking}}" class="entry-page serif">第 {{index + 1}} 页</text>
@@ -97,8 +108,16 @@ module.exports.hasPhotos = function(items) {
       <button wx:if="{{picking && cursor}}" class="link more-memories" bindtap="more" hover-class="u-press" disabled="{{busy}}">更早的回忆</button>
     </block>
   </block>
-  <memory-reel wx:if="{{reelSlides.length}}" visible="{{true}}" title="{{book.title}}" slides="{{reelSlides}}"
+  <button wx:if="{{bookmark && bookmark.source === book.id && !organizing && !picking && !postcardFrame && !reelSlides.length}}" bindtap="resumeReel"
+    disabled="{{reelLoading || busy || filmLoading}}" hover-class="u-press"
+    style="position:fixed;z-index:8;bottom:calc(28rpx + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:auto;min-height:44px;line-height:44px;padding:0 30rpx;border-radius:44px;white-space:nowrap;font-size:26rpx;background:var(--c-paper);color:var(--c-accent-deep);box-shadow:var(--c-shadow)">继续放映 · {{bookmark.index + 1}} / {{bookmark.total}}</button>
+  <memory-reel id="story-reel" mount-attempt="{{reelStart ? reelStart.index + 1 : 0}}" bind:sheetready="onReelReady"
+    initial-index="{{reelStart.index || 0}}" initial-pace="{{reelStart.pace || 'slow'}}" initial-ambient="{{reelStart.ambient || 'off'}}" wx:if="{{reelSlides.length}}" visible="{{true}}" title="{{book.title}}" slides="{{reelSlides}}"
     bind:close="closeMedia" bind:open="openReelMoment" bind:postcard="openReelPostcard" />
-  <postcard-sheet wx:if="{{postcardFrame}}" visible="{{true}}" image-url="{{postcardFrame.src}}" caption="{{postcardFrame.excerpt}}"
-    date-label="{{postcardFrame.dateLabel}}" location="{{postcardFrame.location}}" bind:close="closeMedia" />
+  <postcard-sheet wx:if="{{postcardFrame}}" visible="{{true}}" mode="moment" edition-label="合辑 · {{book.title}}" image-url="{{postcardFrame.fileID || postcardFrame.src}}" caption="{{postcardFrame.excerpt}}"
+    date-label="{{postcardFrame.dateLabel}}" location="{{postcardFrame.location}}" mood-label="{{postcardFrame.moodLabel}}"
+    bind:close="closeReelCard" bind:previewstart="onPostcardPreviewStart" bind:previewcancel="onPostcardPreviewCancel" />
+  <film-strip-sheet wx:if="{{filmDraft}}" visible="{{true}}" photos="{{filmDraft.photos}}" title="{{filmDraft.title}}"
+    date-label="{{filmDraft.dateLabel}}" location="{{filmDraft.location}}" author-line="{{filmDraft.authorLine}}"
+    data-film-attempt="{{filmAttempt}}" bind:ready="onFilmReady" bind:close="onFilmClose" />
 </view>

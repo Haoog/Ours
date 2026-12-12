@@ -1,0 +1,68 @@
+<wxs module="scrub">
+function start(e, owner) {
+  var state = owner.getState()
+  state.axis = 0
+  if (e.touches.length !== 1 || !e.currentTarget.dataset.enabled) {
+    state.axis = -1
+    owner.callMethod('cancelDrag')
+    return
+  }
+  state.x = e.touches[0].clientX
+  state.y = e.touches[0].clientY
+  owner.callMethod('startDrag')
+}
+function move(e, owner) {
+  var state = owner.getState()
+  if (state.axis === -1) return
+  if (e.touches.length !== 1) {
+    state.axis = -1
+    owner.callMethod('cancelDrag')
+    return
+  }
+  var x = e.touches[0].clientX
+  var dx = Math.abs(x - state.x)
+  var dy = Math.abs(e.touches[0].clientY - state.y)
+  if (!state.axis) {
+    if (Math.max(dx, dy) < 8) return
+    if (dx <= dy * 1.3) {
+      state.axis = -1
+      owner.callMethod('cancelDrag')
+      return
+    }
+    state.axis = 1
+  }
+  owner.callMethod('moveDrag', { x: x })
+  return false
+}
+module.exports = { start: start, move: move }
+</wxs>
+<view class="voice-wave {{playing && !recording ? 'voice-wave--playing' : ''}} {{recording ? 'voice-wave--recording' : ''}}">
+  <view wx:if="{{label || recording}}" class="voice-wave__label">
+    <view wx:if="{{recording}}" class="voice-wave__recording-dot" aria-hidden="true" />
+    <text wx:if="{{label}}">{{label}}</text>
+  </view>
+  <view class="voice-wave__row">
+    <view wx:if="{{externalControl}}" class="voice-wave__toggle {{loading ? 'voice-wave__toggle--loading' : ''}}" aria-hidden="true">
+      <ui-icon name="{{playing ? 'pause' : 'play'}}" size="34" color="accent" />
+    </view>
+    <button wx:else class="voice-wave__toggle {{loading ? 'voice-wave__toggle--loading' : ''}}"
+      hover-class="u-press" bindtap="onToggle" disabled="{{disabled || loading}}"
+      aria-label="{{(label ? label + '，' : '') + (loading ? '语音加载中' : recording ? '停止录音' : playing ? '暂停播放' : '播放语音')}}">
+      <ui-icon name="{{playing || recording ? 'pause' : 'play'}}" size="34" color="accent" />
+    </button>
+    <view class="voice-wave__bars wave__bars" catchtap="onTapBars"
+      data-enabled="{{!recording && !disabled && !loading && duration > 0}}"
+      bindtouchstart="{{scrub.start}}" bindtouchmove="{{scrub.move}}" bindtouchend="endDrag" bindtouchcancel="cancelDrag"
+      aria-hidden="{{recording || disabled || loading || !duration}}" aria-label="语音进度 {{timeLabel}}，点按或横拖跳转">
+      <text wx:if="{{dragLabel}}" class="voice-wave__preview">{{dragLabel}}</text>
+      <view wx:for="{{bars}}" wx:key="delay" class="voice-wave__bar {{index < (dragLabel ? dragBars : playedBars) ? 'voice-wave__bar--played' : index === playedBars ? 'voice-wave__bar--current' : ''}}"
+        style="height: {{item.height}}rpx; animation-delay: {{item.delay}}ms;" />
+    </view>
+    <text class="voice-wave__time">{{timeLabel}}</text>
+  </view>
+  <button wx:if="{{notice && !disabled && !loading && !recording}}" class="voice-wave__notice"
+    hover-class="u-press" bindtap="onToggle">{{notice}}</button>
+  <view wx:elif="{{notice || loading || recording}}" class="voice-wave__notice" aria-role="status">
+    {{notice || (loading ? '语音加载中' : '录音中')}}
+  </view>
+</view>

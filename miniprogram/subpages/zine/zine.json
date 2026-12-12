@@ -1,0 +1,9 @@
+{
+  "navigationStyle": "custom",
+  "navigationBarTitleText": "我们的年度特刊",
+  "disableScroll": true,
+  "backgroundColor": "#F6F2EC",
+  "usingComponents": {
+    "ui-icon": "/components/ui-icon/ui-icon"
+  }
+}

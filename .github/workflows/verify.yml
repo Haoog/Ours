@@ -5,7 +5,7 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -20,11 +20,21 @@ jobs:
       - run: npm run verify:frontend
       - run: npm run verify:features
       - run: npm run admin:build
-      # 网页版与同步服务不依赖 npm 安装，直接构建并跑无需浏览器的回归。
-      - name: Verify web app
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install web browser test dependencies
+        working-directory: web
         run: |
-          npm --prefix web run build
-          npm --prefix web run verify
-          node --test web/tests/wx-import.test.mjs web/tests/wx-prepare.test.mjs web/tests/releases.test.mjs
+          npm install --no-save --no-package-lock playwright@1.58.0
+          python -m pip install playwright==1.58.0
+      - name: Verify web app
+        working-directory: web
+        run: |
+          export CHROME_PATH="$(command -v google-chrome)"
+          "$CHROME_PATH" --version
+          export WX_IMPORT_CHROME="$CHROME_PATH" SYNC_ENGINE_CHROMIUM="$CHROME_PATH"
+          npm run build
+          npm test
       - name: Verify sync service
         run: npm --prefix ours-sync test

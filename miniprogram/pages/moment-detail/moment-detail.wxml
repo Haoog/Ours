@@ -4,7 +4,8 @@
   <view wx:elif="{{mediaLoading}}" class="interaction-error">正在加载媒体…</view>
 </template>
 <template name="photo-tile">
-  <view class="gallery__item" id="detail-photo-{{image.position}}">
+  <view class="gallery__item" id="detail-photo-{{image.position}}"
+    style="{{single && image.photoRatio ? '--detail-photo-max-width: ' + (90000 / image.photoRatio) + 'rpx;' : ''}}">
     <view class="widescreen {{loadedImgs[image.key] ? 'is-loaded' : ''}}" style="{{single && image.photoRatio ? 'padding-top: min(' + image.photoRatio + '%, 900rpx);' : ''}}"
       data-key="{{image.key}}" data-src="{{image.src}}" data-photo-position="{{image.position}}" bindtap="onTapImage"
       hover-class="{{!image.failed && !image.awaitingRecovery ? 'u-press' : 'none'}}"
@@ -28,6 +29,14 @@
     <view class="gallery__gif" wx:if="{{!image.failed && image.isGif}}">GIF</view>
   </view>
 </template>
+<template name="comment-stamp-badge">
+  <view class="comment-stamp">
+    <view class="comment-stamp__face">
+      <ui-icon name="{{stamp.icon}}" size="24" color="accent" aria-hidden="{{true}}" />
+      <text>{{stamp.label}}</text>
+    </view>
+  </view>
+</template>
 <template name="comment-row">
   <view id="{{rowId}}" class="comment" data-comment-id="{{comment.id}}" data-id="{{comment.id}}"
     data-revision="{{revision}}" bindlongpress="{{(comment.canDelete || comment.canCopy || comment.responsePreview) ? 'onCommentActions' : ''}}">
@@ -38,7 +47,7 @@
     </view>
     <view class="comment__main">
       <view class="comment__byline">
-        <text class="comment__who">{{author.name}}</text>
+        <text class="comment__who">{{author.name || (comment.canDelete ? '我' : 'TA')}}</text>
         <text wx:if="{{comment.dateLabel}}" class="comment__date">{{comment.dateLabel}}</text>
       </view>
       <button wx:if="{{!loading && comment.replyOriginSnippet}}"
@@ -47,7 +56,8 @@
         bindtap="onJumpToLinkedComment">
         <view class="comment__quote-bar">回复 {{originAuthor || 'TA'}}：「{{comment.replyOriginSnippet}}」</view>
       </button>
-      <text class="comment__text">{{comment.content}}</text>
+      <template wx:if="{{comment.stamp}}" is="comment-stamp-badge" data="{{stamp: comment.stamp}}" />
+      <text wx:else class="comment__text">{{comment.content}}</text>
       <button wx:if="{{!loading && responseLink && comment.id === responseLink.originId}}"
         class="detail-control comment__compose comment__view-response" hover-class="u-press" disabled="{{switching}}"
         data-id="{{comment.id}}" data-revision="{{revision}}" data-request-id="{{responseLink.requestId}}"
@@ -69,12 +79,12 @@
 <template name="moment-navigation">
   <button class="detail-control nav-bar__btn" hover-class="u-press" disabled="{{loading || !prevId || neighborNavigationStatus === 'loading'}}"
     data-neighbor-moment-revision="{{neighborMomentRevision}}" data-neighbor-id="{{prevId}}"
-    aria-label="上一条回忆" bindtap="onTapPrev">‹ 上一条</button>
+    aria-label="上一条回忆" bindtap="onTapPrev">‹ 上一篇</button>
   <text wx:if="{{dayMemoryList}}" class="nav-bar__pos">第 {{navIndex}} 条 · 已载入 {{navTotal}} 条</text>
   <text wx:else class="nav-bar__pos" aria-label="第 {{navIndex}} 条，共 {{navTotal}} 条">{{navIndex}} / {{navTotal}}</text>
   <button class="detail-control nav-bar__btn" hover-class="u-press" disabled="{{loading || !nextId || neighborNavigationStatus === 'loading'}}"
     data-neighbor-moment-revision="{{neighborMomentRevision}}" data-neighbor-id="{{nextId}}"
-    aria-label="下一条回忆" bindtap="onTapNext">下一条 ›</button>
+    aria-label="下一条回忆" bindtap="onTapNext">下一篇 ›</button>
 </template>
 <template name="neighbor-status">
   <view wx:if="{{neighborNavigationStatus === 'loading'}}" class="interaction-error">正在加载相邻回忆…</view>
@@ -176,7 +186,12 @@
           data-moment-id="{{item.id}}" data-moment-revision="{{neighborMomentRevision}}" bindtap="onOpenPostcard">
           <ui-icon name="photo" size="32" color="text" /><text>存为相纸明信片</text>
         </button>
-        <button wx:if="{{item.imgCount > 0 && !capsuleCover}}" class="detail-control detail-more__action" hover-class="u-press"
+        <button wx:if="{{canInteract && !item.capsuleLocked && !capsuleCover && item.filmPhotoCount >= 2}}"
+          class="detail-control detail-more__action" hover-class="u-press" disabled="{{loading || neighborNavigationStatus === 'loading'}}"
+          data-moment-id="{{item.id}}" data-moment-revision="{{neighborMomentRevision}}" bindtap="onOpenFilmStrip">
+          <ui-icon name="film" size="32" color="text" /><text>暗房冲印</text>
+        </button>
+        <button wx:if="{{item.photoCount > 0 && !capsuleCover}}" class="detail-control detail-more__action" hover-class="u-press"
           disabled="{{savingPhoto || loading || neighborNavigationStatus === 'loading'}}"
           data-moment-id="{{item.id}}" data-moment-revision="{{neighborMomentRevision}}" bindtap="onSaveOriginalPhoto">
           <ui-icon name="album" size="32" color="text" /><text>{{item.photoCount > 1 ? '保存当前原图' : '保存原图'}}</text>
@@ -269,31 +284,39 @@
       <view class="detail-sheet__bottom" aria-hidden="{{true}}" />
     </scroll-view>
   </bottom-sheet>
-  <postcard-sheet wx:if="{{postcardOpen}}" visible="{{postcardOpen}}" mode="moment"
+  <postcard-sheet mount-attempt="{{sheetAttempt}}" bind:sheetready="onCuratedSheetReady" wx:if="{{postcardOpen}}" visible="{{postcardOpen}}" mode="moment"
     image-url="{{postcardImageUrl}}" caption="{{item.content}}" date-label="{{item.dateLabel}}"
     media-hint="{{!postcardImageUrl && item.voiceFileID ? ('留声 · ' + (item.voiceDuration > 0 ? item.voiceDuration + '″' : '语音')) : ''}}"
     location="{{item.location}}" author="{{item.author}}" mood-label="{{moodLabel}}" bind:close="onClosePostcard" bind:previewstart="onPostcardPreviewStart"
     bind:previewcancel="onPostcardPreviewCancel" />
+  <film-strip-sheet wx:if="{{filmPhotos.length && canInteract && !item.capsuleLocked && !capsuleCover}}" visible="{{true}}"
+    photos="{{filmPhotos}}" initial-index="{{filmInitialIndex}}" date-label="{{item.dateLabel}}" location="{{item.location}}" author-line="{{item.author}}"
+    bind:close="onCloseFilmStrip" />
   <button wx:if="{{loadError}}" class="detail-control detail-retry" hover-class="u-press" data-load-error-revision="{{loadErrorRevision}}"
     disabled="{{loading || !!placeMemories.openingId}}" bindtap="onRetry">{{loading ? '正在重试…' : loadError + ' · 点此重试'}}</button>
+  <view wx:if="{{capsuleBurst}}" class="capsule-burst" aria-hidden="{{true}}">
+    <view wx:for="{{[1, 2, 3, 4, 5]}}" wx:for-item="spark" wx:key="*this" class="capsule-burst__spark capsule-burst__spark--{{spark}}" />
+  </view>
   <view wx:if="{{item.capsuleLocked}}" class="capsule-letter capsule-letter--locked">
     <view class="capsule-letter__flap" aria-hidden="{{true}}" />
-    <view class="capsule-letter__seal" aria-hidden="{{true}}"><ui-icon name="heart" size="37" color="#fff1de" /></view>
+    <view class="capsule-letter__seal" aria-hidden="{{true}}"><ui-icon name="heart" size="37" color="text" /></view>
     <text class="capsule-letter__title serif">寄给未来的信</text>
     <view class="capsule-letter__countdown serif">还有 <text>{{item.capsuleDaysLeft}}</text> 天</view>
     <text class="capsule-letter__date">将于 {{item.capsuleDate}} 拆封</text>
     <text class="capsule-letter__byline">{{item.author || 'TA'}} 封存 · {{item.sealedDate}}</text>
   </view>
-  <button wx:elif="{{capsuleCover}}" class="detail-control capsule-letter capsule-letter--ready {{capsuleOpening ? 'capsule-letter--opening' : ''}}"
+  <button wx:elif="{{capsuleCover || capsuleOpening}}" class="detail-control capsule-letter capsule-letter--ready {{capsuleOpening ? 'capsule-letter--opening' : ''}}"
     disabled="{{capsuleOpening || loading || neighborNavigationStatus === 'loading'}}" hover-class="u-press"
     data-moment-revision="{{neighborMomentRevision}}" bindtap="onOpenCapsule">
     <view class="capsule-letter__flap" aria-hidden="{{true}}" />
-    <view class="capsule-letter__seal" aria-hidden="{{true}}"><ui-icon name="envelope" size="36" color="#432d14" /></view>
-    <text class="capsule-letter__title serif">时光胶囊已到达开启日</text>
+    <view class="capsule-letter__seal" aria-hidden="{{true}}"><ui-icon name="envelope" size="36" color="text" /></view>
+    <text class="capsule-letter__title serif">{{capsuleCover ? '时光胶囊已到达开启日' : '再读一次信笺'}}</text>
     <text class="capsule-letter__date">轻点拆开火漆</text>
   </button>
-  <text wx:elif="{{item.capsuleUnlocked}}" class="capsule-opened">时光胶囊 · 已拆封</text>
-  <view wx:if="{{!item.capsuleLocked && !capsuleCover}}" class="{{capsuleRevealed ? 'capsule-revealed' : ''}}">
+  <button wx:elif="{{item.capsuleUnlocked}}" class="detail-control capsule-opened" hover-class="u-press"
+    disabled="{{loading || capsuleBurst || neighborNavigationStatus === 'loading'}}" data-replay="{{true}}"
+    data-moment-revision="{{neighborMomentRevision}}" bindtap="onOpenCapsule">时光胶囊 · 已拆封 · 再读一次信笺</button>
+  <view wx:if="{{!item.capsuleLocked && !capsuleCover}}" hidden="{{capsuleOpening}}" class="{{capsuleRevealed ? 'capsule-revealed' : ''}}">
   <view wx:if="{{item.searchMatch}}" class="detail-search-jumps">
     <button class="detail-control detail-search-jump" hover-class="u-press"
       disabled="{{loading || neighborNavigationStatus === 'loading'}}"
@@ -330,23 +353,33 @@
       </view>
     </button>
     <template is="media-status" data="{{mediaError, mediaRetryKey, mediaLoading, neighborNavigationStatus}}" />
-    <view wx:if="{{item.imgCount}}" id="detail-photo-gallery" class="gallery {{item.photoCount === 1 ? 'gallery--single' : ''}}">
-      <button wx:if="{{albumOriginalPhotoPosition}}" class="detail-control detail-retry" hover-class="u-press"
+    <view wx:if="{{item.imgCount || item.photoCount > 1}}" id="detail-photo-gallery" class="gallery {{item.photoCount === 1 ? 'gallery--single' : ''}}">
+      <button wx:if="{{albumOriginalPhotoPosition && galleryIndex + 1 !== albumOriginalPhotoPosition}}" class="detail-control detail-retry" hover-class="u-press"
         disabled="{{loading || neighborNavigationStatus === 'loading'}}" data-moment-id="{{item.id}}"
         data-moment-revision="{{neighborMomentRevision}}" data-photo-position="{{albumOriginalPhotoPosition}}"
-        bindtap="onLocateAlbumOriginalPhoto">定位原照片</button>
+        bindtap="onLocateAlbumOriginalPhoto">回到刚才那张</button>
       <block wx:if="{{item.photoCount > 1}}">
         <view class="gallery__frame">
           <swiper class="gallery__swiper" style="height: {{item.photoSlots[galleryIndex].height || 640}}rpx;"
             current="{{galleryIndex}}" duration="240" bindchange="onGalleryChange"
             data-moment-revision="{{neighborMomentRevision}}" aria-label="回忆照片">
             <swiper-item wx:for="{{item.photoSlots}}" wx:for-item="slot" wx:key="position">
-              <template wx:if="{{slot.imageIndex >= 0}}" is="photo-tile"
+              <view wx:if="{{slot.liveIndex >= 0}}" id="detail-photo-{{slot.position}}" class="live-gallery__item">
+                <live-photo cover="{{item.livePhotos[slot.liveIndex].cover.src}}" cover-key="{{item.livePhotos[slot.liveIndex].cover.key}}"
+                  video="{{item.livePhotos[slot.liveIndex].video}}" duration="{{item.livePhotos[slot.liveIndex].duration}}"
+                  class="detail-live-player" bind:playbackstart="onLivePlaybackStart" bind:covererror="onLiveCoverError" bind:coverretry="onRetryLiveCover" />
+                <button wx:if="{{item.livePhotos[slot.liveIndex].cover.failed && !item.livePhotos[slot.liveIndex].cover.src && !mediaLoading}}"
+                  class="detail-control detail-retry" disabled="{{neighborNavigationStatus === 'loading'}}"
+                  data-key="{{item.livePhotos[slot.liveIndex].cover.key}}" bindtap="onRetryMissingLiveCover">实况封面未能加载，点此重试</button>
+              </view>
+              <template wx:elif="{{slot.imageIndex >= 0}}" is="photo-tile"
                 data="{{image: item.images[slot.imageIndex], loadedImgs, neighborNavigationStatus, single: false, polaroidDeveloping}}" />
               <view wx:else class="gallery__loading" aria-role="status">{{mediaLoading ? '正在加载照片…' : '照片暂不可用'}}</view>
             </swiper-item>
           </swiper>
-          <text class="gallery__badge gallery__counter" aria-role="status">{{galleryIndex + 1}} / {{item.photoCount}}</text>
+          <view class="gallery__badge gallery__counter" aria-role="status" aria-label="第 {{galleryIndex + 1}} 张，共 {{item.photoCount}} 张">
+            <text wx:for="{{[galleryIndex]}}" wx:for-item="frameIndex" wx:key="*this" class="gallery__counter-value" aria-hidden="{{true}}">{{frameIndex < 9 ? '0' : ''}}{{frameIndex + 1}} / {{item.photoCount < 10 ? '0' : ''}}{{item.photoCount}}</text>
+          </view>
         </view>
         <view class="gallery__dots" aria-role="group" aria-label="切换照片">
           <block wx:for="{{item.photoSlots}}" wx:for-item="slot" wx:for-index="pageIndex" wx:key="position">
@@ -361,7 +394,7 @@
       </block>
       <template wx:else is="photo-tile" data="{{image: item.images[0], loadedImgs, neighborNavigationStatus, single: true, polaroidDeveloping}}" />
     </view>
-    <view wx:if="{{item.livePhotos.length > 0}}" id="detail-live-gallery" class="live-gallery">
+    <view wx:if="{{item.livePhotos.length > 0 && item.photoCount === 1}}" id="detail-live-gallery" class="live-gallery">
       <view wx:for="{{item.livePhotos}}" wx:key="video">
         <view class="live-gallery__item">
           <live-photo cover="{{item.cover.src}}" cover-key="{{item.cover.key}}" video="{{item.video}}" duration="{{item.duration}}"
@@ -422,7 +455,7 @@
         data-voice-revision="{{voiceControlRevision}}" bindtap="onTapVoice" />
     </view>
   </view>
-  <view wx:if="{{item.content}}" id="detail-caption" class="caption {{!item.isSystem && !mediaError && !mediaLoading && !item.imgCount && !item.photoCount && !item.livePhotos.length && !item.videos.length && !item.voiceFileID ? 'caption--letter' : ''}}"
+  <view wx:if="{{item.content}}" id="detail-caption" class="caption {{!item.isSystem && !mediaError && !mediaLoading && !item.imgCount && !item.photoCount && !item.livePhotos.length && !item.videos.length && !item.voiceFileID ? (item.content.length > 80 ? 'caption--letter caption--long' : 'caption--letter') : ''}}"
     data-moment-revision="{{neighborMomentRevision}}" bindtap="onCaptionTap">
     <text wx:if="{{item.searchMatch}}" user-select="{{true}}"><block wx:for="{{item.searchMatch.parts}}" wx:for-item="part" wx:key="position">{{part.before}}<text id="{{index === 0 ? 'detail-search-match' : 'detail-search-match-' + (index + 1)}}" class="caption__search-match">{{part.text}}</text></block>{{item.searchMatch.after}}</text>
     <text wx:else user-select="{{true}}">{{item.content}}</text>
@@ -497,7 +530,12 @@
           <text>{{likeUnavailable ? '点赞暂不可用' : likeCount}}</text>
           <text wx:if="{{liking}}">{{liked ? ' · 点赞中…' : ' · 取消点赞中…'}}</text>
         </view>
-        <text wx:if="{{likeEcho && !likeUnavailable}}" class="like-echo">{{likeEcho}}</text>
+        <view wx:if="{{likeEcho && !likeUnavailable}}" class="like-echo {{liked && partnerLiked && !liking ? 'like-echo--mutual' : ''}}">
+          <view wx:if="{{liked && partnerLiked && !liking}}" class="like-echo__rings" aria-hidden="{{true}}">
+            <view wx:if="{{mutualLikeGlow}}" class="like-echo__glow" />
+          </view>
+          <text>{{likeEcho}}</text>
+        </view>
       </view>
       <button wx:if="{{!item.isSystem && !item.capsuleLocked && !capsuleCover && !loading}}" class="detail-control interact__postcard" hover-class="u-press"
         disabled="{{neighborNavigationStatus === 'loading'}}" data-postcard-direct="{{true}}"
@@ -547,14 +585,17 @@
     <view wx:if="{{commentUnconfirmed && (!commentSubmitting || expandedCommentRequestId === commentUnconfirmedRequestId)}}" class="comment-retry">
       <view>有留言发送结果待确认</view>
       <view wx:if="{{commentUnconfirmedReplyPreview}}" class="comment-retry__text comment-retry__text--preview">回应 · {{commentUnconfirmedReplyPreview}}</view>
-      <button wx:for="{{[commentUnconfirmedRequestId]}}" wx:for-item="requestId" wx:key="*this"
-        class="detail-control comment-retry__toggle" hover-class="u-press" disabled="{{commentSubmitting || neighborNavigationStatus === 'loading'}}"
-        data-request-id="{{requestId}}" bindtap="onToggleCommentOriginal">{{expandedCommentRequestId === requestId ? '收起原文' : '展开原文'}}</button>
-      <scroll-view wx:if="{{expandedCommentRequestId === commentUnconfirmedRequestId}}" class="comment-retry__original"
-        scroll-y="{{true}}" enhanced show-scrollbar="{{false}}" aria-label="待确认留言原文，可上下滑动">
-        <view class="comment-retry__text">{{commentUnconfirmedText}}</view>
-      </scroll-view>
-      <view wx:else class="comment-retry__text comment-retry__text--preview">{{commentUnconfirmedText}}</view>
+      <template wx:if="{{commentUnconfirmedStamp}}" is="comment-stamp-badge" data="{{stamp: commentUnconfirmedStamp}}" />
+      <block wx:else>
+        <button wx:for="{{[commentUnconfirmedRequestId]}}" wx:for-item="requestId" wx:key="*this"
+          class="detail-control comment-retry__toggle" hover-class="u-press" disabled="{{commentSubmitting || neighborNavigationStatus === 'loading'}}"
+          data-request-id="{{requestId}}" bindtap="onToggleCommentOriginal">{{expandedCommentRequestId === requestId ? '收起原文' : '展开原文'}}</button>
+        <scroll-view wx:if="{{expandedCommentRequestId === commentUnconfirmedRequestId}}" class="comment-retry__original"
+          scroll-y="{{true}}" enhanced show-scrollbar="{{false}}" aria-label="待确认留言原文，可上下滑动">
+          <view class="comment-retry__text">{{commentUnconfirmedText}}</view>
+        </scroll-view>
+        <view wx:else class="comment-retry__text comment-retry__text--preview">{{commentUnconfirmedText}}</view>
+      </block>
       <button wx:for="{{[commentUnconfirmedRequestId]}}" wx:for-item="requestId" wx:key="*this"
         class="detail-control comment-retry__action" hover-class="u-press" disabled="{{commentSubmitting || neighborNavigationStatus === 'loading'}}"
         data-request-id="{{requestId}}" bindtap="onConfirmComment">用原文重试确认</button>
@@ -571,13 +612,32 @@
         </view>
       </view>
       <view wx:if="{{commentSendError}}" class="comment-compose__error">未发送：{{commentSendError}}</view>
+      <text wx:if="{{commentStampOpen}}" class="comment-stamps__hint">点印章直接送出</text>
+      <scroll-view wx:if="{{commentStampOpen}}" class="comment-stamps" scroll-x="{{true}}" aria-label="留言印章">
+        <view class="comment-stamps__strip">
+          <button wx:for="{{commentStampOptions}}" wx:for-item="stamp" wx:key="id"
+            class="detail-control comment-stamps__choice" hover-class="u-press" aria-label="发送印章：{{stamp.label}}"
+            disabled="{{commentSubmitting || loading || neighborNavigationStatus === 'loading'}}"
+            data-stamp-id="{{stamp.id}}" data-revision="{{commentActionRevision}}" bindtap="onSubmitCommentStamp">
+            <view class="comment-stamp__face">
+              <ui-icon name="{{stamp.icon}}" size="24" color="accent" aria-hidden="{{true}}" />
+              <text>{{stamp.label}}</text>
+            </view>
+          </button>
+        </view>
+      </scroll-view>
       <view class="comment-compose__row">
+        <button class="detail-control comment-stamps__toggle" hover-class="u-press" aria-expanded="{{commentStampOpen}}"
+          disabled="{{commentSubmitting || loading || neighborNavigationStatus === 'loading'}}"
+          data-revision="{{commentActionRevision}}" bindtap="onToggleCommentStamps">
+          <ui-icon name="stamp" size="28" color="accent" aria-hidden="{{true}}" /><text>印章</text>
+        </button>
         <textarea wx:for="{{[commentInputRevision]}}" wx:for-item="inputRevision" wx:key="*this"
           class="comment-compose__input" placeholder="{{commentResponseOrigin && !commentResponseSent ? '回复 ' + (commentAuthors[commentResponseOrigin.authorRole].name || 'TA') + '…' : item.capsuleLocked ? '留一句期待…' : '写留言…'}}"
           placeholder-class="u-placeholder" aria-label="留言内容"
           value="{{commentDraft}}" cursor-spacing="40" auto-height maxlength="-1" confirm-type="return" show-confirm-bar="{{false}}"
           disabled="{{neighborNavigationStatus === 'loading'}}"
-          data-comment-input-revision="{{inputRevision}}" bindinput="onCommentInput" bindconfirm="onKeyboardSubmitComment" />
+          data-comment-input-revision="{{inputRevision}}" bindfocus="onCommentFocus" bindinput="onCommentInput" bindconfirm="onKeyboardSubmitComment" />
         <button wx:if="{{commentCanSend || commentSubmitting}}" wx:for="{{[commentSendRevision]}}" wx:for-item="sendRevision" wx:key="*this"
           class="detail-control comment-compose__send" hover-class="u-press" disabled="{{commentSubmitting || !commentCanSend || neighborNavigationStatus === 'loading'}}"
           data-comment-input-revision="{{commentInputRevision}}" data-comment-send-revision="{{sendRevision}}"

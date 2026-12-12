@@ -14,7 +14,7 @@ import { ensureCloudReady } from '../../services/page-boot'
 import { captureCoupleWriteSession } from '../../services/session'
 import { getAppInstance } from '../../app'
 import { Anniversary, AnniversaryFields, Moment } from '../../services/types'
-import { todayKey } from '../../services/date'
+import { daysBetween, todayKey } from '../../services/date'
 import { lightHaptic } from '../../utils/haptics'
 import { getThemeStyle, syncTheme } from '../../services/theme'
 import { prepareAnniversaryDateDraft } from '../../services/moments-list-state'
@@ -117,6 +117,7 @@ interface DayMemories {
 }
 
 interface AnniversaryEntryFocus {
+  title?: string
   id: string
   scope: string
   day: string
@@ -146,6 +147,27 @@ const DAY_MS = 24 * 60 * 60 * 1000
 const MEMORY_PAGE_SIZE = 20
 const MEMORY_PAGE_BUDGET = 2
 const HISTORY_PAGE_SIZE = 8
+const ROMANTIC_MILESTONES = [100, 200, 300, 365, 500, 520, 666, 730, 888, 999, 1000, 1095, 1314, 1500, 1825, 2000, 2500, 3000, 3650]
+
+interface RomanticMilestone { day: number; date: string; daysLeft: number; title: string; label: string; saved: boolean }
+
+function relationshipDayDate(startDate: string, day: number): string {
+  return new Date(Date.parse(`${startDate}T00:00:00Z`) + (day - 1) * DAY_MS).toISOString().slice(0, 10)
+}
+
+function nextRomanticMilestone(startDate: string | undefined, today: string, records: Pick<Anniversary, 'date'>[]): RomanticMilestone | null {
+  if (!startDate || !isAnniversaryDate(startDate)) return null
+  const elapsed = daysBetween(startDate, today)
+  const day = ROMANTIC_MILESTONES.find(value => value >= elapsed) ?? Math.ceil(elapsed / 500) * 500
+  const date = relationshipDayDate(startDate, day)
+  if (!isAnniversaryDate(date)) return null
+  const daysLeft = (Date.parse(`${date}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / DAY_MS
+  const title = `在一起第 ${day} 天`
+  const label = daysLeft === 0
+    ? `今天是${title} ✦`
+    : `距离${title}还有 ${daysLeft} 天 · ${date.replace(/-/g, '.')}`
+  return { day, date, daysLeft, title, label, saved: records.some(record => record.date === date) }
+}
 
 type HistoryPreview = Pick<Moment, 'id' | 'momentDate' | 'content'> & {
   authorRole?: Moment['authorRole']
@@ -341,7 +363,7 @@ function anniversaryOrder(daysLeft: number | null): number {
   return daysLeft < 0 ? Number.MAX_SAFE_INTEGER - 1 : daysLeft
 }
 
-const closedForm = { showAdd: false, editingId: '', editingMissing: false, titleDraft: '', dateDraft: '', addDateFixed: false, yearlyDraft: true, saveUnconfirmed: false, saveError: '', editPending: '' as '' | PendingAnniversaryEdit['mode'], editConflict: '', editCurrent: null as AnniversaryFields | null, editRestart: false, editNotice: '', editStorageRetry: false, savedDraftCleanup: false }
+const closedForm = { showAdd: false, milestoneDrawerOpen: false, editingId: '', editingMissing: false, titleDraft: '', dateDraft: '', addDateFixed: false, yearlyDraft: true, saveUnconfirmed: false, saveError: '', editPending: '' as '' | PendingAnniversaryEdit['mode'], editConflict: '', editCurrent: null as AnniversaryFields | null, editRestart: false, editNotice: '', editStorageRetry: false, savedDraftCleanup: false }
 
 const editStorageError = '无法在本机保存纪念日草稿，请重试'
 const savedEditCleanup = { savedDraftCleanup: true, saveError: '修改已保存，无法在本机清除草稿，请重试' }
@@ -362,13 +384,14 @@ Page({
     historyBusinessDate: '',
     occurrenceListRevision: 0,
     nameComposeStartDate: '',
+    romanticMilestone: null as RomanticMilestone | null,
     list: [] as AnnVO[],
     ...emptyLookup,
     lookupOpen: false,
     activeMenuId: '',
     groupShortcuts: [] as { key: GroupKey; title: string; count: number }[],
     upcomingWeekCount: 0,
-    addedAnniversaryId: '',
+    focusedCard: '', addedAnniversaryId: '',
     empty: true,
     ...closedForm,
     repeatOptions: ['每年', '一次性'],
@@ -387,6 +410,7 @@ Page({
   refreshVersion: 0,
   occurrenceListSession: null as ReturnType<typeof captureCoupleWriteSession> | null,
   dateCopyRequest: 0,
+  focusTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   entryFocus: null as AnniversaryEntryFocus | null,
   pullDownRequest: null as symbol | null,
   memoryVersion: 0,
@@ -418,8 +442,17 @@ Page({
   onLoad(options: Record<string, string | undefined>) {
     syncTheme(this)
     const focus = options?.focus
-    if (!focus) return
     try {
+      if (!focus) {
+        const occurrenceDate = options?.date || options?.focusDate || options?.anniversaryDate || options?.occurrenceDate
+        const name = options?.title || options?.focusTitle || options?.anniversaryTitle
+        const scope = getAnniversaryScope()
+        const day = todayKey()
+        if (!scope || !name || !occurrenceDate || !isAnniversaryDate(occurrenceDate) || occurrenceDate < day) return
+        const title = (/%[a-f0-9]{2}/i.test(name) ? decodeURIComponent(name) : name).trim()
+        if (title) this.entryFocus = { id: '', title, scope, day, occurrenceDate, session: captureCoupleWriteSession(), scrollRevision: this.scrollRevision }
+        return
+      }
       const { id, scope, day, occurrenceDate } = JSON.parse(focus.startsWith('{') ? focus : decodeURIComponent(focus))
       if (typeof id !== 'string' || !id.trim() || !scope || scope !== getAnniversaryScope() ||
           day !== todayKey() || typeof occurrenceDate !== 'string' || !isAnniversaryDate(occurrenceDate) || occurrenceDate < day) return
@@ -439,6 +472,7 @@ Page({
 
   onUnload() {
     this.unloaded = true
+    if (this.focusTimer !== undefined) clearTimeout(this.focusTimer)
     this.composeNavigation?.cancel()
     this.composeNavigation = null
     this.entryFocus = null
@@ -671,6 +705,8 @@ Page({
 
   onHide() {
     this.pageHidden = true
+    if (this.focusTimer !== undefined) clearTimeout(this.focusTimer)
+    if (this.data.focusedCard) this.setData({ focusedCard: '' })
     this.onCloseCardMenu()
     this.entryFocus = null
     this.hideVersion++
@@ -701,6 +737,7 @@ Page({
     const now = new Date()
     const today = todayKey(now)
     if (this.snapshot) this.renderList(this.snapshot.list, today)
+    else this.setData({ romanticMilestone: this.currentRomanticMilestone(this.data.list, today) })
     this.syncDefaultAddDate(today)
     const nextMidnight = Date.parse(`${today}T00:00:00+08:00`) + DAY_MS
     this.midnightTimer = setTimeout(() => this.updateForToday(), Math.max(1, nextMidnight - now.getTime()))
@@ -835,6 +872,10 @@ Page({
     this.setData({ ...savedEditCleanup, editPending: '', editStorageRetry: false })
   },
 
+  currentRomanticMilestone(records: Pick<Anniversary, 'date'>[], today = todayKey()) {
+    return this.scope ? nextRomanticMilestone(getCouple?.()?.startDate, today, records) : null
+  },
+
   renderList(records: Anniversary[], today = todayKey(), recentAddId?: string) {
     const todayEpoch = Date.parse(`${today}T00:00:00Z`)
     const list = records.map(record => anniversaryView(record, today, todayEpoch))
@@ -883,6 +924,7 @@ Page({
     const editingMissing = !!editingId && !list.some(item => item.id === editingId)
     this.setData({
       list,
+      romanticMilestone: this.currentRomanticMilestone(list, today),
       historyBusinessDate: today,
       occurrenceListRevision: this.data.occurrenceListRevision + 1,
       nameMatches,
@@ -903,14 +945,24 @@ Page({
     this.entryFocus = null
     if (this.scrollRevision !== scrollRevision || day !== todayKey() || this.scope !== scope ||
         getAnniversaryScope() !== scope || !session.getCurrent()) return
-    const item = this.data.list.find(row => row.id === id)
+    const days = (Date.parse(occurrenceDate) - Date.parse(day)) / DAY_MS
+    const candidates = this.data.list.filter(row => id ? row.id === id : row.title === focus.title && row.daysLeft === days)
+    const item = candidates.length === 1 ? candidates[0] : null
     if (!item || item.daysLeft === null || item.daysLeft < 0) return
     const todayEpoch = Date.parse(`${day}T00:00:00Z`)
     if (todayEpoch + item.daysLeft * DAY_MS !== Date.parse(`${occurrenceDate}T00:00:00Z`)) return
-    const cardId = id === this.data.addedAnniversaryId ? 'anniversary-just-added' : item.cardId
+    const cardId = item.id === this.data.addedAnniversaryId ? 'anniversary-just-added' : item.cardId
     this.scrollRevision++
     this.programmaticScrollTop = null
-    wx.pageScrollTo({ selector: `#${cardId}`, duration: 0 })
+    const smooth = !!focus.title || days > 0
+    if (smooth) {
+      this.setData({ focusedCard: item.id })
+      this.focusTimer = setTimeout(() => {
+        this.focusTimer = undefined
+        if (!this.unloaded && this.data.focusedCard === item.id) this.setData({ focusedCard: '' })
+      }, 2400)
+    }
+    wx.pageScrollTo({ selector: `#${cardId}`, duration: smooth ? 320 : 0 })
   },
 
   async refresh(checkSession = false) {
@@ -1472,6 +1524,30 @@ Page({
     this.toggleAddForm()
   },
 
+  onAddRomanticMilestone(event: WechatMiniprogram.BaseEvent) {
+    const scope = this.scope
+    if (!scope || this.unloaded || this.pageHidden || this.syncScope() !== scope || this.hasActiveDelete()) return
+    const { showAdd, editingId, submitting, loading, savedDraftCleanup, saveUnconfirmed,
+      titleDraft, dateDraft, addDateFixed, yearlyDraft, list } = this.data
+    if (showAdd || editingId || submitting || loading || savedDraftCleanup || saveUnconfirmed) return
+    const milestone = this.currentRomanticMilestone(list)
+    if (!milestone || milestone.saved || event.currentTarget.dataset.date !== milestone.date) return
+    if ((titleDraft || addDateFixed || !yearlyDraft) &&
+      (titleDraft !== milestone.title || dateDraft !== milestone.date || yearlyDraft)) {
+      wx.showToast({ title: '先完成当前的纪念日草稿', icon: 'none' })
+      return
+    }
+    lightHaptic()
+    this.setData({
+      showAdd: true, milestoneDrawerOpen: true, titleDraft: milestone.title,
+      dateDraft: milestone.date, addDateFixed: true, yearlyDraft: false, saveError: '',
+    })
+  },
+
+  onCloseMilestoneDrawer() {
+    if (this.data.milestoneDrawerOpen) this.toggleAddForm()
+  },
+
   onOpenAddFromList() {
     if (this.data.showAdd || this.data.list.length < 5) return
     this.toggleAddForm(true)
@@ -1493,6 +1569,7 @@ Page({
     if (!this.data.showAdd) lightHaptic()
     this.setData({
       showAdd: !this.data.showAdd,
+      milestoneDrawerOpen: false,
       titleDraft: this.data.titleDraft,
       dateDraft: this.data.addDateFixed ? this.data.dateDraft : todayKey(),
     }, scrollToAdd)

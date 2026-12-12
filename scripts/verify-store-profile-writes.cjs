@@ -3,6 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 
 function load(file, mocks, wx, expose = '', timers = { setTimeout, clearTimeout }) {
   const filename = path.join(__dirname, '..', file)
@@ -13,6 +14,7 @@ function load(file, mocks, wx, expose = '', timers = { setTimeout, clearTimeout 
   const exports = {}
   vm.runInThisContext(`(function (exports, require, wx, setTimeout, clearTimeout, Page, Date) {\n${code}\n${expose}\n})`, { filename })(
     exports, id => {
+      if (id === '../../utils/curated-sheet') return loadCuratedSheet(wx)
       assert(Object.hasOwn(mocks, id), `Unmocked dependency: ${id}`)
       return mocks[id]
     }, wx, timers.setTimeout, timers.clearTimeout, wx?.Page, timers.Date ?? Date,
@@ -325,13 +327,14 @@ async function profilePage() {
     showToast: toast => toasts.push(toast),
     showModal: modal => modals.push(modal),
   }
-  const api = load('miniprogram/services/cloud-api.ts', {}, wx, '', {
-    setTimeout: (run, ms) => setTimeout(run, ms === 400 ? 0 : ms), clearTimeout,
-  })
   let now = Date.now()
-  const session = load('miniprogram/services/session.ts', { './cloud-api': api }, wx, '', {
-    setTimeout, clearTimeout, Date: { now: () => now },
-  })
+  class Clock extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])) }
+    static now() { return now }
+  }
+  const clock = { setTimeout: (run, ms) => setTimeout(run, ms === 400 ? 0 : ms), clearTimeout, Date: Clock }
+  const api = load('miniprogram/services/cloud-api.ts', {}, wx, '', clock)
+  const session = load('miniprogram/services/session.ts', { './cloud-api': api }, wx, '', clock)
   const date = load('miniprogram/services/date.ts', {})
   const store = load('miniprogram/services/store.ts', {
     './media-upload': load('miniprogram/services/media-upload.ts', {}, wx),
@@ -347,6 +350,7 @@ async function profilePage() {
     '../../utils/haptics': haptics,
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
     '../../services/session': session,
+    '../../services/cloud-api': api,
     '../../services/store': { ...store, daysBetween: start => date.daysBetween(start, '2024-02-10') },
     '../../services/moments-list-state': {},
     '../../services/date': { ...date, todayKey: () => '2024-02-10' },
@@ -355,7 +359,7 @@ async function profilePage() {
     },
     '../../utils/avatar': {}, '../../utils/cloud-url-cache': { peekCachedUrl: () => '' },
     '../../utils/media-url': { toDisplayUrl: async url => url },
-  }, { ...wx, Page: value => { page = value } }, '', { setTimeout() {}, clearTimeout() {} })
+  }, { ...wx, Page: value => { page = value } }, '', { ...clock, setTimeout() {}, clearTimeout() {} })
   page.setData = patch => Object.assign(page.data, patch)
   await page.onShow()
   calls.length = 0

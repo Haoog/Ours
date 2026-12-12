@@ -1,7 +1,7 @@
 import { invalidateCachedUrl, peekCachedUrl, resolveCloudUrl, resolveCloudUrls } from '../../utils/cloud-url-cache'
 // pages/compose/compose.ts —— 发布动态（图文 / 视频 / 语音 / 实况）
 
-import { getMoment, getCouple, getIdentity, listMomentsPage, fulfillWish, listWishes } from '../../services/store'
+import { getMoment, getCouple, getIdentity, listMomentsPage, fulfillWish, listWishes, getNextAnniversary } from '../../services/store'
 import {
   addMoment, updateMoment, cancelMomentUpload, confirmedMomentImageEdit, confirmedMomentVideoEdit,
   recoverMomentVideoEdit, clearMomentVideoEdit, type MomentEditBaseline,
@@ -20,7 +20,7 @@ import { feedCacheKey, prefetchMomentsFeed } from '../../services/moments-feed-c
 import { MomentLivePhoto, MomentLocation, MomentMood, MomentTag, MomentVoice } from '../../services/types'
 import { MOMENT_TAG_POST } from '../../utils/tags'
 import { canUseAsLivePhoto, isRegularVideoFile } from './live-photo-util'
-import { lightHaptic } from '../../utils/haptics'
+import { lightHaptic, mediumHaptic } from '../../utils/haptics'
 import { getThemeStyle, syncTheme } from '../../services/theme'
 
 const pendingSubmissions = new Map<string, Promise<void>>()
@@ -53,12 +53,36 @@ function validCapsuleDate(value: unknown, { tomorrowKey, maxCapsuleDate } = caps
   return validMomentDate(value) && value >= tomorrowKey && value <= maxCapsuleDate
 }
 
+function capsuleChoices(today: string, start?: string, nextDays?: number) {
+  const dates: { label: string; date: string }[] = []
+  const bounds = capsuleDateBounds(today)
+  const add = (label: string, offset: number) => {
+    if (!Number.isInteger(offset) || offset < 1 || offset > 7320) return
+    const date = new Date(Date.parse(today) + offset * 86400000).toISOString().slice(0, 10)
+    if (validCapsuleDate(date, bounds) && !dates.some(row => row.date === date)) dates.push({ label, date })
+  }
+  if (nextDays) add('下个纪念日', nextDays)
+  if (start && validMomentDate(start)) {
+    const days = (Date.parse(today) - Date.parse(start)) / 86400000 + 1
+    const target = Math.floor(days / 100) * 100 + 100
+    if (days > 0) add('相伴第 ' + target + ' 天', target - days)
+  }
+  const year = new Date(today)
+  year.setUTCFullYear(year.getUTCFullYear() + 1)
+  if (year.toISOString().slice(5, 10) !== today.slice(5)) year.setUTCDate(0)
+  add(today.endsWith('02-29') ? '明年二月末' : '明年今天', (year.getTime() - Date.parse(today)) / 86400000)
+  add('三十天后', 30)
+  add('一周后', 7)
+  add('一百天后', 100)
+  return dates.slice(0, 3)
+}
+
 function capsuleCountdown(date: string, today = todayKey()) {
   const days = (Date.parse(`${date}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86400000
   return days > 0 ? `（还有 ${days} 天）` : ''
 }
 
-async function syncPublishedWish(wish: WishFulfillDraft, momentId: string, fulfilledDate: string | undefined, isCurrent: () => boolean) {
+async function syncPublishedWish(wish: WishFulfillDraft, momentId: string, fulfilledDate: string | undefined, isCurrent: () => boolean, retry = false) {
   if (typeof fulfillWish !== 'function') return false
   let expired = false
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -66,20 +90,41 @@ async function syncPublishedWish(wish: WishFulfillDraft, momentId: string, fulfi
     timer = setTimeout(() => { expired = true; resolve(false) }, 3000)
   })
   const fulfill = (version: number) => fulfillWish({ wishId: wish.wishId, fulfilled: true, momentId, fulfilledDate, version })
+  const reconcile = async () => {
+    const latest = await listWishes({ fresh: true })
+    if (expired || !isCurrent()) return false
+    const item = latest.items.find(row => row.id === wish.wishId)
+    if (!item) return false
+    if (item.momentId) return item.fulfilled && item.momentId === momentId
+    await fulfill(latest.version)
+    return true
+  }
   const write = async () => {
+    if (retry) return reconcile()
     try {
       await fulfill(wish.version)
     } catch (error) {
       const message = (error as { message?: string } | undefined)?.message
       if (!message?.includes('心愿清单版本冲突') || expired || !isCurrent() || typeof listWishes !== 'function') return false
-      const latest = await listWishes({ fresh: true })
-      if (expired || !isCurrent()) return false
-      await fulfill(latest.version)
+      return reconcile()
     }
     return true
   }
   try {
-    return await Promise.race([write(), deadline])
+    const linked = await Promise.race([write(), deadline])
+    if (linked && isCurrent()) {
+      try {
+        const key = 'ours_picked_ticket_v1'
+        const all = wx.getStorageSync(key)
+        const ticket = all?.[wish.coupleId]
+        if (ticket?.mode === 'wishes' && ticket.id === wish.wishId) {
+          const remaining = { ...all }
+          delete remaining[wish.coupleId]
+          wx.setStorageSync(key, remaining)
+        }
+      } catch { /* Picks will revalidate on its next successful read. */ }
+    }
+    return linked
   } catch {
     return false
   } finally {
@@ -133,6 +178,25 @@ function composeDateShortcuts(min: string, max: string) {
     label, offset, date: new Date(midnight - offset * 86400000).toISOString().slice(0, 10),
   })).filter(item => item.date >= min && item.date <= max)
 }
+
+const COMPOSE_INSPIRATIONS = [
+  '今天哪一瞬间让你突然想记下来？',
+  'TA 刚才说了句什么好笑的话？',
+  '记下今晚晚风的味道，或一起吃的那顿饭。',
+  '如果给今天的我们起个电影片名…',
+  '今天走过哪条还想再走一次的路？',
+  '哪一个小动作让你觉得被照顾了？',
+  '给今天的照片配一句只有你们懂的话。',
+  '你们今天一起等过什么？',
+  '今天的光落在哪儿特别好看？',
+  '哪一秒想让时间再慢一点？',
+  '还记得见面时说的第一句话吗？',
+  '今天有哪件没说出口的小事？',
+  '哪首歌配得上刚才那一幕？',
+  '记下一件平常到差点忘了的小事。',
+  '从今天带一件小东西去明天，你会选什么？',
+  '给以后翻到这里的你们留一句话。',
+]
 
 function composePlaceholder() {
   const hour = (new Date().getUTCHours() + 8) % 24
@@ -313,6 +377,8 @@ interface LivePhotoDraft {
   duration: number
 }
 
+type RemovedMedia = { index: number; image?: string; repair?: boolean; live?: LivePhotoDraft; voice?: VoiceDraft }
+
 interface ImageDragState {
   index: number
   gridLeft: number
@@ -389,9 +455,13 @@ Page({
     mediaPickerPending: false,
     posting: false,
     saved: false,
+    undoLabel: '', undoRevision: 0, moodLanding: false,
+    capsuleChoices: [] as ReturnType<typeof capsuleChoices>,
+    wishReceipt: false, wishSyncFailed: false, linkingWish: false,
     keepPublishReceipt: false,
     savedPublishId: '',
     savedPublishDate: '',
+    savedAsCapsule: false,
     savedRecapMonth: '',
     savedFootprintNotice: '',
     savedOutsideCollection: false,
@@ -409,6 +479,7 @@ Page({
     tagList: MOMENT_TAG_POST,
     tagSelected: '' as MomentTag,
     tagExplicit: null as boolean | null,
+    contextShortcutsOpen: false,
     moodOptions, ...moodView(), moodOpen: false,
     capsuleEnabled: false, editingLockedCapsule: false, unlockDate: '', unlockDateLabel: '', unlockCountdown: '',
     ...capsuleDateBounds(), wishTitle: '',
@@ -416,6 +487,7 @@ Page({
     dateShortcuts: [] as ReturnType<typeof composeDateShortcuts>,
     recentPlaces: [] as MomentLocation[],
     contentPlaceholder: composePlaceholder(),
+    inspirationPlaceholder: '',
     momentDateLabel: '今天',
     fromRecap: false,
     fromFootprint: false,
@@ -542,9 +614,15 @@ Page({
   savedExitDraft: null as { session: ReturnType<typeof captureCoupleWriteSession>; draft: ComposeDraft; form: string } | null,
   draftExitGeneration: 0,
 
+  removedMedia: null as (RemovedMedia & { expires: number; requestId: string }) | null,
+  removalTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  rememberedUnlock: '',
+  capsuleRevision: 0,
   wishFulfill: undefined as WishFulfillDraft | undefined,
 
   async onLoad(options: Record<string, string | undefined>) {
+    this.finishRemoval()
+    this.rememberedUnlock = ''
     this.loadOptions = options
     this.editId = options.id || ''
     this.draftId = this.editId ? '' : options.draftId || ''
@@ -636,11 +714,13 @@ Page({
       fromRecap,
       fromFootprint: !!visit,
       fromMomentDetail: !!(visit?.fromMomentDetail || anniversaryDateDraft?.fromMomentDetail),
-      fromCollectionTag: !!collectionTagDraft,
+      fromCollectionTag: !!collectionTagDraft && !collectionTagDraft.prefill,
       fromAnniversaryDate: !!anniversaryDateDraft,
       fromRecapDay: !!anniversaryDateDraft?.fromRecap,
       fromAlbumDay: !!anniversaryDateDraft?.fromRecap && options.fromAlbumDay === '1',
       minMomentDate,
+      contextShortcutsOpen: !this.editId && options.openDatePicker === '1',
+      capsuleChoices: capsuleChoices(maxMomentDate, minMomentDate),
       maxMomentDate, ...capsuleDateBounds(maxMomentDate), wishTitle: this.wishFulfill?.title || '',
       dateShortcuts: this.editId ? [] : composeDateShortcuts(minMomentDate, maxMomentDate),
       recentPlaces: !this.editId && session?.coupleId ? recentComposePlaces(session.coupleId) : [],
@@ -651,11 +731,16 @@ Page({
     if (visit || collectionTagDraft || anniversaryDateDraft || this.wishFulfill) {
       this.handoffDraftId ||= this.requestId
       this.draftId = this.handoffDraftId
-      const location = visit?.location ?? anniversaryDateDraft?.location
+      const prefill = collectionTagDraft?.prefill
+      const location = visit?.location ?? anniversaryDateDraft?.location ?? prefill?.location
       const tag = collectionTagDraft?.tag ?? anniversaryDateDraft?.tag
       if (location) this.setData({ location: location.name, locationFull: location,
         locationRevision: this.nextLocationRevision(location) })
       if (tag !== undefined) this.setData({ tagSelected: tag })
+      if (prefill) {
+        const { content, images } = prefill
+        this.setData({ content, ...contentFlags(content), images: [...images], canPost: this.syncCanPost(prefill) })
+      }
     } else if (!this.editId && options.newDraft === '1') this.draftId = this.requestId
     let editMoment: EditableMoment | undefined
     if (this.editId) {
@@ -1004,6 +1089,7 @@ Page({
         momentDate !== this.data.momentDate || recapMonthUnavailable !== this.data.recapMonthUnavailable ||
         momentDateLabel !== this.data.momentDateLabel || momentDateError !== this.data.momentDateError ||
         contentPlaceholder !== this.data.contentPlaceholder) {
+      if (this.data.capsuleEnabled && maxMomentDate !== this.data.maxMomentDate) this.refreshCapsuleChoices()
       this.setData({ minMomentDate, maxMomentDate, ...capsuleDateBounds(maxMomentDate),
         unlockCountdown: capsuleCountdown(this.data.unlockDate, maxMomentDate),
         momentDate, momentDateLabel, momentDateError, recapMonthUnavailable, contentPlaceholder,
@@ -1045,6 +1131,7 @@ Page({
   onShow() {
     const returning = this.pageHidden
     this.pageHidden = false
+    if (this.removedMedia && Date.now() >= this.removedMedia.expires) this.finishRemoval(true)
     syncTheme(this)
     // 返页时更新按钮版本，忽略上次可见时已排队的点击。
     if (returning) this.setData({ draftRecoveryVersion: this.data.draftRecoveryVersion + 1, imageOrderVersion: ++imageOrderVersion })
@@ -1119,6 +1206,7 @@ Page({
   },
 
   onUnload() {
+    this.finishRemoval()
     this.clearBusinessDayRefresh()
     this.photoPreview = null
     this.publishReceiptNavigation = null
@@ -1454,6 +1542,12 @@ Page({
   saveDraft(edited = false, outcome?: Pick<ComposeDraft, 'pendingResult' | 'publishCorrection' | 'existingMomentId' | 'correctionMediaPending'>,
     { refreshMedia = false, skipUnchangedWrite = false, retry = false } = {}) {
     if (this.data.draftExitNavigating) return
+    // Saving prunes unreferenced draft files. Keep the previous snapshot until undo expires.
+    if (this.removedMedia) {
+      if (!this.exitingCompose && !this.data.posting && !outcome && !retry && !this.voiceReplacement &&
+          Date.now() < this.removedMedia.expires) return
+      this.finishRemoval()
+    }
     if (edited) {
       this.pendingMediaReceipts = []
       this.trustedUploadReceipts = []
@@ -1465,17 +1559,22 @@ Page({
     const saveSession = this.isDraftIdentityCurrent() ? captureCoupleWriteSession() : null
     const editId = this.editId
     if (!this.unloaded && this.data.draftSaveStatus) this.setData({ draftSaveStatus: '' })
-    const snapshot = this.draftSnapshot(outcome)
+    const snapshot: RitualDraft = this.draftSnapshot(outcome)
     const candidate = snapshot.voiceCandidate
     const confirmVoiceCandidate = !!candidate && this.voiceReplacement === candidate
     const { content, tagSelected, momentDate, locationFull, images, video, videoCover, livePhotos, voice } = snapshot
-    const initialLocation = this.footprintVisit?.location ?? this.anniversaryDateDraft?.location ?? null
-    const untouchedLocation = !locationFull || sameComposeLocation(locationFull, initialLocation)
+    const prefill = this.collectionTagDraft?.prefill
+    const initialLocation = this.footprintVisit?.location ?? this.anniversaryDateDraft?.location ?? prefill?.location ?? null
+    const untouchedLocation = sameComposeLocation(locationFull, initialLocation) || (!prefill && !locationFull)
+    const untouchedImages = prefill
+      ? images.length === prefill.images.length && images.every((image, index) => image === prefill.images[index])
+      : !images.length
     const initialTag = this.collectionTagDraft?.tag ?? this.anniversaryDateDraft?.tag ?? ''
     const emptyNewDraft = !this.editId && !!this.initialDraftDate && !this.restoredNewDraft && !this.ownsRecording &&
-      (!content || content === this.wishFulfill?.title) && !(this.data.posting && snapshot.wishFulfill) &&
+      (prefill ? content === prefill.content : !content || content === this.wishFulfill?.title) &&
+      !(this.data.posting && (snapshot.wishFulfill || prefill)) &&
       tagSelected === initialTag && !snapshot.tagExplicit && momentDate === this.initialDraftDate && untouchedLocation &&
-      !images.length && !livePhotos.length && !video && !voice && !snapshot.pendingResult &&
+      untouchedImages && !livePhotos.length && !video && !voice && !snapshot.pendingResult &&
       !snapshot.mood && !snapshot.capsuleEnabled &&
       !snapshot.publishCorrection && !snapshot.publishDeleted && !snapshot.existingMomentId && !snapshot.missingMedia
     if (emptyNewDraft && !this.hasNewDraft) return
@@ -1720,6 +1819,7 @@ Page({
   },
 
   onOpenDraftPreview(e: WechatMiniprogram.BaseEvent) {
+    if (this.data.editingLockedCapsule) return
     const { draftPreviewOpen, canPost, editConflict, uploadFailure, missingDraftMedia, momentDateError } = this.data
     if (draftPreviewOpen || !canPost || editConflict || uploadFailure || missingDraftMedia || momentDateError ||
         !this.canUseDraftRecovery(e) || !this.canJumpFromDraftSaveArea(true)) return
@@ -1817,6 +1917,15 @@ Page({
     if (e.type === 'focus') {
       if (!posting && !pendingResult && !existingMomentId) this.setData({ textareaFocused: true })
     } else this.onContentBlur()
+  },
+
+  onRotateInspiration(e: WechatMiniprogram.BaseEvent) {
+    const { content, editing, editingLockedCapsule, saved, posting, pendingResult, existingMomentId, draftExitNavigating, inspirationPlaceholder } = this.data
+    if (!this.canUseDraftRecovery(e) || content || editing || editingLockedCapsule || saved || posting ||
+        pendingResult || existingMomentId || draftExitNavigating) return
+    const index = COMPOSE_INSPIRATIONS.indexOf(inspirationPlaceholder)
+    this.setData({ inspirationPlaceholder: COMPOSE_INSPIRATIONS[(index + 1) % COMPOSE_INSPIRATIONS.length] })
+    lightHaptic?.()
   },
 
   onContentBlur() {
@@ -2463,6 +2572,60 @@ Page({
       (!this.editId || this.editReady) && !this.data.posting && !this.data.saved && !this.data.pendingResult && !this.data.existingMomentId
   },
 
+  stageRemoval(media: RemovedMedia, undoLabel: string) {
+    this.finishRemoval()
+    const removed = { ...media, requestId: this.requestId, expires: Date.now() + 6000 }
+    this.removedMedia = removed
+    this.setData({ undoLabel, undoRevision: this.data.undoRevision + 1 })
+    this.removalTimer = setTimeout(() => {
+      if (this.removedMedia === removed) this.finishRemoval(true)
+    }, 6000)
+  },
+
+  finishRemoval(save = false) {
+    if (!this.removedMedia) return
+    const current = this.removedMedia.requestId === this.requestId
+    if (this.removalTimer !== undefined) clearTimeout(this.removalTimer)
+    this.removalTimer = undefined
+    this.removedMedia = null
+    this.setData({ undoLabel: '' })
+    if (save && current && !this.unloaded && !this.data.saved && this.isDraftIdentityCurrent()) this.saveDraft(true)
+  },
+
+  undoRemoval(event: WechatMiniprogram.BaseEvent) {
+    const removed = this.removedMedia
+    if (!removed || removed.requestId !== this.requestId || Number(event.currentTarget.dataset.revision) !== this.data.undoRevision ||
+        !this.canPickTag() || this.data.saved || this.nativeMediaPicker || this.data.draftPreviewOpen || this.exitingCompose) return
+    if (Date.now() >= removed.expires) return this.finishRemoval(true)
+    const { image, live, voice, index, repair } = removed
+    if (this.mediaSlots() < (live ? 2 : 1)) return wx.showToast({ title: '媒体数量已达上限', icon: 'none' })
+    if (voice && (this.data.voice || this.data.voiceCandidate || this.data.recording || this.data.recordPending)) {
+      return wx.showToast({ title: '请先处理当前录音', icon: 'none' })
+    }
+    const patch: Partial<typeof this.data> = {}
+    if (image) {
+      this.onImageTouchEnd()
+      this.clearImageOrder()
+      this.clearPhotoPreview()
+      const images = [...this.data.images]
+      images.splice(index, 0, image)
+      patch.images = images
+      if (repair && this.data.missingAttachments.photo && !this.data.photosForRepair.includes(image)) {
+        patch.photosForRepair = [...this.data.photosForRepair, image]
+      }
+    } else if (live) {
+      if (this.data.livePhotos.some(item => item.id === live.id)) return
+      const livePhotos = [...this.data.livePhotos]
+      livePhotos.splice(index, 0, live)
+      patch.livePhotos = livePhotos
+      patch.attachmentEditRevision = this.data.attachmentEditRevision + 1
+    } else if (voice) patch.voice = voice
+    this.finishRemoval()
+    this.setData({ ...patch, canPost: this.syncCanPost(patch) })
+    this.updateMediaRemaining()
+    this.saveDraft(true, undefined, { refreshMedia: true })
+  },
+
   setImagesAfterRemoval(images: string[]) {
     this.onImageTouchEnd()
     this.clearImageOrder()
@@ -2478,6 +2641,7 @@ Page({
     const { index: rawIndex, src } = e.currentTarget.dataset
     const index = Number(rawIndex)
     if (!Number.isInteger(index) || index < 0 || index >= this.data.images.length || this.data.images[index] !== src) return
+    this.stageRemoval({ index, image: src, repair: this.data.photosForRepair.includes(src) }, '已移除一张照片')
     this.setImagesAfterRemoval(this.data.images.filter((_, imageIndex) => imageIndex !== index))
   },
 
@@ -2496,6 +2660,7 @@ Page({
       const confirmed = await this.confirmComposeExit({ title: `移除全部 ${images.length} 张照片？`,
         content: '从这份草稿移除照片，正文和其他附件会保留。', confirmText: '移除', cancelText: '取消' })
       if (confirmed && this.attachmentRemovalPrompt === prompt && session.getCurrent() && canRemove()) {
+        this.finishRemoval()
         this.setImagesAfterRemoval([])
       }
     } finally {
@@ -2535,6 +2700,7 @@ Page({
         content: '先从编辑草稿移除，保存成功后才会更新原回忆。', confirmText: '移除', cancelText: '取消' })
       if (!confirmed || this.attachmentRemovalPrompt !== prompt || !session.getCurrent() || !canStage()) return
       if (kind === 'live') {
+        this.stageRemoval({ index, live: this.data.livePhotos[index] }, '已移除一张实况照片')
         const livePhotos = this.data.livePhotos.filter((_, i) => i !== index)
         this.setData({ livePhotos, canPost: this.syncCanPost({ livePhotos }), attachmentEditRevision: revision + 1 })
       } else if (kind === 'video') {
@@ -2577,6 +2743,8 @@ Page({
     const id = e.currentTarget.dataset.id as string
     const livePhotos = this.data.livePhotos.filter(lp => lp.id !== id)
     if (livePhotos.length === this.data.livePhotos.length) return
+    const index = this.data.livePhotos.findIndex(item => item.id === id)
+    this.stageRemoval({ index, live: this.data.livePhotos[index] }, '已移除一张实况照片')
     this.setData({ livePhotos, canPost: this.syncCanPost({ livePhotos }) })
     this.updateMediaRemaining()
     this.scheduleDraftSave()
@@ -2822,6 +2990,7 @@ Page({
         this.editId || !this.isCurrentFormAttachmentAction(e) || this.data.posting ||
         this.data.pendingResult || this.data.existingMomentId) return
     this.stopVoicePreview()
+    this.stageRemoval({ index: 0, voice }, '已移除一段 ' + voice.duration + ' 秒录音')
     this.setData({ voice: null, canPost: this.syncCanPost({ voice: null }) })
     this.updateMediaRemaining()
     this.scheduleDraftSave()
@@ -3141,27 +3310,59 @@ Page({
     this.scheduleDraftSave()
   },
 
+  onToggleContextShortcuts() {
+    if (this.canPickTag() && !this.data.editingLockedCapsule) {
+      this.setData({ contextShortcutsOpen: !this.data.contextShortcutsOpen })
+    }
+  },
+
   onToggleMood() {
-    if (this.canPickTag() && !this.data.editingLockedCapsule) this.setData({ moodOpen: !this.data.moodOpen })
+    if (this.canPickTag() && !this.data.editingLockedCapsule) this.setData({ moodOpen: !this.data.moodOpen, moodLanding: false })
   },
 
   onPickMood(e: WechatMiniprogram.BaseEvent) {
     const option = moodOptions.find(item => item.key === e.currentTarget.dataset.key)
     if (!option || !this.canPickTag() || this.data.editingLockedCapsule) return
-    this.setData({ ...moodView(option.key === this.data.mood ? '' : option.key), moodOpen: false })
+    const mood = option.key === this.data.mood ? '' : option.key
+    this.setData({ ...moodView(mood), moodOpen: false, moodLanding: !!mood })
     this.scheduleDraftSave()
   },
 
   onToggleCapsule() {
     if (this.data.wishTitle || !this.canPickTag() || (this.editId && !this.data.editingLockedCapsule)) return
     const capsuleEnabled = !this.data.capsuleEnabled
-    this.setData({ capsuleEnabled, ...capsuleDateBounds(), ...(!capsuleEnabled && { unlockDate: '', unlockDateLabel: '', unlockCountdown: '' }) })
+    if (!capsuleEnabled) this.rememberedUnlock = this.data.unlockDate
+    const unlockDate = capsuleEnabled && validCapsuleDate(this.rememberedUnlock) ? this.rememberedUnlock : ''
+    this.setData({ capsuleEnabled, ...capsuleDateBounds(), unlockDate,
+      unlockDateLabel: capsuleDateLabel(unlockDate), unlockCountdown: capsuleCountdown(unlockDate) })
+    if (capsuleEnabled) this.refreshCapsuleChoices()
     this.scheduleDraftSave()
   },
 
+  refreshCapsuleChoices() {
+    const today = todayKey()
+    const start = getCouple()?.startDate
+    const revision = ++this.capsuleRevision
+    this.setData({ capsuleChoices: capsuleChoices(today, start) })
+    if (typeof getNextAnniversary !== 'function') return
+    void getNextAnniversary().then(next => {
+      if (next && revision === this.capsuleRevision && this.isSyncFormCurrent() && this.data.capsuleEnabled && today === todayKey()) {
+        this.setData({ capsuleChoices: capsuleChoices(today, start, next.daysLeft) })
+      }
+    }).catch(() => { /* The three local dates remain usable offline. */ })
+  },
+
+  onQuickCapsuleDate(event: WechatMiniprogram.BaseEvent) {
+    const choice = this.data.capsuleChoices.find(row => row.date === event.currentTarget.dataset.date)
+    if (choice) this.setCapsuleDate(choice.date)
+  },
+
   onPickCapsuleDate(e: WechatMiniprogram.PickerChange) {
+    this.setCapsuleDate(e.detail.value)
+  },
+
+  setCapsuleDate(unlockDate: unknown) {
     if (this.data.wishTitle || !this.canPickTag() || !this.data.capsuleEnabled || (this.editId && !this.data.editingLockedCapsule)) return
-    const unlockDate = e.detail.value
     const bounds = capsuleDateBounds()
     if (!validCapsuleDate(unlockDate, bounds)) return
     this.setData({ unlockDate, unlockDateLabel: capsuleDateLabel(unlockDate), unlockCountdown: capsuleCountdown(unlockDate), ...bounds })
@@ -3187,6 +3388,7 @@ Page({
   },
 
   canChangeMomentDate() {
+    if (this.data.editingLockedCapsule) return false
     return this.isSyncFormCurrent() && !this.data.draftExitNavigating && !this.draftBlocked() && !this.data.saved &&
       !this.data.posting && !this.data.pendingResult && !this.data.existingMomentId && (!this.editId || this.editReady)
   },
@@ -3367,13 +3569,16 @@ Page({
     this.trustedUploadReceipts = []
     this.requestId = newPublishId()
     this.wishFulfill = undefined
+    this.rememberedUnlock = ''
+    this.capsuleRevision++
+    if (this.collectionTagDraft?.prefill) this.collectionTagDraft = { ...this.collectionTagDraft, prefill: undefined }
     const momentDate = this.initialDraftDate = todayKey()
     const minMomentDate = getCouple()?.startDate ?? this.data.minMomentDate
     this.contentDirty = false
     this.setData({
-      saved: false, keepPublishReceipt: false, savedPublishId: '', savedPublishDate: '', savedRecapMonth: '', savedFootprintNotice: '',
-      savedOutsideCollection: false, returnFailed: false,
-      ...moodView(), moodOpen: false, capsuleEnabled: false, unlockDate: '', unlockDateLabel: '', unlockCountdown: '',
+      saved: false, wishReceipt: false, wishSyncFailed: false, linkingWish: false, moodLanding: false, keepPublishReceipt: false, savedPublishId: '', savedPublishDate: '', savedRecapMonth: '', savedFootprintNotice: '',
+      savedAsCapsule: false, savedOutsideCollection: false, returnFailed: false, inspirationPlaceholder: '',
+      contextShortcutsOpen: false, ...moodView(), moodOpen: false, capsuleEnabled: false, unlockDate: '', unlockDateLabel: '', unlockCountdown: '',
       ...capsuleDateBounds(momentDate), wishTitle: '',
       draftRecoveryVersion: this.data.draftRecoveryVersion + 1,
       content: '', hasContent: false, hasTrimmedContent: false, textareaFocused: false, restoredDraftContent: false, resumeContentCursor: null, draftPreviewOpen: false, draftCoverPicker: 0,
@@ -3461,12 +3666,15 @@ Page({
         await this.navigateComposeReturn('navigateBack')
         return
       }
-      if (!openMoments && this.wishFulfill) {
+      if (!openMoments && this.data.wishReceipt) {
         const pages = getCurrentPages()
-        if (pages[pages.length - 2]?.route === 'subpages/wishes/wishes') {
-          await this.navigateComposeReturn('navigateBack')
-          return
-        }
+        const index = pages.map(page => page.route).lastIndexOf('subpages/wishes/wishes')
+        await new Promise<void>((resolve, reject) => {
+          const callbacks = { success: () => resolve(), fail: reject }
+          if (index >= 0) wx.navigateBack({ delta: pages.length - 1 - index, ...callbacks })
+          else wx.redirectTo({ url: '/subpages/wishes/wishes', ...callbacks })
+        })
+        return
       }
       if (!openMoments && this.loadOptions.recapMonth) {
         const pages = getCurrentPages()
@@ -3684,6 +3892,24 @@ Page({
     return this.openPublishReceipt('correction')
   },
 
+  async retryWishLink() {
+    const wish = this.wishFulfill
+    const { savedPublishId, savedPublishDate, saved, wishReceipt, linkingWish, wishSyncFailed, returning, openingPublishReceipt } = this.data
+    if (!wish || !saved || !wishReceipt || !wishSyncFailed || !savedPublishId || linkingWish || returning || openingPublishReceipt ||
+        !this.isSyncFormCurrent() || wish.coupleId !== this.draftIdentity?.coupleId) return
+    const session = captureCoupleWriteSession()
+    const current = () => !this.unloaded && this.data.savedPublishId === savedPublishId && this.wishFulfill === wish &&
+      !!session.getCurrent() && this.isDraftIdentityCurrent()
+    this.setData({ linkingWish: true })
+    const linked = await syncPublishedWish(wish, savedPublishId, savedPublishDate || undefined, current, true)
+    if (!current()) return
+    this.setData({ linkingWish: false, wishSyncFailed: !linked })
+    if (!this.pageHidden) {
+      if (linked) mediumHaptic?.()
+      else wx.showToast({ title: '关联未完成，请核对心愿或重试', icon: 'none' })
+    }
+  },
+
   onViewSavedPublish(event: WechatMiniprogram.BaseEvent) {
     if (Number(event.currentTarget.dataset.recovery) !== this.data.draftRecoveryVersion ||
         this.data.returning || this.data.continuingPublish) return
@@ -3833,6 +4059,7 @@ Page({
         wx.showToast({ title: '草稿未能舍弃，请稍后重试', icon: 'none' })
         return false
       }
+      this.finishRemoval()
       this.skipDraftSaveOnUnload = true
       if (this.draftTimer) clearTimeout(this.draftTimer as number)
       this.draftTimer = 0
@@ -3903,6 +4130,7 @@ Page({
   },
 
   async submitDraft(retryOriginal = false) {
+    this.finishRemoval()
     this.submitCancelled = false
     this.mediaPickAttempt++
     this.locationAttempt++
@@ -3931,9 +4159,11 @@ Page({
     const checkingSaveHint = '正在检查保存条件…'
     let canCorrect = false
     let differentMomentId = ''
+    let wishReceipt = false
     let wishSyncFailed = false
     let publishedId = ''
     let publishedDate = ''
+    let savedAsCapsule = false
     let savedFootprintNotice = ''
     let savedOutsideCollection = false
     let savedEditId: string | undefined
@@ -4151,9 +4381,13 @@ Page({
         publishedDate = published?.momentDate ?? ''
         if (publishedId && isCurrent()) {
           const wish = ritual.wishFulfill || this.wishFulfill
-          const unlockDate = published.unlockDate ?? ritual.unlockDate
-          const isLocked = published.capsuleLocked || !!(unlockDate && unlockDate > todayKey())
+          const savedUnlockDate = published.unlockDate ?? ritual.unlockDate
+          // 回执只需区分盖章样式，具体拆封日留在原记录。
+          savedAsCapsule = !!(published.capsuleLocked || savedUnlockDate)
+          const isLocked = published.capsuleLocked || !!(savedUnlockDate && savedUnlockDate > todayKey())
           if (!isLocked && wish && wish.coupleId === this.draftIdentity?.coupleId) {
+            wishReceipt = true
+            this.wishFulfill = wish
             wishSyncFailed = !(await syncPublishedWish(wish, publishedId, published.momentDate, isCurrent))
           }
           if (isCurrent() && !isLocked &&
@@ -4161,7 +4395,7 @@ Page({
             markFreshPublishPolaroid(publishedId)
           }
         }
-        savedOutsideCollection = !!this.collectionTagDraft && published.tag !== this.collectionTagDraft.tag
+        savedOutsideCollection = this.data.fromCollectionTag && published.tag !== this.collectionTagDraft?.tag
         if (isCurrent()) {
           this.rememberComposePlace(published?.location === undefined ? draft.locationFull : published.location)
           const visit = this.footprintVisit
@@ -4188,7 +4422,7 @@ Page({
       this.skipDraftSaveOnUnload = true
       try { await this.draftSaveQueue } catch { /* 发布已成功，后台草稿保存失败不影响结果 */ }
       if (!isCurrent()) return
-      const keepPublishReceipt = !this.editId && (!!(this.footprintVisit || this.collectionTagDraft || this.anniversaryDateDraft || this.data.fromRecap) ||
+      const keepPublishReceipt = !this.editId && (wishReceipt || !!(this.footprintVisit || this.collectionTagDraft || this.anniversaryDateDraft || this.data.fromRecap) ||
         (!this.loadOptions.recapMonth && (confirming || confirmOnly || this.data.publishCorrection || this.consecutiveRecording || this.pageHidden)))
       const newerDraft = !this.editId && savedDraft && !savedDraft.isCurrent()
       if (newerDraft && !keepPublishReceipt) return
@@ -4205,16 +4439,17 @@ Page({
           savedRecapMonth = publishedMonth
         }
       }
-      this.setData({ saved: true, keepPublishReceipt, savedPublishId: keepPublishReceipt ? publishedId : '',
-        savedPublishDate: keepPublishReceipt ? publishedDate : '', savedRecapMonth, savedFootprintNotice, savedOutsideCollection,
+      this.setData({ saved: true, wishReceipt, wishSyncFailed, keepPublishReceipt, savedPublishId: keepPublishReceipt ? publishedId : '',
+        savedPublishDate: keepPublishReceipt ? publishedDate : '', savedAsCapsule, savedRecapMonth, savedFootprintNotice, savedOutsideCollection,
         draftRecoveryVersion: this.data.draftRecoveryVersion + 1 })
       if (this.pageHidden) return
-      lightHaptic?.()
+      const stampHaptic = mediumHaptic ?? lightHaptic
+      stampHaptic?.()
       // 上下文起稿返回原页，由原页刷新当前结果。
       if (!this.footprintVisit && !this.collectionTagDraft && !this.anniversaryDateDraft && !this.data.fromRecap) {
         prefetchMomentsFeed(feedCacheKey(), () => listMomentsPage({ limit: 20, skip: 0, cursor: null, timelineListProjection: true }))
       }
-      wx.showToast(wishSyncFailed ? { title: '回忆已保存，赴约标记未同步', icon: 'none' } : { title: '已保存', icon: 'success' })
+      if (!wishReceipt) wx.showToast({ title: '已保存', icon: 'success' })
       if (!keepPublishReceipt) this.returnTimer = setTimeout(() => this.onReturnAfterSave(), 500)
     } catch (err) {
       if (this.submitCancelled) {

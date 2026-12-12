@@ -21,7 +21,7 @@ function availableMoment(row, coupleId) {
     !row.archived && !row.archivedAt && row.systemKind !== 'checkin'
 }
 
-function wishesService({ db, requireMember, optionalDoc, roleOf, assertAccessActive, assertTextSafe,
+function wishesService({ db, requireMember, optionalDoc, assertSpaceWriteMember, assertTextSafe,
   assertReadSucceeded, assertValidDateKey, todayKey, isLockedCapsule, pickCoverFileID, cloudFileInPath, resolveFileUrls }) {
   async function listWishes(openid, { coupleId }) {
     const { couple } = await requireMember(openid, coupleId, ['wishes'])
@@ -62,7 +62,6 @@ function wishesService({ db, requireMember, optionalDoc, roleOf, assertAccessAct
   async function write(openid, payload, action) {
     const { coupleId, version, momentId, fulfilledDate, fulfilled = true } = payload
     const adding = action === 'addWish'
-    await requireMember(openid, coupleId)
     const id = adding && payload.wishId === undefined ? randomUUID() : wishId(payload.wishId)
     const fields = {}
     if (adding || action === 'updateWish') {
@@ -73,8 +72,6 @@ function wishesService({ db, requireMember, optionalDoc, roleOf, assertAccessAct
       }
       if (payload.note !== undefined) fields.note = wishText(payload.note, 0, 140, '心愿备注')
       else if (adding) fields.note = ''
-      if (fields.title) await assertTextSafe(openid, fields.title, '心愿标题')
-      if (fields.note) await assertTextSafe(openid, fields.note, '心愿备注')
     }
     if (action === 'fulfillWish') {
       if (typeof fulfilled !== 'boolean') throw new Error('心愿实现状态无效')
@@ -88,12 +85,11 @@ function wishesService({ db, requireMember, optionalDoc, roleOf, assertAccessAct
     }
     if (!adding && (!Number.isSafeInteger(version) || version < 0)) throw new Error('心愿清单版本无效')
 
+    let review
     return db.runTransaction(async tx => {
       const spaces = tx.collection('couples')
       const couple = await optionalDoc(spaces, coupleId)
-      const role = roleOf(openid, couple)
-      if (!role) throw new Error('无权访问该空间')
-      assertAccessActive(couple)
+      const role = assertSpaceWriteMember(openid, couple)
       const items = [...(couple.wishes || [])]
       const currentVersion = couple.wishVersion || 0
       const index = items.findIndex(item => item.id === id)
@@ -109,8 +105,11 @@ function wishesService({ db, requireMember, optionalDoc, roleOf, assertAccessAct
         if (action === 'deleteWish' && !current) return { ok: true, version: currentVersion }
         if (!current) throw new Error('心愿不存在')
         if (action === 'fulfillWish') {
-          if (momentId !== undefined && !availableMoment(await optionalDoc(tx.collection('moments'), momentId), coupleId)) {
-            throw new Error('关联回忆不可用或不属于当前空间')
+          if (momentId !== undefined) {
+            const row = await optionalDoc(tx.collection('moments'), momentId)
+            if (!availableMoment(row, coupleId) || isLockedCapsule(row, todayKey())) {
+              throw new Error('关联回忆不可用或不属于当前空间')
+            }
           }
           if (current.fulfilled === fulfilled && (!fulfilled ||
               ((momentId === undefined || current.momentId === momentId) &&
@@ -132,6 +131,13 @@ function wishesService({ db, requireMember, optionalDoc, roleOf, assertAccessAct
           }
           items[index] = item
         }
+      }
+      if (fields.title || fields.note) {
+        review ??= Promise.all([
+          fields.title && assertTextSafe(openid, fields.title, '心愿标题'),
+          fields.note && assertTextSafe(openid, fields.note, '心愿备注'),
+        ])
+        await review
       }
       const nextVersion = currentVersion + 1
       const result = await spaces.doc(coupleId).update({ data: { wishes: db.command.set(items), wishVersion: nextVersion } })

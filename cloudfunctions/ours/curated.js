@@ -21,7 +21,7 @@ function mediaSummary(row) {
   return { ...(row.images?.length || row.livePhotos?.length ? { hasPhoto: true } : {}), ...(kinds.length ? { mediaLabel: kinds.join(' · ') } : {}) }
 }
 
-function curatedService({ db, requireMember, optionalDoc, roleOf, assertAccessActive, assertTextSafe, momentTextPreview,
+function curatedService({ db, requireMember, optionalDoc, assertSpaceWriteMember, assertTextSafe, assertReadSucceeded, momentTextPreview,
   todayKey: currentDate = todayKey }) {
   async function read(openid, { coupleId, bookId }) {
     const { couple } = await requireMember(openid, coupleId, ['curatedBooks'])
@@ -76,19 +76,17 @@ function curatedService({ db, requireMember, optionalDoc, roleOf, assertAccessAc
   async function write(openid, { coupleId, bookId, op, title, momentId, version }) {
     if (!validId(bookId)) throw new Error('合辑编号无效')
     if (op === 'create' || op === 'rename') {
-      await requireMember(openid, coupleId)
       title = typeof title === 'string' ? title.trim() : ''
       if (!title || title.length > 32) throw new Error('合辑名称需为 1 至 32 个字')
-      await assertTextSafe(openid, title, '合辑名称')
     } else if (op !== 'removeEmpty' && op !== 'removeBook' &&
       (!['add', 'remove', 'up', 'down'].includes(op) || typeof momentId !== 'string' || !momentId.trim() || momentId.length > 160)) {
       throw new Error('合辑操作无效')
     }
+    let review
     return db.runTransaction(async tx => {
       const spaces = tx.collection('couples')
       const couple = await optionalDoc(spaces, coupleId)
-      if (!couple || !roleOf(openid, couple)) throw new Error('无权访问该空间')
-      assertAccessActive(couple)
+      assertSpaceWriteMember(openid, couple)
       const books = couple.curatedBooks || []
       const book = books.find(item => item.id === bookId)
       if (op === 'create') {
@@ -138,7 +136,11 @@ function curatedService({ db, requireMember, optionalDoc, roleOf, assertAccessAc
         book.version++
         book.updatedAt = Date.now()
       }
-      await spaces.doc(coupleId).update({ data: { curatedBooks: books } })
+      if (op === 'create' || op === 'rename') {
+        review ??= assertTextSafe(openid, title, '合辑名称')
+        await review
+      }
+      assertReadSucceeded(await spaces.doc(coupleId).update({ data: { curatedBooks: books } }), 'couples')
       return bookId
     })
   }

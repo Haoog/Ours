@@ -71,12 +71,21 @@ function verifyHomeAndProfileControls() {
     ['wx-button', 'onEditNickname', '修改我的昵称，当前昵称小甲'],
     ['wx-button', 'onTapAuthorMemories', '查看小甲写的回忆'],
     ['wx-button', 'onTapInvite', '邀请 TA 加入这个空间'],
-    ['wx-button', 'onTapAnniversaries', '纪念日'],
-    ['wx-button', 'onTapMap', '我们的足迹'],
+    ['wx-button', 'onTapAnniversaries', '纪念日，重要日子与倒计时'],
+    ['wx-button', 'onTapMap', '我们的足迹，一起走过的城与地'],
     ['wx-button', 'onTapWishes', '未赴之约，一起想做的小事与赴约印记'],
+    ['wx-button', 'onTapLoverNotes', '偏爱手账，记下关于 TA 的小偏好'],
+    ['wx-button', 'onTapPicks', '今日签筒，今晚吃什么 · 周末去哪，摇一签'],
+    ['wx-button', 'onTapZine', '年度特刊，翻阅我们的时光年鉴'],
+    ['wx-button', 'onToggleAutoDarkroom', '入夜自动切暗房，21:00 至次日 06:00 自动护眼'],
     ['wx-button', 'onTapBackup', '备份回忆'],
     ['wx-button', 'onEditNickname', '编辑我的昵称，当前昵称小甲'],
   ])
+  for (const autoDarkroom of [false, true]) {
+    const toggle = attrs(renderProfile({ ...profileSummary, autoDarkroom }), 'theme-auto')
+    assert.equal(toggle.ariaRole, 'switch')
+    assert.equal(toggle.ariaChecked, autoDarkroom)
+  }
   assert.equal(attrs(summary, 'is-editable').ariaExpanded, false)
   assert.equal(nodes(summary).some(node => node.tag === 'wx-bottom-sheet'), false)
   const openAvatar = renderProfile({ ...profileSummary, avatarSheetOpen: true })
@@ -100,6 +109,13 @@ function verifyHomeAndProfileControls() {
   }
   const profileStyle = fs.readFileSync(pageFile('profile', 'wxss'), 'utf8')
   assert.doesNotMatch(profileStyle, /head__settings|hero__status-dot/)
+  assert.match(profileStyle, /\.quick-card-row\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/)
+  assert.match(profileStyle, /button\.quick-card\s*\{[^}]*min-height:\s*max\(44px,\s*128rpx\);/)
+  const [quickGrid] = classes(summary, 'quick-card-row')
+  assert.deepEqual(Array.from(classes(quickGrid, 'quick-card'), ({ tag, attr }) => [tag, attr.bindtap]), [
+    ['wx-button', 'onTapAnniversaries'], ['wx-button', 'onTapMap'], ['wx-button', 'onTapWishes'],
+    ['wx-button', 'onTapLoverNotes'], ['wx-button', 'onTapPicks'], ['wx-button', 'onTapZine'],
+  ])
   assert.match(profileStyle, /\.settings-copy\s*\{[^}]*min-width:\s*0;/)
   assert.match(profileStyle, /button\.settings-row\s*\{[^}]*min-height:\s*44px;/)
   assert.match(profileStyle, /\.settings-nickname,[^{}]*\{[^}]*overflow-wrap:\s*anywhere;/)
@@ -136,675 +152,24 @@ function verifyHomeAndProfileControls() {
   const renderHome = renderPage('home')
   const tree = renderHome({ ready: true })
   assert.equal(classes(tree, 'fab').length, 0)
+  assert.equal(classes(tree, 'home-picks').length, 0)
+  assert.equal(classes(renderHome({ ready: true, bound: true, sessionError: '离线' }), 'home-picks').length, 0)
+  const [picks] = classes(renderHome({ ready: true, bound: true, navigating: true }), 'home-picks')
+  assert.deepEqual([picks.tag, picks.attr.bindtap, picks.attr.ariaLabel, picks.attr.disabled],
+    ['wx-button', 'onOpenPicks', '今日签筒，今晚吃什么 · 周末去哪，摇一签', true])
+  assert.ok(picks.attr.class.split(/\s+/).includes('home-ritual-button'))
+  assert.match(fs.readFileSync(pageFile('home', 'wxss'), 'utf8'), /button\.home-ritual-button\s*\{[^}]*min-height:\s*44px;/)
   const [button] = classes(tree, 'memory-prompt')
   assert.equal(button.tag, 'wx-button')
   assert.equal(button.attr.ariaLabel, '记录一条回忆')
   assert.equal(button.attr.bindtap, 'onTapCompose')
   assert.match(fs.readFileSync(pageFile('home', 'wxss'), 'utf8'), /button\.memory-prompt--new\s*\{[^}]*min-height:\s*44px/)
   const nav = []
-  const frames = new Map()
-  let windowInfoReads = 0
-  const flushFrame = () => {
-    const pending = [...frames.values()]
-    frames.clear()
-    pending.forEach(callback => callback())
-  }
-  let saved
-  let windowInfo = { screenTop: 80, windowWidth: 375, windowHeight: 700, safeArea: { top: 104, bottom: 740 } }
   const home = loadPage('home', {
-    getWindowInfo: () => { windowInfoReads++; return windowInfo },
-    getStorageSync: () => saved,
-    setStorageSync: (key, value) => { assert.equal(key, 'OURS_HOME_FAB_POSITION_V1'); saved = { ...value } },
     navigateTo: ({ url, complete }) => { nav.push(url); complete?.() },
-  }, {}, {
-    setTimeout(callback, delay) {
-      assert.equal(delay, 16)
-      const id = Symbol()
-      frames.set(id, callback)
-      return id
-    },
-    clearTimeout: id => frames.delete(id),
   })
-  let positionWrites = 0
-  home.setData = patch => {
-    if ('fabLeft' in patch) positionWrites++
-    Object.assign(home.data, patch)
-  }
-  const position = () => [home.data.fabLeft, home.data.fabTop]
-  const url = '/pages/compose/compose'
-  home.syncFabPosition()
-  assert.deepEqual(position(), [303, 582])
-  home.onFabTap({})
-  home.onFabTouchStart(touch(350, 600))
-  home.onFabTouchEnd()
-  assert.deepEqual(nav, [url])
-  home.onFabTap(touch(350, 600))
-  assert.deepEqual(nav, [url, url])
-  home.onFabTouchStart(touch(350, 600))
-  home.onFabTouchMove(touch(345, 600))
-  assert.equal(home.data.fabDragging, false)
-  const writesBeforeBurst = positionWrites
-  const windowReadsBeforeBurst = windowInfoReads
-  for (let move = 0; move < 120; move++) home.onFabTouchMove(touch(340 - move, 580 - move))
-  home.onFabTouchMove(touch(-500, -500))
-  assert.deepEqual(position(), [303, 582])
-  assert.equal(positionWrites, writesBeforeBurst)
-  assert.equal(frames.size, 1)
-  assert.equal(windowInfoReads, windowReadsBeforeBurst)
-  flushFrame()
-  assert.equal(positionWrites, writesBeforeBurst + 1)
-  assert.deepEqual(position(), [18, 42])
-  home.onFabTouchEnd()
-  home.onFabTap({ touches: [], changedTouches: [] })
-  assert.deepEqual(nav, [url, url, url], 'a touch-free activation immediately after drag must navigate')
-  home.onFabTap({ touches: [], changedTouches: [{ clientX: 18, clientY: 42 }] })
-  assert.deepEqual(nav, [url, url, url], 'a trailing touch tap from the drag must not navigate')
-  assert.deepEqual(saved, { left: 18, top: 42 })
-  home.onFabTouchStart(touch(40, 60))
-  home.onFabTouchMove(touch(999, 999))
-  flushFrame()
-  assert.deepEqual(position(), [303, 582])
-  home.onFabTouchMove(touch(70, 80))
-  home.onFabTouchCancel()
-  assert.equal(frames.size, 0)
-  flushFrame()
-  assert.deepEqual(position(), [18, 42])
-  assert.deepEqual(saved, { left: 18, top: 42 })
-  home.onFabTap(touch(40, 60))
-  assert.equal(nav.length, 3, 'a trailing touch tap from a cancelled drag must not navigate')
-  home.onFabTouchStart(touch(40, 60))
-  home.onFabTouchEnd()
-  home.onFabTap(touch(40, 60))
-  assert.equal(nav.length, 4, 'a new touch activates normally after cancellation')
-  home.onFabTouchStart(touch(40, 60))
-  home.onFabTouchMove(touch(60, 60))
-  home.onFabTouchEnd({ touches: [], changedTouches: [{ clientX: 66, clientY: 60 }] })
-  assert.equal(frames.size, 0)
-  assert.deepEqual(saved, { left: 44, top: 42 }, '落盘采用抬手坐标，即使队列中的帧还没有执行')
-  home.onFabTouchStart(touch(60, 60))
-  home.onFabTouchEnd()
-  home.onFabTap({ touches: [], changedTouches: [{ clientX: 60, clientY: 60 }] })
-  assert.equal(nav.length, 5, 'a fresh activation using the keyboard touch sequence works after a drag')
-  saved = { left: -900, top: 999 }
-  home.syncFabPosition()
-  assert.deepEqual(position(), [18, 582])
-  windowInfo = { ...windowInfo, safeArea: { top: 47, bottom: 820 } }
-  home.onResize()
-  assert.deepEqual(position(), [18, 622], 'safe area outside the viewport adds no inset')
-  windowInfo = { ...windowInfo, safeArea: undefined }
-  saved = { left: 999, top: -900 }
-  home.onResize()
-  assert.deepEqual(position(), [303, 18], 'missing safe area uses the viewport')
-  const point = (identifier, clientX, clientY) => ({ identifier, clientX, clientY })
-  home.onFabTouchStart({ changedTouches: [point(1, 310, 30)] })
-  home.onFabTouchMove({ changedTouches: [point(2, 10, 650)] })
-  home.onFabTouchEnd({ changedTouches: [point(2, 10, 650)] })
-  assert.equal(frames.size, 0, '非主触点的移动和抬手不改变浮钮')
-  home.onFabTouchMove({ changedTouches: [point(1, 10, 650)] })
-  assert.equal(frames.size, 1)
-  home.onHide()
-  assert.equal(frames.size, 0)
-  assert.deepEqual(position(), [303, 18])
-  home.onFabTouchStart({ changedTouches: [point(1, 310, 30)] })
-  home.onFabTouchMove({ changedTouches: [point(1, 10, 650)] })
-  assert.equal(frames.size, 1)
-  home.onUnload()
-  assert.equal(frames.size, 0)
-  console.log('#110–111 native button activation, bounds, and drag frame coalescing (121 moves → 1 setData)')
-  verifyHomeFabDragEnd()
-}
-
-function verifyHomeFabDragEnd() {
-  const storageKey = 'OURS_HOME_FAB_POSITION_V1'
-  const primary = { identifier: 1, clientX: 330, clientY: 600 }
-  const secondary = { identifier: 2, clientX: 350, clientY: 610 }
-  const moved = { ...primary, clientX: 290, clientY: 540 }
-  const released = { ...primary, clientX: 230, clientY: 480 }
-  const origin = [303, 582]
-  const duringDrag = [263, 522]
-  const destination = [203, 462]
-  const bindingsByType = {
-    touchstart: 'onFabTouchStart',
-    touchmove: 'onFabTouchMove',
-    touchend: 'onFabTouchEnd',
-    touchcancel: 'onFabTouchCancel',
-  }
-
-  function fixture({ savedPosition, failedWrites = 0, readFails = false, startDragging = true, loadAtStart = true } = {}) {
-    const frames = new Map()
-    const storage = new Map()
-    const notices = []
-    const defaultWindow = { screenTop: 80, windowWidth: 375, windowHeight: 700, safeArea: { top: 104, bottom: 740 } }
-    let windowInfo = defaultWindow
-    if (savedPosition) storage.set(storageKey, savedPosition)
-    let writes = 0
-    const viewportReads = { modern: 0, legacy: 0 }
-    const getWindowInfo = () => {
-      viewportReads.modern++
-      if (windowInfo instanceof Error) throw windowInfo
-      return windowInfo
-    }
-    const wx = {
-      getWindowInfo,
-      getStorageSync(key) {
-        assert.equal(key, storageKey)
-        if (readFails) throw new Error('synthetic storage read failure')
-        return storage.get(key)
-      },
-      setStorageSync(key, value) {
-        writes++
-        if (writes <= failedWrites) throw new Error('synthetic storage failure')
-        storage.set(key, { ...value })
-      },
-      showToast: notice => notices.push({ ...notice }),
-    }
-    const mocks = {
-      getAppInstance: () => ({ waitBoot: () => Promise.resolve() }),
-      todayKey: () => '2026-01-02',
-    }
-    const timers = {
-      setTimeout(callback, delay) {
-        assert.equal(delay, 16)
-        const id = Symbol()
-        frames.set(id, callback)
-        return id
-      },
-      clearTimeout: id => frames.delete(id),
-    }
-    const position = page => [page.data.fabLeft, page.data.fabTop]
-    const open = () => {
-      const page = loadPage('home', wx, mocks, timers)
-      page.onLoad({})
-      return page
-    }
-    const home = loadAtStart ? open() : loadPage('home', wx, mocks, timers)
-    const dispatch = (type, event) => home[bindingsByType[type]]({ type, ...event })
-    const flush = () => {
-      const pending = [...frames.values()]
-      frames.clear()
-      pending.forEach(callback => callback())
-    }
-    const snapshot = () => ({
-      position: position(home), dragging: home.data.fabDragging, pending: frames.size,
-      stored: storage.get(storageKey) ?? null, writes,
-    })
-    const drag = () => {
-      dispatch('touchstart', { touches: [primary], changedTouches: [primary] })
-      dispatch('touchstart', { touches: [primary, secondary], changedTouches: [secondary] })
-      dispatch('touchmove', { touches: [secondary, moved], changedTouches: [moved] })
-    }
-    if (startDragging) drag()
-    return {
-      home, dispatch, drag, flush, snapshot, notices,
-      release: () => dispatch('touchend', { touches: [secondary], changedTouches: [released] }),
-      reload: () => position(open()),
-      setReadFailure: value => { readFails = value },
-      clearSavedPosition: () => storage.delete(storageKey),
-      viewportReads,
-      setViewportApis(modern, legacy) {
-        windowInfo = modern
-        wx.getWindowInfo = modern === undefined ? undefined : getWindowInfo
-        wx.getSystemInfoSync = legacy === undefined ? undefined : () => {
-          viewportReads.legacy++
-          if (legacy instanceof Error) throw legacy
-          return legacy
-        }
-      },
-      resize(narrow = false, windowHeight = 400) {
-        windowInfo = narrow ? { windowWidth: 250, windowHeight, screenTop: 80 } : defaultWindow
-        home.onResize()
-        return snapshot()
-      },
-    }
-  }
-
-  const resting = { position: origin, dragging: false, pending: 0, stored: null, writes: 0 }
-  const moving = { ...resting, position: duringDrag, dragging: true }
-  const finished = { ...resting, position: destination, stored: { left: 203, top: 462 }, writes: 1 }
-  const failures = []
-  let passed = 0
-  function check(name, observe, expected, round = 24, options) {
-    try {
-      const actual = observe(fixture(options))
-      console.log(`#${round} ${name}: ${JSON.stringify(actual)}`)
-      assert.deepEqual(actual, expected)
-      passed++
-    } catch (error) {
-      failures.push(new Error(name, { cause: error }))
-    }
-  }
-
-  const secondaryCancel = { touches: [moved], changedTouches: [secondary] }
-  for (const [name, renderFirst, event] of [
-    ['secondary cancel before frame', false, secondaryCancel],
-    ['secondary cancel after frame', true, secondaryCancel],
-    ['secondary-only changedTouches without an active touch list', true, { changedTouches: [secondary] }],
-    ['empty changedTouches with primary still active', false, { touches: [moved], changedTouches: [] }],
-    ['missing changedTouches with primary still active', true, { touches: [moved] }],
-  ]) {
-    check(name, ({ dispatch, flush, snapshot, release, reload }) => {
-      if (renderFirst) flush()
-      dispatch('touchcancel', event)
-      const afterCancel = snapshot()
-      flush()
-      const afterFrame = snapshot()
-      release()
-      flush()
-      return { afterCancel, afterFrame, afterRelease: snapshot(), reloaded: reload() }
-    }, {
-      afterCancel: renderFirst ? moving : { ...resting, pending: 1 },
-      afterFrame: moving, afterRelease: finished, reloaded: destination,
-    })
-  }
-
-  for (const [name, event] of [
-    ['primary second in mixed changedTouches', { touches: [], changedTouches: [secondary, moved] }],
-    ['empty changedTouches with only secondary active', { touches: [secondary], changedTouches: [] }],
-    ['missing changedTouches with no active touches', { touches: [] }],
-    ['cancel event without touch lists', {}],
-  ]) {
-    check(name, ({ dispatch, flush, snapshot, release, reload }) => {
-      flush()
-      dispatch('touchmove', { touches: [secondary, released], changedTouches: [released] })
-      dispatch('touchcancel', event)
-      const afterCancel = snapshot()
-      flush()
-      release()
-      return { afterCancel, afterRelease: snapshot(), reloaded: reload() }
-    }, { afterCancel: resting, afterRelease: resting, reloaded: origin })
-  }
-
-  check('normal drag and reload', ({ flush, snapshot, release, reload }) => {
-    flush()
-    const afterFrame = snapshot()
-    release()
-    flush()
-    return { afterFrame, afterRelease: snapshot(), reloaded: reload() }
-  }, { afterFrame: moving, afterRelease: finished, reloaded: destination })
-
-  for (const method of ['onHide', 'onResize', 'onUnload']) {
-    check(`${method} clears pending drag`, ({ home, dispatch, flush, snapshot, release, reload }) => {
-      if (method !== 'onUnload') {
-        flush()
-        dispatch('touchmove', { touches: [secondary, released], changedTouches: [released] })
-      }
-      home[method]()
-      const afterCancel = snapshot()
-      flush()
-      release()
-      return { afterCancel, afterRelease: snapshot(), reloaded: reload() }
-    }, { afterCancel: resting, afterRelease: resting, reloaded: origin })
-  }
-
-  console.log(`#24 home FAB cancellation: ${passed} passed, ${failures.length} failed, 0 skipped`)
-  const cancellationPassed = passed
-  const cancellationFailed = failures.length
-  for (const [name, event] of [
-    ['missing changedTouches', { touches: [moved] }],
-    ['empty changedTouches', { touches: [moved], changedTouches: [] }],
-    ['secondary explicitly released', { touches: [moved], changedTouches: [secondary] }],
-  ]) {
-    for (const renderFirst of [false, true]) {
-      check(`${name} ${renderFirst ? 'after' : 'before'} frame`, ({ dispatch, flush, snapshot, release, reload }) => {
-        if (renderFirst) flush()
-        dispatch('touchend', event)
-        const afterSecondaryEnd = snapshot()
-        const reopenedBeforePrimaryEnd = reload()
-        flush()
-        const afterFrame = snapshot()
-        release()
-        release()
-        return { afterSecondaryEnd, reopenedBeforePrimaryEnd, afterFrame, afterPrimaryEnd: snapshot(), reloaded: reload() }
-      }, {
-        afterSecondaryEnd: renderFirst ? moving : { ...resting, pending: 1 },
-        reopenedBeforePrimaryEnd: origin, afterFrame: moving, afterPrimaryEnd: finished, reloaded: destination,
-      }, 25)
-    }
-  }
-
-  const lastMove = { ...resting, position: duringDrag, stored: { left: 263, top: 522 }, writes: 1 }
-  for (const [name, event, expected, reloaded] of [
-    ['primary second in changedTouches', { touches: [], changedTouches: [secondary, released] }, finished, destination],
-    ['empty changedTouches and only secondary remains', { touches: [secondary], changedTouches: [] }, lastMove, duringDrag],
-    ['missing changedTouches and no touches remain', { touches: [] }, lastMove, duringDrag],
-    ['absent touch lists', {}, lastMove, duringDrag],
-  ]) {
-    check(name, ({ dispatch, flush, snapshot, reload }) => {
-      dispatch('touchend', event)
-      dispatch('touchend', event)
-      flush()
-      return { afterPrimaryEnd: snapshot(), reloaded: reload() }
-    }, { afterPrimaryEnd: expected, reloaded }, 25)
-  }
-  console.log(`#25 home FAB touchend: ${passed - cancellationPassed} passed, ${failures.length - cancellationFailed} failed, 0 skipped`)
-  const endPassed = passed
-  const endFailed = failures.length
-  const savedPosition = { left: 250, top: 500 }
-  const saved = [250, 500]
-  const nextPosition = { left: 150, top: 380 }
-  const next = [150, 380]
-  const failureNotice = { title: '按钮位置未能保存，请重试', icon: 'none' }
-  for (const [name, options, renderFirst, expected] of [
-    ['first save fails before frame', { failedWrites: 1 }, false,
-      { afterRelease: { ...resting, writes: 1 }, reloaded: origin, notices: [failureNotice] }],
-    ['replacement save fails after frame', { savedPosition, failedWrites: 1 }, true,
-      { afterRelease: { ...resting, position: saved, stored: savedPosition, writes: 1 }, reloaded: saved, notices: [failureNotice] }],
-    ['replacement save succeeds', { savedPosition }, true,
-      { afterRelease: { ...resting, position: next, stored: nextPosition, writes: 1 }, reloaded: next, notices: [] }],
-  ]) {
-    check(name, ({ flush, release, snapshot, reload, notices }) => {
-      if (renderFirst) flush()
-      release()
-      release()
-      flush()
-      return { afterRelease: snapshot(), reloaded: reload(), notices }
-    }, expected, 26, options)
-  }
-  check('retry starts from the restored position', ({ drag, flush, release, snapshot, reload, notices }) => {
-    flush()
-    release()
-    drag()
-    flush()
-    release()
-    return { afterRetry: snapshot(), reloaded: reload(), notices }
-  }, {
-    afterRetry: { ...resting, position: next, stored: nextPosition, writes: 2 },
-    reloaded: next, notices: [failureNotice],
-  }, 26, { savedPosition, failedWrites: 1 })
-  console.log(`#26 home FAB storage: ${passed - endPassed} passed, ${failures.length - endFailed} failed, 0 skipped`)
-  const writePassed = passed
-  const writeFailed = failures.length
-  const idle = { startDragging: false }
-  const withSavedPosition = { ...idle, savedPosition }
-  const savedAtRest = { ...resting, position: saved, stored: savedPosition }
-  const narrowDefault = { ...resting, position: [202, 348] }
-  const narrowSaved = { ...narrowDefault, stored: savedPosition }
-  check('resize storage failure and recovery', ({ setReadFailure, resize }) => {
-    setReadFailure(true)
-    const failed = resize()
-    setReadFailure(false)
-    return { failed, recovered: resize() }
-  }, { failed: savedAtRest, recovered: savedAtRest }, 27, withSavedPosition)
-
-  check('confirmed missing position clears the saved fallback', ({ setReadFailure, clearSavedPosition, resize }) => {
-    clearSavedPosition()
-    const missing = resize(true)
-    setReadFailure(true)
-    return { missing, failed: resize() }
-  }, { missing: narrowDefault, failed: resting }, 27, withSavedPosition)
-
-  for (const readFails of [false, true]) {
-    check(`repeated narrowing and widening with ${readFails ? 'failed' : 'successful'} reads`, ({ resize, setReadFailure }) => {
-      const initialNarrow = resize(true)
-      setReadFailure(readFails)
-      return [initialNarrow, resize(true), resize(), resize(true), resize()]
-    }, [narrowSaved, narrowSaved, savedAtRest, narrowSaved, savedAtRest], 27, withSavedPosition)
-  }
-
-  for (const readFails of [false, true]) {
-    const widthClamped = { ...savedAtRest, position: [202, 500] }
-    check(`resize cancels uncommitted drag with ${readFails ? 'failed' : 'successful'} read`, ({ dispatch, drag, flush, resize, setReadFailure, snapshot, release }) => {
-      drag()
-      flush()
-      dispatch('touchmove', { touches: [secondary, released], changedTouches: [released] })
-      const dragging = snapshot()
-      setReadFailure(readFails)
-      const resized = resize(true, 700)
-      flush()
-      release()
-      const afterRelease = snapshot()
-      return { dragging, resized, afterRelease, widened: resize() }
-    }, {
-      dragging: { ...savedAtRest, position: [210, 440], dragging: true, pending: 1 },
-      resized: widthClamped, afterRelease: widthClamped, widened: savedAtRest,
-    }, 27, withSavedPosition)
-  }
-
-  for (const readFails of [false, true]) {
-    check(`cold onLoad with ${readFails ? 'failed read' : 'no saved position'}`, ({ resize, snapshot }) => ({
-      loaded: snapshot(), narrowed: resize(true), widened: resize(),
-    }), { loaded: resting, narrowed: narrowDefault, widened: resting }, 27, { ...idle, readFails })
-  }
-
-  check('a committed drag refreshes the fallback before another read', ({ drag, release, setReadFailure, resize }) => {
-    drag()
-    release()
-    setReadFailure(true)
-    return resize()
-  }, { ...resting, position: next, stored: nextPosition, writes: 1 }, 27, withSavedPosition)
-
-  check('a failed write preserves the previous fallback', ({ drag, release, setReadFailure, resize }) => {
-    drag()
-    release()
-    setReadFailure(true)
-    return resize()
-  }, { ...savedAtRest, writes: 1 }, 27, { ...withSavedPosition, failedWrites: 1 })
-
-  check('onShow shares the fallback when returning to the existing home', ({ home, setReadFailure, snapshot }) => {
-    // Isolate position sync from session refresh and midnight scheduling.
-    home.refresh = () => undefined
-    home.scheduleMidnightUpdate = () => undefined
-    home.onHide()
-    setReadFailure(true)
-    home.onShow()
-    return snapshot()
-  }, savedAtRest, 27, withSavedPosition)
-  console.log(`#27 home FAB storage reads: ${passed - writePassed} passed, ${failures.length - writeFailed} failed, 0 skipped`)
-  const readPassed = passed
-  const readFailed = failures.length
-  const modernError = new Error('modern viewport unavailable')
-  const legacyError = new Error('legacy viewport unavailable')
-  const narrowWindow = { screenTop: 80, windowWidth: 250, windowHeight: 400, safeArea: { top: 104, bottom: 480 } }
-  const narrowed = { ...savedAtRest, position: [202, 348] }
-  const viewportCase = (name, run, expected, options = withSavedPosition, round = 28) => {
-    check(name, scenario => {
-      const { home, viewportReads, snapshot, setViewportApis, dispatch } = scenario
-      home.refresh = () => undefined
-      home.scheduleMidnightUpdate = () => undefined
-      const step = action => {
-        const { modern, legacy } = viewportReads
-        let error = null
-        try {
-          action()
-        } catch (failure) {
-          error = failure.message
-        }
-        return { error, reads: [viewportReads.modern - modern, viewportReads.legacy - legacy], ...snapshot() }
-      }
-      const failBoth = () => setViewportApis(modernError, legacyError)
-      const single = (type, point) => dispatch(type, {
-        changedTouches: [point], touches: type === 'touchend' ? [] : [point],
-      })
-      return run({ ...scenario, step, failBoth, single })
-    }, expected, round, options)
-  }
-  const observed = (state, modern = 1, legacy = 1) => ({ error: null, reads: [modern, legacy], ...state })
-  viewportCase('modern throw falls back to legacy on resize', ({ home, setViewportApis, step }) => {
-    setViewportApis(modernError, { ...narrowWindow, statusBarHeight: 80 })
-    return step(() => home.onResize())
-  }, observed(narrowed))
-  viewportCase('missing modern API uses legacy bounds on cold load', ({ home, setViewportApis, step }) => {
-    setViewportApis(undefined, { ...narrowWindow, statusBarHeight: 80, safeArea: { top: 104, bottom: 450 } })
-    return step(() => home.onLoad({}))
-  }, observed({ ...narrowed, position: [202, 318] }, 0, 1), { ...withSavedPosition, loadAtStart: false })
-  viewportCase('modern API takes priority over a failing legacy API', ({ home, setViewportApis, step }) => {
-    setViewportApis(narrowWindow, legacyError)
-    return step(() => home.onResize())
-  }, observed(narrowed, 1, 0))
-  viewportCase('invalid modern dimensions fall back to valid legacy dimensions', ({ home, setViewportApis, step }) => {
-    setViewportApis({ ...narrowWindow, windowHeight: NaN }, narrowWindow)
-    return step(() => home.onResize())
-  }, observed(narrowed))
-  for (const stored of [null, savedPosition]) {
-    viewportCase(`cold load with both APIs failing and ${stored ? 'saved' : 'empty'} storage`, ({
-      home, failBoth, step, setViewportApis, single,
-    }) => {
-      failBoth()
-      const loaded = step(() => home.onLoad({}))
-      const blocked = step(() => {
-        single('touchstart', primary)
-        single('touchmove', moved)
-        single('touchend', released)
-      })
-      setViewportApis(narrowWindow, legacyError)
-      return { loaded, blocked, shown: step(() => home.onShow()) }
-    }, {
-      loaded: observed({ ...resting, position: [null, null], stored }),
-      blocked: observed({ ...resting, position: [null, null], stored }),
-      shown: observed({ ...narrowed, stored }, 1, 0),
-    }, { ...idle, loadAtStart: false, savedPosition: stored })
-  }
-  viewportCase('dual failure with no size retains trusted bounds across onShow and onResize', ({ home, failBoth, step }) => {
-    home.onHide()
-    failBoth()
-    return {
-      shown: step(() => home.onShow()),
-      resized: step(() => home.onResize({ size: { windowWidth: 0, windowHeight: 400 } })),
-    }
-  }, { shown: observed(savedAtRest), resized: observed(savedAtRest) })
-  viewportCase('dual failure during resize cancels a pending drag and uses event dimensions', ({
-    home, single, failBoth, step, flush, setViewportApis,
-  }) => {
-    single('touchstart', primary)
-    single('touchmove', moved)
-    const pending = step(() => {})
-    failBoth()
-    const resized = step(() => home.onResize({ size: { windowWidth: 250, windowHeight: 400 } }))
-    const late = step(() => {
-      flush()
-      single('touchend', released)
-    })
-    const shown = step(() => home.onShow())
-    setViewportApis(narrowWindow, legacyError)
-    return { pending, resized, late, shown, recovered: step(() => home.onResize()) }
-  }, {
-    pending: observed({ ...savedAtRest, pending: 1 }, 0, 0), resized: observed(narrowed),
-    late: observed(narrowed, 0, 0), shown: observed(narrowed), recovered: observed(narrowed, 1, 0),
-  })
-  viewportCase('dual failure blocks a new drag and legacy recovery allows a bounded single-finger save', ({
-    home, single, failBoth, step, setViewportApis, reload,
-  }) => {
-    failBoth()
-    const blocked = step(() => {
-      single('touchstart', primary)
-      single('touchmove', moved)
-      single('touchend', released)
-    })
-    setViewportApis(modernError, { ...narrowWindow, statusBarHeight: 80 })
-    const resized = step(() => home.onResize())
-    const recoveredDrag = step(() => {
-      single('touchstart', primary)
-      single('touchmove', moved)
-      single('touchend', { ...released, clientX: -1000, clientY: 2000 })
-    })
-    let reloaded
-    const reopen = step(() => { reloaded = reload() })
-    return { blocked, resized, recoveredDrag, reopen, reloaded }
-  }, {
-    blocked: observed(savedAtRest), resized: observed(narrowed),
-    recoveredDrag: observed({ ...narrowed, position: [12, 348], stored: { left: 12, top: 348 }, writes: 1 }),
-    reopen: observed({ ...narrowed, position: [12, 348], stored: { left: 12, top: 348 }, writes: 1 }),
-    reloaded: [12, 348],
-  })
-  console.log(`#28 home FAB viewport reads: ${passed - readPassed} passed, ${failures.length - readFailed} failed, 0 skipped`)
-  const resizePassed = passed
-  const resizeFailed = failures.length
-  const resizeCase = (name, run, expected) => viewportCase(name, run, expected, withSavedPosition, 29)
-  const narrowSize = { windowWidth: 250, windowHeight: 400 }
-  const narrowSafeWindow = { ...narrowWindow, safeArea: { top: 104, bottom: 450 } }
-  const narrowSafe = { ...narrowed, position: [202, 318] }
-  const staleWindow = { screenTop: 80, windowWidth: 375, windowHeight: 700, safeArea: { top: 260, bottom: 380 } }
-  resizeCase('matching modern metrics preserve the safe area', ({ home, setViewportApis, step }) => {
-    setViewportApis(narrowSafeWindow, staleWindow)
-    return step(() => home.onResize({ size: narrowSize }))
-  }, observed(narrowSafe, 1, 0))
-  resizeCase('matching legacy metrics win while modern lags, including onShow and touch', ({
-    home, setViewportApis, step, single,
-  }) => {
-    setViewportApis(staleWindow, { ...narrowSafeWindow, statusBarHeight: 80 })
-    const resized = step(() => home.onResize({ size: narrowSize }))
-    const shown = step(() => home.onShow())
-    const dragged = step(() => {
-      single('touchstart', primary)
-      single('touchmove', moved)
-      single('touchend', { ...released, clientX: -1000, clientY: 2000 })
-    })
-    return { resized, shown, dragged }
-  }, {
-    resized: observed(narrowSafe), shown: observed(narrowSafe),
-    dragged: observed({ ...narrowSafe, position: [12, 318], stored: { left: 12, top: 318 }, writes: 1 }),
-  })
-  resizeCase('lagging APIs use event bounds, cancel pending drag and block stale touch writes', ({
-    home, setViewportApis, step, single, flush,
-  }) => {
-    single('touchstart', primary)
-    single('touchmove', moved)
-    const pending = step(() => {})
-    setViewportApis(staleWindow, staleWindow)
-    const resized = step(() => home.onResize({ size: narrowSize }))
-    const late = step(() => {
-      flush()
-      single('touchend', released)
-    })
-    const shown = step(() => home.onShow())
-    const blocked = step(() => {
-      single('touchstart', primary)
-      single('touchmove', moved)
-      single('touchend', released)
-    })
-    return { pending, resized, late, shown, blocked }
-  }, {
-    pending: observed({ ...savedAtRest, pending: 1 }, 0, 0), resized: observed(narrowed),
-    late: observed(narrowed, 0, 0), shown: observed(narrowed), blocked: observed(narrowed),
-  })
-  resizeCase('consecutive resize events supersede lagging dimensions until APIs catch up', ({
-    home, setViewportApis, step,
-  }) => {
-    setViewportApis({ ...staleWindow, safeArea: undefined }, staleWindow)
-    const first = step(() => home.onResize({ size: narrowSize }))
-    const smaller = { windowWidth: 125, windowHeight: 300 }
-    setViewportApis(narrowSafeWindow, narrowWindow)
-    const second = step(() => home.onResize({ size: smaller }))
-    const repeated = step(() => home.onResize({ size: smaller }))
-    const withoutSize = step(() => home.onResize())
-    setViewportApis({ ...smaller, screenTop: 80, safeArea: { top: 104, bottom: 350 } }, legacyError)
-    const caughtUp = step(() => home.onShow())
-    setViewportApis(narrowSafeWindow, legacyError)
-    const changed = step(() => home.onResize())
-    setViewportApis({ windowWidth: 375, windowHeight: 700 }, legacyError)
-    const expanded = step(() => home.onResize({ size: { windowWidth: 375, windowHeight: 700 } }))
-    return { first, second, repeated, withoutSize, caughtUp, changed, expanded }
-  }, {
-    first: observed(narrowed), second: observed({ ...narrowed, position: [101, 274] }),
-    repeated: observed({ ...narrowed, position: [101, 274] }),
-    withoutSize: observed({ ...narrowed, position: [101, 274] }),
-    caughtUp: observed({ ...narrowed, position: [101, 244] }, 1, 0),
-    changed: observed(narrowSafe, 1, 0), expanded: observed(savedAtRest, 1, 0),
-  })
-  resizeCase('touch resumes with matching bounds when modern catches up', ({ home, setViewportApis, step, single }) => {
-    setViewportApis({ ...staleWindow, safeArea: undefined }, legacyError)
-    const resized = step(() => home.onResize({ size: narrowSize }))
-    setViewportApis(narrowSafeWindow, legacyError)
-    const dragged = step(() => {
-      single('touchstart', primary)
-      single('touchmove', moved)
-      single('touchend', { ...released, clientX: -1000, clientY: 2000 })
-    })
-    return { resized, dragged }
-  }, {
-    resized: observed(narrowed),
-    dragged: observed({ ...narrowSafe, position: [12, 318], stored: { left: 12, top: 318 }, writes: 1 }, 1, 0),
-  })
-  resizeCase('repeated event retains the last matching safe area during API lag', ({ home, setViewportApis, step }) => {
-    setViewportApis(narrowSafeWindow, legacyError)
-    const matched = step(() => home.onResize({ size: narrowSize }))
-    setViewportApis(staleWindow, staleWindow)
-    const repeated = step(() => home.onResize({ size: narrowSize }))
-    const shown = step(() => home.onShow())
-    return { matched, repeated, shown }
-  }, { matched: observed(narrowSafe, 1, 0), repeated: observed(narrowSafe), shown: observed(narrowSafe) })
-  console.log(`#29 home FAB resize timing: ${passed - resizePassed} passed, ${failures.length - resizeFailed} failed, 0 skipped`)
-  if (failures.length) throw new AggregateError(failures, 'Home FAB touch and position regression')
+  home[button.attr.bindtap]()
+  assert.deepEqual(nav, ['/pages/compose/compose'])
 }
 
 if (process.argv.includes('--home-profile')) {
@@ -977,10 +342,17 @@ for (const [searchKeyword, draftKeyword, label, caption] of [
 }
 assert.match(fs.readFileSync(pageFile('moments', 'wxss'), 'utf8'), /\.search-bar__clear\s*\{[^}]*\bmin-width:\s*88rpx;[^}]*\bmin-height:\s*88rpx;/)
 assert.equal(attrs(timeline, 'view-tabs').ariaRole, 'tablist')
-const tabs = root => nodes(root).filter(node => node.attr?.bindtap === 'onSwitchView')
-assert.deepEqual(Array.from(tabs(timeline), ({ attr }) => [attr.ariaRole, attr.ariaSelected]),
-  [['tab', true], ['tab', false], ['tab', false], ['tab', false]])
-assert.equal(tabs(renderMoments({ ...moments, viewMode: 'map' }))[1].attr.ariaSelected, true)
+const tabs = root => classes(classes(root, 'view-tabs')[0], 'seg-sticker')
+assert.deepEqual(Array.from(tabs(timeline), ({ attr }) => [attr.bindtap, attr.ariaRole, attr.ariaSelected]),
+  [['onSwitchView', 'tab', true], ['onSwitchView', 'tab', false], ['onSwitchView', 'tab', false], ['onSwitchView', 'tab', false]])
+const photoTabs = tabs(renderMoments({ ...moments, mediaFilter: 'image', photoAlbumMode: true }))
+assert.deepEqual(Array.from(photoTabs, ({ attr }) => [attr['data-mode'], attr.ariaSelected]),
+  [['timeline', false], ['photos', true], ['collections', false], ['recap', false]])
+const [mapButton] = classes(timeline, 'moments-tool--map')
+assert.deepEqual([mapButton.tag, mapButton.attr.bindtap, mapButton.attr['data-mode'], mapButton.attr.ariaLabel],
+  ['wx-button', 'onSwitchView', 'map', '查看足迹'])
+assert.match(fs.readFileSync(pageFile('moments', 'wxss'), 'utf8'),
+  /\.moments-tools button\.moments-tool[^{}]*\{[^}]*\bwidth:\s*44px;[^}]*\bheight:\s*44px;/)
 assert.equal(attrs(timeline, 'filters').ariaRole, 'radiogroup')
 const tagChips = root => classes(classes(root, 'filters')[0], 'filter-chip')
 assert.deepEqual(Array.from(tagChips(timeline), ({ attr }) => [attr.ariaRole, attr.ariaChecked, attr.ariaLabel]),
@@ -1128,6 +500,8 @@ const contrast = (foreground, background) => {
   return (Math.max(...colors) + 0.05) / (Math.min(...colors) + 0.05)
 }
 const startup = JSON.parse(fs.readFileSync(path.join(mini, 'app.json'), 'utf8')).tabBar
+assert.equal(startup.custom, true)
+assert.ok(startup.list.every(tab => !('iconPath' in tab) && !('selectedIconPath' in tab)))
 assert.ok(contrast(startup.color, startup.backgroundColor) >= 4.5)
 assert.ok(contrast(startup.selectedColor, startup.backgroundColor) >= 4.5)
 let tabBar
@@ -1247,8 +621,31 @@ emptyComponent.methods.onActionTap.call({ triggerEvent: event => emptyEvents.pus
 assert.deepEqual(emptyEvents, ['action'])
 const momentsNav = nodes(timeline).find(node => node.tag === 'wx-nav-bar')
 assert.equal(classes(momentsNav, 'view-tabs').length, 1)
-assert.deepEqual(Array.from(tabs(momentsNav), ({ attr }) => attr.ariaLabel), ['回忆', '足迹', '合辑', '回顾'])
+assert.deepEqual(Array.from(tabs(momentsNav), ({ attr }) => attr.ariaLabel), ['时间轴', '照片', '合辑', '回顾'])
 assert.match(fs.readFileSync(pageFile('moments', 'wxss'), 'utf8'), /\.view-tabs \.seg-sticker\s*\{[^}]*min-height:\s*44px;/)
+
+const zineVisits = []
+const zineToasts = []
+const recapPage = loadPage('moments', {
+  navigateTo: options => zineVisits.push(options),
+  showToast: ({ title }) => zineToasts.push(title),
+})
+recapPage.pageVisible = true
+recapPage.currentLikeOwner = () => recapPage.likeOwner
+recapPage.setData({ bootState: 'ready', viewMode: 'recap', recapYear: 2025 })
+const [zine] = classes(renderMoments(recapPage.data), 'year-imprint__zine')
+assert.deepEqual([zine.tag, zine.attr.ariaLabel, zine.attr.bindtap], ['wx-button', '翻阅 2025 年度特刊', 'onOpenZine'])
+assert.equal(classes(timeline, 'year-imprint__zine').length, 0)
+const openZine = year => recapPage[zine.attr.bindtap]({ currentTarget: { dataset: { year } } })
+openZine(2026)
+assert.equal(zineVisits.length, 0)
+openZine(zine.attr['data-year'])
+openZine(zine.attr['data-year'])
+assert.deepEqual(zineVisits.map(({ url }) => url), ['/subpages/zine/zine?year=2025'])
+zineVisits[0].fail()
+openZine(zine.attr['data-year'])
+assert.equal(zineVisits.length, 2)
+assert.deepEqual(zineToasts, ['未能打开年度特刊，请重试'])
 
 for (const navigating of [false, true]) {
   const home = renderPage('home')({ ready: true, navigating, hasRecent: true, recent: [
@@ -1287,7 +684,9 @@ for (const character of ['👩🏽‍💻', '🇨🇳', 'e\u0301', '9\uFE0F\u20E
   assert.equal(truncateText(sample, 3, '…'), sample)
 }
 const { pages, preloadRule, subpackages } = JSON.parse(fs.readFileSync(path.join(mini, 'app.json'), 'utf8'))
-assert.deepEqual(subpackages.find(({ name }) => name === 'wishes'), { root: 'subpages/wishes', name: 'wishes', pages: ['wishes'] })
+for (const name of ['wishes', 'lover-notes', 'picks', 'zine']) {
+  assert.deepEqual(subpackages.find(pkg => pkg.name === name), { root: `subpages/${name}`, name, pages: [name] })
+}
 assert.deepEqual(pages, [
   'pages/home/home',
   'pages/moments/moments',
@@ -1295,10 +694,13 @@ assert.deepEqual(pages, [
   'pages/setup/setup',
 ])
 assert.deepEqual(preloadRule, {
-  'pages/home/home': { network: 'all', packages: ['moment-detail', 'compose', 'anniversaries', 'wishes'] },
-  'pages/moments/moments': { network: 'all', packages: ['moment-detail', 'compose', 'curated', 'map'] },
-  'pages/profile/profile': { network: 'all', packages: ['anniversaries', 'map', 'bind', 'wishes'] },
+  'pages/home/home': { network: 'all', packages: ['moment-detail', 'compose', 'anniversaries', 'wishes', 'curated', 'picks'] },
+  'pages/moments/moments': { network: 'all', packages: ['moment-detail', 'compose', 'curated', 'map', 'zine'] },
+  'pages/profile/profile': { network: 'all', packages: ['anniversaries', 'map', 'bind', 'wishes', 'lover-notes', 'picks', 'zine', 'curated'] },
 })
+for (const { packages } of Object.values(preloadRule)) {
+  for (const name of ['backup', 'subpages/backup', 'cos-trial']) assert.ok(!packages.includes(name), `禁止预载 ${name}`)
+}
 console.log('Home, setup and profile native actions, legacy character boundaries, main package pages and all-network preload rules verified')
 
 async function verifyWishes() {
@@ -1345,7 +747,7 @@ async function verifyWishes() {
   const stylesheet = fs.readFileSync(file.replace(/\.ts$/, '.wxss'), 'utf8')
   assert.match(stylesheet, /button\.wish-button\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/)
   assert.match(fs.readFileSync(pageFile('home', 'wxss'), 'utf8'), /button\.home-ritual-button\s*\{[^}]*min-height:\s*44px;/)
-  assert.match(fs.readFileSync(pageFile('profile', 'wxss'), 'utf8'), /button\.quick-card--wishes\s*\{[^}]*min-height:\s*44px;/)
+  assert.match(fs.readFileSync(pageFile('moments', 'wxss'), 'utf8'), /button\.year-imprint__zine\s*\{[^}]*min-height:\s*44px;/)
   const event = id => ({ currentTarget: { dataset: { id } } })
   page.filterState(event('done'))
   assert.deepEqual(Array.from(page.data.cards, item => item.id), ['done'])

@@ -1,5 +1,6 @@
 // pages/profile/profile.ts —— 我们
 
+import { cancelCuratedSheet, onCuratedSheetReady, openCuratedSheet } from '../../utils/curated-sheet'
 import {
   getCouple,
   getIdentity,
@@ -16,8 +17,9 @@ import { invalidateCachedUrl, peekCachedUrl, resolveCloudUrl, resolveCloudUrls }
 import { pickLocalAvatar } from '../../utils/avatar'
 import { getAppInstance } from '../../app'
 import { lightHaptic } from '../../utils/haptics'
+import { getHomeWriteRevision } from '../../services/cloud-api'
 import { openMomentsContext } from '../../services/moments-list-state'
-import { getThemeId, getThemeStyle, setTheme, syncTheme, THEME_OPTIONS, ThemeId } from '../../services/theme'
+import { getThemeId, getThemeStyle, isAutoDarkroomEnabled, setAutoDarkroomEnabled, setTheme, syncTheme, THEME_OPTIONS, ThemeId } from '../../services/theme'
 import { captureCoupleWriteSession, captureSessionAccount, getSession, getVerifiedReadySession, isReadySessionFresh, syncSession } from '../../services/session'
 import { msUntilNextBusinessDay, todayKey } from '../../services/date'
 
@@ -47,6 +49,7 @@ interface EditFailure {
   isSessionCurrent: () => boolean
 }
 
+const PROFILE_READ_TTL_MS = 15_000
 const nicknameModalFailure = '未能打开昵称编辑，请重试'
 const nicknameSaveFailure = '昵称保存失败，点击编辑重试'
 const profileWriteFields = ['startDate', 'nickname', 'avatar'] as const
@@ -103,6 +106,7 @@ function getSpaceStats(couple: NonNullable<ReturnType<typeof getCouple>>) {
 
 const emptyProfile = {
   spaceStats: null as ReturnType<typeof getSpaceStats>,
+  milestoneTitle: '',
   hasProfile: false,
   youName: '你',
   themName: 'TA',
@@ -165,17 +169,31 @@ function isLocalAvatarMissing(path: string): boolean {
   }
 }
 
+function consumePendingProfilePostcard() {
+  const data = getAppInstance().globalData as { pendingProfilePostcard?: { milestoneTitle?: string; isCurrent?: () => boolean } }
+  const intent = data?.pendingProfilePostcard
+  if (!intent) return null
+  delete data.pendingProfilePostcard
+  const scope = getProfileScope()
+  const session = scope ? captureCoupleWriteSession() : null
+  const title = typeof intent.milestoneTitle === 'string' ? intent.milestoneTitle.trim().slice(0, 32) : ''
+  return { title, isCurrent: () => (!session || !!session.getCurrent()) && (intent.isCurrent?.() ?? true) }
+}
+
 function themeData(id: ThemeId, style = getThemeStyle(id)) {
   const theme = THEME_OPTIONS.find(option => option.id === id) ?? THEME_OPTIONS[0]
-  return { themeId: theme.id, themeLabel: theme.label, themeStyle: style }
+  return { themeId: theme.id, themeLabel: theme.label, themeHint: theme.hint, themeStyle: style }
 }
 
 let themeShowSequence = 0
 
 Page({
+  onCuratedSheetReady,
   data: {
+    sheetAttempt: 0,
     ...emptyProfile,
     ...themeData(getThemeId()),
+    autoDarkroom: isAutoDarkroomEnabled?.() ?? false,
     themeShowToken: 0,
     themes: THEME_OPTIONS,
     avatarSheetOpen: false,
@@ -217,6 +235,7 @@ Page({
   pendingAvatarErrors: new Map<AvatarField, number>(),
   avatarSequence: 0,
   profileReadIssue: null as 'offline' | 'unconfirmed' | null,
+  profileConfirmationReceipt: null as { at: number; writes: number; isSessionCurrent: () => boolean } | null,
   profileWriteNotices: {} as Partial<Record<ProfileWriteField, ProfileWriteNotice>>,
   editFailures: {} as Partial<Record<EditFailureField, EditFailure>>,
   avatarPicker: null as (() => boolean) | null,
@@ -225,6 +244,7 @@ Page({
   nicknameDraft: null as NicknameDraft | null,
   nicknameModal: null as (() => boolean) | null,
   unloaded: false,
+  pendingPostcard: null as ReturnType<typeof consumePendingProfilePostcard>,
   postcardPreview: '' as '' | 'starting' | 'hidden',
   dateEdit: null as { isSessionCurrent: () => boolean; saving: boolean } | null,
   dateFailure: null as (() => boolean) | null,
@@ -237,17 +257,13 @@ Page({
     const tabBar = this.getTabBar?.() as { syncTab?: (index: number) => void; refreshTheme?: () => void } | undefined
     tabBar?.syncTab?.(2)
     this.visible = true
+    this.pendingPostcard = consumePendingProfilePostcard() ?? this.pendingPostcard
     const returningFromPostcard = this.postcardPreview === 'hidden'
     this.postcardPreview = ''
     this.discardNavigation()
     if (typeof syncTheme === 'function') {
       syncTheme(this)
-      const themeId = getThemeId()
-      if (themeId !== this.data.themeId) {
-        const { themeLabel } = themeData(themeId, this.data.themeStyle)
-        this.setData({ themeId, themeLabel, themeShowToken: ++themeShowSequence })
-        tabBar?.refreshTheme?.()
-      }
+      this.onThemeBoundary()
     }
     this.syncWishProgress()
     this.updateCalendar()
@@ -268,10 +284,27 @@ Page({
     this.syncEditControls()
     if (this.data.hasProfile) this.syncProfileError()
     if (returningFromPostcard && this.displayedScope === getProfileScope()) return
+    if (this.canReuseProfile()) return this.openPendingPostcard()
     return this.refresh(true, false, true)
   },
 
+  canReuseProfile() {
+    const receipt = this.profileConfirmationReceipt
+    if (!receipt || !this.data.bound || !this.data.hasProfile || this.data.profileConfirmation !== 'confirmed' ||
+        this.data.profileError || !receipt.isSessionCurrent() || !getSession()?.couple?.memberB) return false
+    const age = Date.now() - receipt.at
+    return age >= 0 && age < PROFILE_READ_TTL_MS && receipt.writes === getHomeWriteRevision() &&
+      !this.avatarPicker && !this.avatarDraft && !this.nicknameDraft && !this.dateEdit && !this.data.dateSaveFailed &&
+      !this.data.avatarPickFailureMessage && !this.data.nicknameFailureMessage
+  },
+
+  onPullDownRefresh() {
+    return this.refresh(true, false, true).finally(() => wx.stopPullDownRefresh())
+  },
+
   onHide() {
+    this.pendingPostcard = null
+    cancelCuratedSheet(this, true)
     this.onCloseAvatarSheet()
     if (this.postcardPreview === 'starting') this.postcardPreview = 'hidden'
     if (this.visible) this.setData({ themeShowToken: ++themeShowSequence })
@@ -393,10 +426,12 @@ Page({
   clearOtherAccountProfile(scope: string) {
     if (this.displayedScope && this.displayedScope !== scope) {
       this.displayedScope = ''
+      this.profileConfirmationReceipt = null
       this.avatarSources = {}
       this.avatarFailures = new Set<AvatarField>()
       this.avatarPreviewRetries.clear()
       this.pendingAvatarErrors.clear()
+      cancelCuratedSheet(this)
       this.setData({ ...emptyProfile, avatarSheetOpen: false, postcardOpen: false, profileError: '', profileLoading: true, profileConfirmation: 'checking' })
     }
   },
@@ -412,7 +447,9 @@ Page({
     const version = ++this.refreshVersion
     const cachedScope = getProfileScope()
     this.clearOtherAccountProfile(cachedScope)
+    let confirmation: typeof this.profileConfirmationReceipt = null
     if (checkCloudReady) {
+      this.profileConfirmationReceipt = null
       const replacingRead = this.data.hasProfile && this.data.profileConfirmation === 'checking'
       this.setData({ profileConfirmation: 'checking' })
       if (cachedScope) {
@@ -431,13 +468,14 @@ Page({
       const verifiedSession = typeof getVerifiedReadySession === 'function' ? getVerifiedReadySession() : null
       const nicknameSaving = this.nicknameDraft?.saving && this.nicknameDraft.isSessionCurrent()
       const dateSaving = this.dateEdit?.saving && this.dateEdit.isSessionCurrent()
-      // 返页时重新确认篇数和绑定状态，动态写入不会更新本地会话。
+      // 动态写入不会更新本地会话，缓存失效后需重新确认篇数和绑定状态。
       const force = enteringPage || !cachedSession?.couple?.memberB || acknowledgeWriteNotice ||
         replacingRead || !!this.profileReadIssue || !verifiedSession ||
         !!this.avatarPicker?.() || nicknameSaving || dateSaving || !!draft?.isSessionCurrent() ||
         ((avatarDraft?.saving || avatarUnconfirmed) && !!avatarDraft?.isSessionCurrent()) ||
         profileWriteFields.some(field => notices[field]?.isSessionCurrent())
       const reusedSession = !force && isReadySessionFresh() ? cachedSession : null
+      const writes = getHomeWriteRevision()
       const snapshot = await syncSession(force).catch(() => null)
       if (version !== this.refreshVersion) return
       // A superseded read can return the same snapshot, but only a fresh read reconciles writes.
@@ -446,6 +484,9 @@ Page({
       const confirmed = freshSnapshot || (currentSnapshot && currentSnapshot === reusedSession)
       this.profileReadIssue = !snapshot ? 'offline' : !confirmed ? 'unconfirmed' : null
       if (freshSnapshot) {
+        if (freshSnapshot.couple?.memberB && writes !== undefined && writes === getHomeWriteRevision()) {
+          confirmation = { at: Date.now(), writes, isSessionCurrent: this.captureSession() }
+        }
         const remainingNotices = { ...this.profileWriteNotices }
         const dateNotice = notices.startDate
         if (dateNotice?.kind === 'unconfirmed' && dateNotice.startDate &&
@@ -515,6 +556,7 @@ Page({
     }
     this.avatarFailures = new Set<AvatarField>()
     const { me, partner } = this.renderProfileSummary(scope, couple, this.profileLoadError())
+    this.openPendingPostcard()
 
     const isSessionCurrent = this.captureSession()
     const cloudAvatars = [me.avatarUrl, partner?.avatarUrl].filter((url): url is string => !!url?.startsWith('cloud://'))
@@ -548,6 +590,7 @@ Page({
     const profileError = this.profileLoadError()
     if (profileError !== this.data.profileError) patch.profileError = profileError
     if (Object.keys(patch).length) this.setData(patch)
+    if (confirmation) this.profileConfirmationReceipt = confirmation
   },
 
   profileLoadError() {
@@ -744,7 +787,16 @@ Page({
     }
   },
 
-  onOpenPostcard() {
+  openPendingPostcard() {
+    const pending = this.pendingPostcard
+    if (!pending || !this.visible || this.data.profileConfirmation !== 'confirmed') return
+    this.pendingPostcard = null
+    if (pending.isCurrent() && this.data.bound) this.openPostcard(pending.title)
+  },
+
+  onOpenPostcard() { this.openPostcard('') },
+
+  openPostcard(milestoneTitle: string) {
     if (!this.visible || !this.data.bound || this.data.postcardOpen || this.data.avatarSheetOpen) return
     const scope = getProfileScope()
     if (!scope || scope !== this.displayedScope) {
@@ -757,7 +809,7 @@ Page({
     const localPath = local?.fileID === me.avatarUrl && local?.isSessionCurrent() && !isLocalAvatarMissing(local.path)
       ? local.path : ''
     this.setData({
-      postcardOpen: true,
+      milestoneTitle, postcardOpen: true, sheetAttempt: openCuratedSheet(this, () => this.onClosePostcard()),
       youAvatarSource: localPath || me.avatarUrl || '',
       themAvatarSource: partner?.avatarUrl || '',
     })
@@ -772,8 +824,9 @@ Page({
   },
 
   onClosePostcard() {
+    cancelCuratedSheet(this)
     this.postcardPreview = ''
-    if (this.data.postcardOpen) this.setData({ postcardOpen: false })
+    if (this.data.postcardOpen) this.setData({ postcardOpen: false, milestoneTitle: '' })
   },
 
   onOpenAvatarSheet(e: WechatMiniprogram.TouchEvent) {
@@ -878,19 +931,40 @@ Page({
     if (this.visible) await this.refresh()
   },
 
+  onThemeBoundary() {
+    const themeId = getThemeId()
+    const autoDarkroom = isAutoDarkroomEnabled?.() ?? false
+    if (!this.visible || (themeId === this.data.themeId && autoDarkroom === this.data.autoDarkroom)) return
+    const { themeLabel, themeHint } = themeData(themeId, this.data.themeStyle)
+    this.setData({ themeId, themeLabel, themeHint, autoDarkroom, themeShowToken: ++themeShowSequence })
+    const tabBar = this.getTabBar?.() as { refreshTheme?: () => void } | undefined
+    tabBar?.refreshTheme?.()
+  },
+
+  onToggleAutoDarkroom(e: WechatMiniprogram.BaseEvent) {
+    if (!this.visible || Number(e.currentTarget.dataset.themeShowToken) !== this.data.themeShowToken) return
+    setAutoDarkroomEnabled(!this.data.autoDarkroom)
+    lightHaptic()
+    syncTheme(this)
+    this.onThemeBoundary()
+  },
+
   onSelectTheme(e: WechatMiniprogram.BaseEvent) {
     if (!this.visible) return
     const { theme, themeShowToken } = e.currentTarget.dataset
     if (Number(themeShowToken) !== this.data.themeShowToken) return
     const option = THEME_OPTIONS.find(option => option.id === theme)
     if (!option) return
-    const changed = option.id !== this.data.themeId
+    const wasAutomatic = this.data.autoDarkroom
     const themeStyle = setTheme(option.id)
-    if (!changed) return
+    const themeId = getThemeId()
+    const autoDarkroom = isAutoDarkroomEnabled?.() ?? false
+    if (themeId === this.data.themeId && autoDarkroom === wasAutomatic) return
     lightHaptic()
-    this.setData(themeData(option.id, themeStyle))
+    this.setData({ ...themeData(themeId, themeStyle), ...(autoDarkroom !== wasAutomatic && { autoDarkroom }) })
     const tabBar = this.getTabBar?.() as { refreshTheme?: () => void } | undefined
     tabBar?.refreshTheme?.()
+    if (wasAutomatic && !autoDarkroom) wx.showToast({ title: '已切换为手动主题', icon: 'none' })
   },
 
   syncProfileError() {
@@ -1152,6 +1226,18 @@ Page({
 
   onTapMap() {
     this.openPage('/subpages/map/map', '未能打开足迹，请重试', true, true)
+  },
+
+  onTapLoverNotes() {
+    this.openPage('/subpages/lover-notes/lover-notes', '未能打开偏爱手账，请重试', true, true)
+  },
+
+  onTapPicks() {
+    this.openPage('/subpages/picks/picks', '未能打开今日签筒，请重试', true, true)
+  },
+
+  onTapZine() {
+    this.openPage('/subpages/zine/zine', '未能打开年度特刊，请重试', true, true)
   },
 
   onTapBackup() {

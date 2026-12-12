@@ -13,6 +13,7 @@ const DEFAULT_QUOTA = {
   maxMediaPerMoment: 12,
 }
 const QUOTA_FIELDS = ['maxMoments', 'maxStorageBytes', 'maxMediaItems', 'maxMediaPerMoment']
+const USAGE_VERSION = 3
 const USAGE_BATCH_SIZE = 100
 const USAGE_CONCURRENCY = 6
 const MOMENT_USAGE_FIELDS = {
@@ -41,7 +42,7 @@ const MEDIA_SIZE_CACHE_LIMIT = 1000
 const SPACE_LIST_FIELDS = {
   _id: true, createdAt: true, startDate: true, memberA: true, memberB: true,
   licenseId: true, planId: true, status: true, expiresAt: true,
-  quota: true, usage: true, usageVersion: true,
+  quota: true, usage: true, usageVersion: true, picks: true,
 }
 
 function todayKey() {
@@ -142,8 +143,20 @@ function countWithFallback(value, fallback) {
   return value != null && Number.isFinite(Number(value)) ? nonNegativeInteger(value) : fallback
 }
 
-function bytesWithFallback(value) {
-  return Number.isFinite(Number(value)) ? nonNegativeInteger(value) : 0
+function pickPhotoFileID(coupleId, item) {
+  const fileID = item?.photoFileId
+  if (typeof fileID !== 'string' || fileID.length > 2048 || /[\s\\?#]/.test(fileID)) return null
+  const match = /^cloud:\/\/[\w.-]+\/(.+)$/.exec(fileID)
+  const root = `moments/${coupleId}/picks/`
+  if (!match || !match[1].startsWith(root) || match[1].length <= root.length) return null
+  try {
+    return match[1].split('/').every(part => {
+      const decoded = decodeURIComponent(part)
+      return decoded && decoded !== '.' && decoded !== '..' && !/[\/\\%\u0000-\u001f]/.test(decoded)
+    }) ? fileID : null
+  } catch {
+    return null
+  }
 }
 
 function requestContentLength(url, method = 'HEAD') {
@@ -164,28 +177,27 @@ function requestContentLength(url, method = 'HEAD') {
       const contentLength = Number(response.headers['content-length'])
       const status = Number(response.statusCode || 0)
       const size = rangeMatch ? Number(rangeMatch[1]) : status === 206 ? NaN : contentLength
-      finish(status >= 200 && status < 300 && Number.isFinite(size) && size >= 0 ? size : 0)
+      finish(status >= 200 && status < 300 && Number.isFinite(size) && size >= 0 ? size : null)
       response.destroy()
     })
     request.once('timeout', () => {
-      finish(0)
+      finish(null)
       request.destroy()
     })
-    request.once('error', () => finish(0))
-    request.once('close', () => finish(0))
+    request.once('error', () => finish(null))
+    request.once('close', () => finish(null))
     request.end()
   })
 }
 
 async function getFileSize(url) {
   const headSize = await requestContentLength(url)
-  if (headSize > 0) return headSize
+  if (headSize !== null) return headSize
   return requestContentLength(url, 'GET')
 }
 
-async function getStorageBytes(fileIDs) {
+async function getStorageSizes(fileIDs) {
   const uniqueIDs = [...new Set(fileIDs)]
-  if (!uniqueIDs.length) return 0
 
   const sizesById = new Map(uniqueIDs.map(id => [id, mediaSizeCache.get(id)]))
   const pendingIDs = uniqueIDs.filter(id => !sizesById.get(id))
@@ -195,7 +207,7 @@ async function getStorageBytes(fileIDs) {
       const url = urls[fileID]
       if (!url) return
       const cached = mediaSizeCache.get(fileID)
-      const pending = cached || getFileSize(url).catch(() => 0)
+      const pending = cached || getFileSize(url).catch(() => null)
       sizesById.set(fileID, pending)
       if (!cached) {
         mediaSizeCache.set(fileID, pending)
@@ -203,12 +215,11 @@ async function getStorageBytes(fileIDs) {
           mediaSizeCache.delete(mediaSizeCache.keys().next().value)
         }
       }
-      if (!(await pending) && mediaSizeCache.get(fileID) === pending) mediaSizeCache.delete(fileID)
+      if ((await pending) === null && mediaSizeCache.get(fileID) === pending) mediaSizeCache.delete(fileID)
     }, 12)
   }
 
-  const sizes = await Promise.all(sizesById.values())
-  return sizes.reduce((total, size) => total + nonNegativeInteger(size), 0)
+  return new Map(await Promise.all([...sizesById].map(async ([id, size]) => [id, await size])))
 }
 
 async function getCollectionDocs(collectionName, where, field) {
@@ -264,49 +275,37 @@ function readQueryRows(res, collectionName) {
   return data
 }
 
-function usageFromDocuments(moments, rants) {
-  const postMoments = moments.filter(moment => moment.kind !== 'system')
-  return normalizeUsage({
-    momentCount: postMoments.length,
-    mediaItems:
-      postMoments.reduce(
-        (total, moment) => total + countWithFallback(moment.mediaItems, countMomentMedia(moment)),
-        0,
-      ) +
-      rants.reduce(
-        (total, rant) => total + countWithFallback(rant.mediaItems, countRantMedia(rant)),
-        0,
-      ),
-    storageBytes:
-      postMoments.reduce((total, moment) => total + bytesWithFallback(moment.mediaBytes), 0) +
-      rants.reduce((total, rant) => total + bytesWithFallback(rant.mediaBytes), 0),
+async function getSpaceUsage(coupleId, couple) {
+  const { usage, usageVersion } = couple
+  if (Number(usageVersion) === USAGE_VERSION && ['momentCount', 'mediaItems', 'storageBytes'].every(key =>
+    Number.isSafeInteger(usage?.[key]) && usage[key] >= 0)) return normalizeUsage(usage)
+  const where = { coupleId }
+  const [moments, rants] = await Promise.all([
+    getOptionalCollectionDocs('moments', where, MOMENT_USAGE_FIELDS),
+    getOptionalCollectionDocs('rants', where, RANT_USAGE_FIELDS),
+  ])
+  const posts = moments.filter(moment => moment.kind !== 'system')
+  const picks = (Array.isArray(couple.picks) ? couple.picks : []).flatMap(item => {
+    const id = pickPhotoFileID(coupleId, item)
+    return id ? [{ ids: [id], bytes: item.photoBytes, count: 1 }] : []
   })
-}
-
-async function getSpaceUsage(coupleId, storedUsage) {
-  const normalizedCoupleId = String(coupleId || '').trim()
-  if (!normalizedCoupleId) return normalizeUsage(storedUsage)
-  try {
-    const where = { coupleId: normalizedCoupleId }
-    const [moments, rants] = await Promise.all([
-      getCollectionDocs('moments', where, MOMENT_USAGE_FIELDS),
-      getOptionalCollectionDocs('rants', where, RANT_USAGE_FIELDS),
-    ])
-    const usage = usageFromDocuments(moments, rants)
-    const fileIDs = [
-      ...moments.filter(moment => moment.kind !== 'system').flatMap(collectMomentFileIDs),
-      ...rants.flatMap(collectRantFileIDs),
-    ]
-    if (fileIDs.length) {
-      const storageBytes = await getStorageBytes(fileIDs)
-      if (storageBytes > 0) usage.storageBytes = storageBytes
-    }
-    return usage
-  } catch (error) {
-    // Keep the dashboard usable in an incompletely initialized environment.
-    if (isCollectionMissingError(error)) return normalizeUsage(storedUsage)
-    throw error
+  const media = [
+    ...posts.map(moment => ({ ids: [...new Set(collectMomentFileIDs(moment))], bytes: moment.mediaBytes,
+      count: countWithFallback(moment.mediaItems, countMomentMedia(moment)) })),
+    ...rants.map(rant => ({ ids: [...new Set(collectRantFileIDs(rant))], bytes: rant.mediaBytes,
+      count: countWithFallback(rant.mediaItems, countRantMedia(rant)) })),
+    ...picks,
+  ]
+  const sizes = await getStorageSizes(media.flatMap(record => record.ids))
+  const incomplete = [...sizes.values()].some(size => size == null)
+  const initial = { momentCount: posts.length, mediaItems: 0, storageBytes: 0 }
+  for (const { ids, bytes, count } of media) {
+    initial.mediaItems += count
+    initial.storageBytes += !ids.length || (incomplete && Number.isSafeInteger(bytes) && bytes > 0)
+      ? nonNegativeInteger(bytes)
+      : ids.reduce((sum, id) => sum + (sizes.get(id) ?? 0), 0)
   }
+  return initial
 }
 
 async function mapWithConcurrency(items, worker, concurrency = USAGE_CONCURRENCY) {
@@ -329,9 +328,7 @@ async function mapWithConcurrency(items, worker, concurrency = USAGE_CONCURRENCY
 async function hydrateSpaces(documents) {
   return mapWithConcurrency(documents, async document => {
     const id = documentId(document)
-    const usage = Number(document.usageVersion) === 2
-      ? normalizeUsage(document.usage)
-      : await getSpaceUsage(id, document.usage)
+    const usage = await getSpaceUsage(id, document)
     return mapSpace(document, usage)
   })
 }
@@ -652,9 +649,7 @@ async function updateSpaceQuota(payload = {}) {
     quotaUpdatedAt: verifiedDocument.quotaUpdatedAt || updatedAt,
     _id: documentId(verifiedDocument) || coupleId,
   }
-  const responseUsage = Number(responseDocument.usageVersion) === 2
-    ? normalizeUsage(responseDocument.usage)
-    : await getSpaceUsage(coupleId, responseDocument.usage)
+  const responseUsage = await getSpaceUsage(coupleId, responseDocument)
 
   return {
     coupleId,
@@ -697,12 +692,15 @@ async function getSpaceDetail(payload = {}) {
   const document = { ...data, _id: documentId(data) || coupleId }
   const [license, usage] = await Promise.all([
     document.licenseId ? readDocument('access_codes', document.licenseId).catch(() => null) : null,
-    Number(document.usageVersion) === 2 ? normalizeUsage(document.usage) : getSpaceUsage(coupleId, document.usage),
+    getSpaceUsage(coupleId, document),
   ])
   const wishes = Array.isArray(document.wishes) ? document.wishes : []
   const done = wishes.filter(wish => wish.fulfilled === true).length
+  const picks = Array.isArray(document.picks) ? document.picks : []
   return {
     space: mapSpace(document, usage), license: omitId(license),
+    loverNoteCount: Array.isArray(document.loverNotes) ? document.loverNotes.length : 0,
+    pickCounts: { total: picks.length, photoCount: picks.filter(item => pickPhotoFileID(coupleId, item)).length },
     wishCounts: { total: wishes.length, open: wishes.length - done, done },
     wishes: wishes.slice(0, 10).map(({ id, title, category, fulfilled, fulfilledDate }) =>
       ({ id, title, category, fulfilled, fulfilledDate })),
@@ -885,6 +883,7 @@ function collectSpaceFileIDs(coupleId, couple, moments, rants) {
   for (const rant of rants) {
     for (const fileID of collectRantFileIDs(rant)) push(fileID)
   }
+  for (const item of couple?.picks || []) push(pickPhotoFileID(coupleId, item))
   push(couple?.memberA?.avatarUrl)
   push(couple?.memberB?.avatarUrl)
   const collectBackupRefs = entry => {
@@ -937,11 +936,15 @@ async function deleteCloudFiles(fileIDs) {
 async function deleteSpace(payload = {}) {
   const coupleId = String(payload.coupleId || '').trim()
   if (!coupleId) throw new Error('缺少空间 id')
-  const couple = await readDocument('couples', coupleId)
-  if (!couple) throw new Error('空间不存在')
-
   // 先暂停空间，避免删除过程中又有新的业务写入。
-  assertWriteSucceeded(await db.collection('couples').doc(coupleId).update({ status: 'revoked', deletedAt: Date.now() }), '暂停空间')
+  await db.runTransaction(async transaction => {
+    const couple = await readDocument('couples', coupleId, transaction)
+    if (!couple) throw new Error('空间不存在')
+    if (couple.status !== 'revoked' || !couple.deletedAt) {
+      assertWriteSucceeded(await transaction.collection('couples').doc(coupleId)
+        .update({ status: 'revoked', deletedAt: Date.now() }), '暂停空间')
+    }
+  })
 
   const records = {}
   for (const collectionName of SPACE_CHILD_COLLECTIONS) {
@@ -949,8 +952,15 @@ async function deleteSpace(payload = {}) {
   }
   const moments = records.moments || []
   const rants = records.rants || []
-  const fileIDs = collectSpaceFileIDs(coupleId, couple, moments, rants)
-  assertWriteSucceeded(await db.collection('couples').doc(coupleId).update({ pendingDeleteFiles: fileIDs }), '记录待清理文件')
+  // Re-read the revoked space and merge any manifest from a previous delete attempt.
+  const { fileIDs, licenseId } = await db.runTransaction(async transaction => {
+    const couple = await readDocument('couples', coupleId, transaction)
+    if (!couple || couple.status !== 'revoked' || !couple.deletedAt) throw new Error('空间删除状态已变更')
+    const fileIDs = collectSpaceFileIDs(coupleId, couple, moments, rants)
+    assertWriteSucceeded(await transaction.collection('couples').doc(coupleId)
+      .update({ pendingDeleteFiles: fileIDs }), '记录待清理文件')
+    return { fileIDs, licenseId: couple.licenseId }
+  })
 
   for (const collectionName of SPACE_CHILD_COLLECTIONS) {
     await removeDocuments(collectionName, records[collectionName] || [])
@@ -963,8 +973,8 @@ async function deleteSpace(payload = {}) {
   }
 
   const linkedCodes = await getOptionalCollectionDocs('access_codes', { coupleId })
-  if (couple.licenseId) {
-    const license = await readDocument('access_codes', couple.licenseId).catch(() => null)
+  if (licenseId) {
+    const license = await readDocument('access_codes', licenseId).catch(() => null)
     if (license && !linkedCodes.some(code => code._id === license._id)) {
       linkedCodes.push(license)
     }

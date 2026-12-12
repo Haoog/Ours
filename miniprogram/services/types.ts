@@ -104,6 +104,88 @@ export interface WishListResponse {
   counts: { total: number; open: number; done: number }
 }
 
+export type LoverNoteCategory = 'taste' | 'size' | 'wishlist' | 'habit'
+
+export interface LoverNoteItem {
+  id: string
+  aboutRole: 'A' | 'B'
+  category: LoverNoteCategory
+  label: string
+  value: string
+  pinned: boolean
+  updatedBy: 'A' | 'B'
+  createdAt: number
+  updatedAt: number
+}
+
+export interface LoverNoteListResponse {
+  items: LoverNoteItem[]
+  version: number
+}
+
+export type PickCategory = 'food' | 'place' | 'movie'
+
+export interface PickItem {
+  id: string
+  category: PickCategory
+  title: string
+  address: string
+  latitude: number | null
+  longitude: number | null
+  photoFileId: string
+  photoUrl?: string
+  note: string
+  pickedCount: number
+  lastPickedAt: number | null
+  createdBy: 'A' | 'B'
+  createdAt: number
+  updatedAt: number
+}
+
+export interface PickListResponse {
+  items: (PickItem & { photoUrl: string })[]
+  version: number
+  counts: Record<PickCategory | 'total', number>
+}
+
+export interface AnnualZineMoment {
+  id: string
+  date: string
+  caption: string
+}
+
+export interface AnnualZine {
+  year: number | 'all'
+  availableYears: number[]
+  couple: { startDate: string; daysTogether: number; memberAName: string; memberBName: string }
+  summary: {
+    momentCount: number
+    totalChars: number
+    photoCount: number
+    voiceCount: number
+    videoCount: number
+    activeDays: number
+    activeMonths: number
+    wishesFulfilled: number
+    anniversaryCount: number
+    unlockedCapsuleCount: number
+    pendingCapsuleCount: number
+  }
+  authorSplit: {
+    aCount: number
+    bCount: number
+    aChars: number
+    bChars: number
+    lateNightChampion: { role: 'A' | 'B' | null; name: string; count: number }
+  }
+  topMoods: { mood: MomentMood; count: number }[]
+  topPlaces: { name: string; count: number }[]
+  topCity: { name: string; count: number } | null
+  highlightMoments: (AnnualZineMoment & { locationName: string; coverFileId: string; coverUrl: string; mood: MomentMood })[]
+  firstMoment: AnnualZineMoment | null
+  latestMoment: AnnualZineMoment | null
+}
+
 export interface CapsuleSummaryItem {
   id: string
   unlockDate: string
@@ -339,11 +421,14 @@ export interface LatestNoteSummary {
   unreadCount: number
 }
 
+export type CommentStampId = 'hug' | 'pretty' | 'again' | 'noted' | 'cuddle' | 'yummy' | 'miss' | 'perfect'
+
 export interface MomentComment {
   id: string
   coupleId: string
   momentId: string
   content: string
+  stampId?: CommentStampId
   authorOpenid: string
   authorRole: 'A' | 'B'
   createdAt: number

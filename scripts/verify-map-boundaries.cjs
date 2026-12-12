@@ -49,14 +49,15 @@ function project(row, fields) {
 
 function loadCloud(moments, comments = [], {
   likes = [], failRead, sign, aggregate, sourceText = source, memberB, momentOrderVersion = 3, momentTimeVersion = 1,
-  onMomentDocRead, momentQueryVersion, measureFile,
+  onMomentDocRead, momentQueryVersion, measureFile, usageVersion = 2, usage, hasCapsules, now,
 } = {}) {
   const records = {
-    couples: [{ _id: coupleId, memberA: { openid: owner }, memberB, momentOrderVersion, momentTimeVersion, momentQueryVersion,
-      startDate: '2020-01-01', usageVersion: 2, usage: { momentCount: moments.length, mediaItems: 0, storageBytes: 0 } }],
+    couples: [{ _id: coupleId, memberA: { openid: owner }, memberB, momentOrderVersion, momentTimeVersion, momentQueryVersion, hasCapsules,
+      startDate: '2020-01-01', usageVersion, usage: usage ?? { momentCount: moments.length, mediaItems: 0, storageBytes: 0 } }],
     moments,
     moment_comments: comments,
     moment_likes: likes,
+    rants: [],
   }
   const queries = []
   const db = {
@@ -147,6 +148,10 @@ function loadCloud(moments, comments = [], {
   } }
   const context = { exports: {}, console, setTimeout, clearTimeout, require: id => id === 'wx-server-sdk' ? cloud
     : id === 'https' && httpsStub ? httpsStub : id === './curated' ? require('../cloudfunctions/ours/curated') : require(id) }
+  if (now) context.Date = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [now()])) }
+    static now() { return now() }
+  }
   vm.runInNewContext(sourceText, context, { filename: 'cloudfunctions/ours/index.js' })
   const invoke = (action, options) => context.exports.main({ action, payload: { coupleId, ...options } })
   return {
@@ -352,7 +357,156 @@ async function verifyCursorVersionDuringSigning() {
   console.log('PASS: deleted during cursor signing, stale cards 0, timelineChanged true, retry version 8')
 }
 
+function verifyJourneyAndCityBoardingPass() {
+  const ts = require('typescript')
+  const mini = path.join(__dirname, '../miniprogram')
+  const pagePath = path.join(mini, 'subpages/map/map')
+  const componentPath = path.join(mini, 'components/footprint-map/footprint-map')
+  const read = (base, extension) => fs.readFileSync(`${base}.${extension}`, 'utf8')
+  let themeId = 'lavender'
+  const modules = {
+    '../../utils/curated-sheet': { openCuratedSheet: () => 2, cancelCuratedSheet() {}, onCuratedSheetReady() {} },
+    '../../services/theme': { getThemeStyle: () => '', getThemeId: () => themeId, getMapTheme: () => ({}) },
+    '../../services/session': { getSession: () => ({ status: 'ready', openid: owner, coupleId }) },
+    '../../utils/haptics': { lightHaptic: () => haptics++ },
+    '../../utils/truncate-text': { truncateText: text => text },
+  }
+  const toasts = [], scrolls = []
+  let haptics = 0
+  let page, component
+  const sandbox = {
+    require: id => modules[id] ?? {}, Page: definition => { page = definition },
+    Component: definition => { component = definition },
+    wx: { showToast: toast => toasts.push(toast.title), pageScrollTo: options => scrolls.push(options.selector) },
+  }
+  for (const file of [pagePath, componentPath]) {
+    const code = ts.transpileModule(read(file, 'ts'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText
+    vm.runInNewContext(code, { exports: {}, ...sandbox }, { filename: `${file}.ts` })
+  }
+  const view = read(pagePath, 'wxml')
+  assert.match(view, /<footprint-map[^>]*polyline="{{journeyPolyline}}"/)
+  assert.match(view, /aria-role="switch"[^>]*bindtap="onToggleJourney"/)
+  assert.match(read(componentPath, 'wxml'), /<map[^>]*polyline="{{polyline}}"/)
+  assert.deepEqual(structuredClone(component.properties.polyline.value), [])
+  assert.match(view, /wx:if="{{activeCity}}" class="city-boarding-pass"[\s\S]*?bindtap="onClearPlaceSearch"/)
+
+  const scope = JSON.stringify([owner, coupleId])
+  const stop = (id, lat, first, latest, address = '上海市') => ({
+    id, name: id, latitude: lat, longitude: 121, firstMomentDate: first, latestMomentDate: latest,
+    address, searchAddress: address, momentCount: 1, latestContent: '', latestCover: '',
+  })
+  const stops = [
+    stop('late', 32, '2025-06-01', '2025-07-01'),
+    stop('fallback', 31, undefined, '2025-04-12'),
+    stop('first', 30, '2025-01-11', '2026-09-01', '苏州市'),
+    stop('invalid', 99, '2024-01-01', '2024-01-01', '其他市'),
+    stop('undated', 33, undefined, '0000-00-00', '苏州市'),
+  ]
+  Object.assign(page, {
+    visible: true, displayedScope: scope, loadSelectedStory() {},
+    setData(patch, callback) { Object.assign(this.data, patch); callback?.() },
+  })
+  page.data.empty = false
+  const event = dataset => ({ currentTarget: { dataset } })
+  const toggle = () => page.onToggleJourney(event({ mapOverviewRevision: page.data.mapOverviewRevision }))
+  const line = () => structuredClone(page.data.journeyPolyline)
+  assert.deepEqual(line(), [])
+  page.data.places = [stops[0], stops[3]]
+  toggle()
+  assert.deepEqual(line(), [])
+  assert.deepEqual(toasts, ['再多走一个地方就能连成旅途啦'])
+  page.data.places = stops
+  toggle()
+  const points = [30, 31, 32, 33].map(latitude => ({ latitude, longitude: 121 }))
+  assert.deepEqual(line(), [{ points, color: '#AD725D', width: 2, dottedLine: true }])
+  assert.deepEqual(stops.map(item => item.id), ['late', 'fallback', 'first', 'invalid', 'undated'])
+  toggle()
+  assert.deepEqual(line(), [])
+  toggle()
+  themeId = 'darkroom'
+  page.onThemeBoundary()
+  assert.deepEqual(line(), [{ points, color: '#D8A47F', width: 2, dottedLine: true }])
+  const map = {
+    properties: { selectedId: 'late', polyline: page.data.journeyPolyline },
+    data: structuredClone(component.data),
+    setData(patch) { Object.assign(this.data, patch) },
+  }
+  const updateMarkers = component.observers['places, themeId'].bind(map)
+  updateMarkers(stops.slice(0, 3), themeId)
+  assert.ok(map.data.markers.every(marker => marker.joinCluster))
+  updateMarkers([stops[0]], themeId)
+  assert.equal(map.data.markers[0].joinCluster, false)
+  page.selectPlace('first')
+  assert.equal(page.data.mapOverview, false)
+  assert.deepEqual(line(), [])
+  assert.equal(haptics, 5)
+  page.onShowAllMapPlaces(event({ placeActionRevision: page.data.placeActionRevision, mapOverviewRevision: page.data.mapOverviewRevision }))
+  assert.equal(page.data.mapOverview, true)
+  assert.deepEqual(line()[0].points, points)
+  const step = direction => page.stepStation(event({ step: direction, placeActionRevision: page.data.placeActionRevision, mapOverviewRevision: page.data.mapOverviewRevision }))
+  step(1)
+  assert.equal(page.data.selectedPlaceId, 'fallback')
+  step(-1)
+  assert.equal(page.data.selectedPlaceId, 'first')
+  const css = read(pagePath, 'wxss')
+  assert.match(css, /footprint-head__title[^}]+50rpx/)
+  assert.match(css, /city-boarding-pass__kicker\s*\{[^}]+\.13em/)
+  assert.match(view, /上一站[\s\S]*下一站/)
+  assert.match(view, /initial-index=[^>]+initial-pace=[^>]+initial-ambient=/)
+  assert.match(view, /mode="moment" edition-label=[^>]+postcardFrame.fileID/)
+  assert.match(view, /继续放映 ·/)
+  const slide = { id: 'b', momentId: 'b', fileID: 'cloud://original' }
+  page.data.reelSlides = [{ id: 'a' }, slide]
+  page.onReelPostcard({ detail: { slide, pace: 'brisk', ambient: 'rain' } })
+  assert.equal(page.data.postcardFrame.fileID, 'cloud://original')
+  page.onCloseTravelPostcard()
+  assert.equal(page.data.reelStart.index, 1)
+  assert.equal(page.data.reelStart.paused, true)
+  assert.equal(page.data.reelStart.ambient, 'rain')
+  const playback = []
+  page.selectComponent = () => ({ setPlayback: value => playback.push(value) })
+  page.onReelReady({ detail: { attempt: 1 } })
+  assert.deepEqual(playback, [])
+  page.onReelReady({ detail: { attempt: 2 } })
+  assert.deepEqual(playback, [false])
+  page.openStoryMoment = id => assert.equal(id, 'b')
+  page.onReelMoment({ detail: { slide } })
+  assert.equal(page.data.bookmark.index, 1)
+  assert.equal(page.data.bookmark.total, 2)
+  page.showReel([slide, { id: 'a' }], true)
+  assert.equal(page.data.reelStart.index, 0, '刷新后按 ID 找回当前照片')
+  assert.equal(page.data.bookmark, null)
+  page.onCloseStationReel()
+  page.onShowAllMapPlaces(event({ placeActionRevision: page.data.placeActionRevision, mapOverviewRevision: page.data.mapOverviewRevision }))
+  assert.deepEqual(line()[0].points, points)
+
+  page.data.cities = [
+    { name: '上海市', addressStationCount: 2, count: 7 },
+    { name: '苏州市', addressStationCount: 2, count: 4, firstDate: '2024-08-01' },
+  ]
+  page.onOpenPassport()
+  page.onPassportCity(event({ city: '上海市' }))
+  assert.equal(page.data.passportOpen, false)
+  assert.deepEqual(structuredClone(page.data.activeCity), {
+    name: '上海市', firstVisitMonth: '2025.04', stationCount: 2, memoryCount: 7,
+  })
+  assert.deepEqual([...page.data.placeSearchResults].map(item => item.id), ['late', 'fallback'])
+  page.onFindCityPlaces(event({ city: '苏州市' }))
+  assert.deepEqual(structuredClone(page.data.activeCity), {
+    name: '苏州市', firstVisitMonth: '2024.08', stationCount: 2, memoryCount: 4,
+  })
+  assert.deepEqual(scrolls, ['#footprint-place-search', '#footprint-place-search'])
+  page.onClearPlaceSearch(event({ searchRevision: page.data.placeSearchRevision }))
+  assert.equal(page.data.activeCity, null)
+  assert.equal(page.data.placeSearchQuery, '')
+  assert.equal(page.data.placeSearchAddressOnly, false)
+  console.log('PASS: 旅途首访排序、无效坐标拦截、暗房配色、翻站与总览连线恢复、登机牌及放映断点')
+}
+
 async function main() {
+  verifyJourneyAndCityBoardingPass()
   await verifyReportedCase()
   await verifyAdjacentBuckets()
   await verifyPagination()

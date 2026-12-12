@@ -4,6 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#F6F2EC">
+  <script>
+    (() => {
+      const colors = { warm: '#F6F2EC', peach: '#FBF5F1', mint: '#F3F6F3', sky: '#F3F6FA', darkroom: '#171514' };
+      let saved;
+      try { saved = localStorage.getItem('ours-web-theme'); } catch { /* Storage is optional. */ }
+      const theme = Object.hasOwn(colors, saved) ? saved : matchMedia('(prefers-color-scheme: dark)').matches ? 'darkroom' : 'warm';
+      document.documentElement.dataset.theme = theme;
+      document.querySelector('meta[name="theme-color"]').content = colors[theme];
+    })();
+  </script>
   <meta name="description" content="Ours，两个人的照片日记。把一起的日子，慢慢记下来。">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -84,7 +94,7 @@
                 <p>选几张照片、加一段视频，或者只写几句今天想说的话。</p>
                 <div class="home-quick-actions">
                   <button id="home-write" class="button button-primary" type="button">写一条回忆</button>
-                  <label class="button button-outline file-picker">用照片记录<input id="home-media" class="sr-only" type="file" accept=".jpg,.jpeg,.png,.gif,.webp,.avif,.bmp,.ico,.tif,.tiff,.heic,.heif,.mp4,.m4v,.mov,.webm,.ogv,.mpg,.mpeg,.3gp,.3g2,.mkv" multiple></label>
+                  <label class="button button-outline file-picker">用照片记录<input id="home-media" class="sr-only" type="file" multiple></label>
                   <button id="home-resume" class="button button-outline" type="button" hidden>继续草稿</button>
                 </div>
               </div>
@@ -178,7 +188,7 @@
           <h1>回忆册</h1>
           <div class="journal-heading-actions">
             <button class="button button-primary mobile-fab" type="button" data-new>＋ 写一条回忆</button>
-            <label class="button button-outline file-picker">加照片<input id="quick-media" class="sr-only" aria-label="添加照片开始记录" type="file" accept=".jpg,.jpeg,.png,.gif,.webp,.avif,.bmp,.ico,.tif,.tiff,.heic,.heif,.mp4,.m4v,.mov,.webm,.ogv,.mpg,.mpeg,.3gp,.3g2,.mkv" multiple></label>
+            <label class="button button-outline file-picker">加照片<input id="quick-media" class="sr-only" aria-label="添加照片开始记录" type="file" multiple></label>
             <button id="album-toggle" class="button button-outline" type="button" aria-expanded="false" aria-controls="journal-album" hidden>翻相册</button>
             <details class="mobile-tools" id="journal-tools">
               <summary>工具</summary>
@@ -260,7 +270,7 @@
         <div id="editor-media-well" class="editor-media-well" role="group" aria-labelledby="editor-media-title">
           <div class="media-heading">
             <div><span class="field-label" id="editor-media-title">照片和视频</span><p id="editor-media-hint"><span id="editor-media-count">已选 0 / 9 项</span>，每个不超过 100 MB</p><p class="editor-drop-hint">也可把文件拖到这里</p></div>
-            <label class="add-media">＋ 添加<input id="media-input" type="file" accept=".jpg,.jpeg,.png,.gif,.webp,.avif,.bmp,.ico,.tif,.tiff,.heic,.heif,.mp4,.m4v,.mov,.webm,.ogv,.mpg,.mpeg,.3gp,.3g2,.mkv" multiple aria-describedby="editor-media-hint editor-media-error"></label>
+            <label class="add-media">＋ 添加<input id="media-input" type="file" multiple aria-describedby="editor-media-hint editor-media-error"></label>
           </div>
           <p id="editor-media-error" class="form-error" role="alert" hidden></p>
           <div id="editor-media" class="editor-media"></div>

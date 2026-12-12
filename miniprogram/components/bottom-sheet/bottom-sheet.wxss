@@ -26,8 +26,12 @@
   border-top: 1rpx solid var(--c-sheet-edge);
   border-radius: 36rpx 36rpx 0 0;
   box-shadow: 0 -12rpx 36rpx rgba(var(--c-shadow-rgb), 0.22);
-  animation: sheet-rise 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: sheet-rise 280ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  transition: transform 180ms ease-out;
 }
+.sheet-panel--dragging { transition: none; }
+.sheet-handle { flex: none; width: 120px; padding: 12px 0; margin: -16rpx auto 0; touch-action: none; }
+.sheet-handle .sheet-grip { margin-bottom: 0; }
 
 .sheet-grip {
   flex: none;
@@ -104,5 +108,5 @@
 
 @media (prefers-reduced-motion: reduce) {
   .sheet-backdrop,
-  .sheet-panel { animation: none; }
+  .sheet-panel { animation: none; transition: none; }
 }

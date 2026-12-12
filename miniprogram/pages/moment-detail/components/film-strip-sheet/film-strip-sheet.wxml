@@ -1,0 +1,77 @@
+<view wx:if="{{opened}}" class="film-host" style="{{themeStyle}}">
+  <bottom-sheet visible="{{opened}}" title="暗房冲印" max-height="88vh" bind:close="onClose">
+    <scroll-view class="film-layouts" scroll-x="{{true}}" scroll-into-view="film-layout-{{layout}}" aria-label="冲印版式">
+      <view class="film-layout-list">
+        <button wx:for="{{layouts}}" wx:key="key" id="film-layout-{{item.key}}"
+          class="film-option {{layout === item.key ? 'film-option--active' : ''}}" data-layout="{{item.key}}"
+          aria-pressed="{{layout === item.key}}" aria-label="{{item.label}}，{{item.count}} 格"
+          disabled="{{busy}}" bindtap="onLayout">{{item.label}}<text class="film-option-count">{{item.count}} 格</text></button>
+      </view>
+    </scroll-view>
+    <view class="film-meta">
+      <view class="film-meta-copy">
+        <text class="film-title">{{title || layoutLabel}}</text>
+        <text class="film-count" aria-role="status">{{title ? layoutLabel + ' · ' : ''}}已选 {{selectedCount}} / {{capacity}} 格{{capacity > selectedCount ? ' · 留白 ' + (capacity - selectedCount) + ' 格' : ''}}</text>
+      </view>
+      <view class="film-segment" aria-label="片基">
+        <button class="film-option {{stock === 'darkroom' ? 'film-option--active' : ''}}" data-stock="darkroom"
+          aria-pressed="{{stock === 'darkroom'}}" disabled="{{busy}}" bindtap="onStock">暗房黑</button>
+        <button class="film-option {{stock === 'warm' ? 'film-option--active' : ''}}" data-stock="warm"
+          aria-pressed="{{stock === 'warm'}}" disabled="{{busy}}" bindtap="onStock">暖纸白</button>
+      </view>
+    </view>
+    <view class="film-effects">
+      <scroll-view class="film-stocks" scroll-x="{{true}}" scroll-into-view="film-stock-{{filmStock}}" aria-label="经典胶片调色">
+        <view class="film-layout-list">
+          <button wx:for="{{filmStocks}}" wx:key="key" id="film-stock-{{item.key}}"
+            class="film-option {{filmStock === item.key ? 'film-option--active' : ''}}" data-film-stock="{{item.key}}"
+            aria-pressed="{{filmStock === item.key}}" hover-class="u-press" disabled="{{busy}}" bindtap="onFilmStock">{{item.label}}</button>
+        </view>
+      </scroll-view>
+      <button class="film-option film-grain {{grain ? 'film-option--active' : ''}}" aria-pressed="{{grain}}"
+        hover-class="u-press" disabled="{{busy}}" bindtap="onToggleGrain"><text class="film-grain-dot" aria-hidden="true" />颗粒 · 暗角</button>
+    </view>
+    <view class="film-stage">
+      <view class="film-preview film-preview--{{layout}} film-preview--{{stock}} {{canvasError || filmError ? 'film-preview--hidden' : ''}}">
+        <canvas id="film-preview" class="film-image" type="2d" aria-hidden="true" />
+        <view wx:for="{{slots}}" wx:key="*this" class="film-slot {{index === activeSlot ? 'film-slot--active' : ''}}" style="{{item}}"
+          data-slot="{{index}}" bindtap="onSlot" aria-role="button" aria-label="替换第 {{index + 1}} 格" aria-pressed="{{activeSlot === index}}" />
+      </view>
+      <view wx:if="{{filmError}}" class="film-canvas-error" aria-role="status">{{filmError}}</view>
+      <view wx:if="{{canvasError}}" class="film-canvas-error" aria-role="status">
+        <text>冲印画布暂时无法加载</text>
+        <button class="film-link" bindtap="onRetryCanvas" disabled="{{busy || loading}}">重新加载画布</button>
+      </view>
+    </view>
+    <canvas id="film-print" class="film-print" type="2d" aria-hidden="true" />
+    <view wx:if="{{candidates.length}}" class="film-picker">
+      <view class="film-picker-heading">
+        <text class="film-count">{{activeSlot >= 0 ? '点照片替换第 ' + (activeSlot + 1) + ' 格' : '点画面选格，再点照片替换'}}</text>
+        <button wx:if="{{canUndo}}" class="film-link" bindtap="onUndoGroup" disabled="{{busy}}">撤销换组</button>
+        <button wx:if="{{candidates.length > capacity}}" class="film-link" bindtap="onNextGroup" disabled="{{busy}}">换一组</button>
+      </view>
+      <scroll-view class="film-tray" scroll-x="{{true}}" scroll-with-animation="{{true}}" scroll-into-view="film-photo-{{trayIndex}}" aria-label="候选照片">
+        <view class="film-thumbnails">
+          <view id="film-photo-{{index}}" class="film-choice" wx:for="{{tray}}" wx:key="index">
+            <button class="film-thumb {{item.order ? 'film-thumb--selected' : ''}}" data-index="{{index}}" bindtap="onSelectPhoto"
+              aria-label="{{item.label}}{{activeSlot >= 0 ? '，替换所选格' : item.order ? '，第 ' + item.order + ' 张，取消选择' : '，选择'}}" aria-pressed="{{!!item.order}}" disabled="{{busy}}">
+              <image class="film-thumb-image" mode="aspectFill" src="{{item.url}}" webp="{{true}}" data-index="{{index}}" data-src="{{item.url}}" binderror="onThumbnailError" aria-hidden="true" />
+              <text wx:if="{{item.order}}" class="film-order" aria-hidden="true">{{item.mark}}</text>
+            </button>
+            <button wx:if="{{item.order > 1}}" class="film-move" bindtap="onMovePhoto" data-index="{{index}}"
+              aria-label="将第 {{item.order}} 张前移一格" disabled="{{busy}}">前移</button>
+          </view>
+        </view>
+      </scroll-view>
+    </view>
+    <view wx:if="{{!canvasError && (loading || failedCount || selectedCount < 2)}}" class="film-status" aria-role="status">
+      <text>{{loading ? '正在加载照片…' : (failedCount ? '有 ' + failedCount + ' 张照片加载失败' : '请至少选两张照片')}}{{!loading && failedCount && selectedCount - failedCount < 2 ? '，至少需两张加载成功才能保存' : ''}}</text>
+      <button wx:if="{{!loading && failedCount}}" class="film-link" bindtap="onRetryPhotos" disabled="{{busy}}">重试</button>
+    </view>
+    <view class="film-actions">
+      <button class="film-link" bindtap="onPreviewLarge" disabled="{{busy || previewing || loading || filmError || canvasError}}">预览大图</button>
+      <button class="film-save" bindtap="onSave" loading="{{busy}}" disabled="{{busy || previewing || loading || filmError || canvasError || selectedCount - failedCount < 2}}"
+        hover-class="u-press">{{busy ? '正在冲印…' : '保存到相册'}}</button>
+    </view>
+  </bottom-sheet>
+</view>

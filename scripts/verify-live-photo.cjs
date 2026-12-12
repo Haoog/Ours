@@ -7,7 +7,7 @@ const test = require('node:test')
 const vm = require('node:vm')
 const ts = require('typescript')
 
-const componentPath = path.join(__dirname, '../miniprogram/components/live-photo/live-photo')
+const componentPath = path.join(__dirname, '../miniprogram/pages/moment-detail/components/live-photo/live-photo')
 const source = ts.transpileModule(fs.readFileSync(`${componentPath}.ts`, 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText
@@ -63,14 +63,14 @@ function setup({ cached = false, createVideoContext } = {}) {
     Component(options) { definition = options },
     exports: {},
     require(id) {
-      if (id === '../../utils/cloud-url-cache') return {
+      if (id === '../../../../utils/cloud-url-cache') return {
         peekCachedUrl: fileID => urls.get(fileID) || '',
         invalidateCachedUrl(fileID) {
           invalidated.push(fileID)
           urls.delete(fileID)
         },
       }
-      assert.equal(id, '../../services/store')
+      assert.equal(id, '../../../../services/store')
       return {
         async resolveCloudUrl(fileID) {
           if (cached && urls.has(fileID)) return urls.get(fileID)

@@ -4,11 +4,15 @@
   "navigationBarTextStyle": "black",
   "backgroundColor": "#F6F2EC",
   "usingComponents": {
-    "live-photo": "/components/live-photo/live-photo",
+    "live-photo": "./components/live-photo/live-photo",
     "empty-state": "/components/empty-state/empty-state",
     "ui-icon": "/components/ui-icon/ui-icon",
     "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
-    "voice-wave": "/components/voice-wave/voice-wave",
-    "postcard-sheet": "/components/postcard-sheet/postcard-sheet"
+    "voice-wave": "./components/voice-wave/voice-wave",
+    "postcard-sheet": "/subpages/curated/components/postcard-sheet/postcard-sheet",
+    "film-strip-sheet": "./components/film-strip-sheet/film-strip-sheet"
+  },
+  "componentPlaceholder": {
+    "postcard-sheet": "view"
   }
 }

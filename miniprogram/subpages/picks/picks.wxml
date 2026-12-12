@@ -1,0 +1,154 @@
+<view class="picks {{dark ? 'picks-dark' : ''}}" style="{{themeStyle}}">
+  <nav-bar borderless="{{true}}">
+    <button class="picks-button picks-back" bindtap="onBack" aria-label="返回" hover-class="u-press">
+      <ui-icon name="chevron-left" color="text" size="34" aria-hidden="{{true}}" />
+    </button>
+  </nav-bar>
+
+  <view class="picks-body">
+    <view class="picks-masthead">
+      <text class="picks-page-title serif" aria-role="heading">今日签筒</text>
+      <text class="picks-subtitle">把难选的小事，交给一支签</text>
+    </view>
+    <view class="picks-tabs seg-strip" aria-role="group" aria-label="选择签筒">
+      <button wx:for="{{modes}}" wx:key="id" class="picks-button picks-tab seg-sticker {{mode.id === item.id ? 'is-on' : ''}}"
+        data-id="{{item.id}}" bindtap="switchMode" aria-pressed="{{mode.id === item.id}}" disabled="{{busy || navigating}}" hover-class="u-press">{{item.label}}</button>
+    </view>
+
+    <button wx:if="{{ticket && ready}}" class="picks-button picks-stub" bindtap="reopenTicket" hover-class="u-press">今日票根 · {{ticket.title || ticket.address || '照片签'}}</button>
+    <text wx:if="{{ready && !loading && !error && pool.length}}" class="picks-shake-hint">{{sensorUnavailable ? '点按钮摇一签' : '点按钮，或轻晃手机摇一签'}}</text>
+    <view class="picks-stage">
+      <view class="picks-stage-rule" aria-hidden="{{true}}"><view /><text>✦</text><view /></view>
+      <view class="picks-stage-title picks-serif" aria-role="heading">{{mode.stamp}}</view>
+      <view class="picks-stage-status" aria-live="polite">
+        <view wx:if="{{drawing && rolling}}" class="picks-roll-entry">
+          <image wx:if="{{rolling.photoSrc && !photoStates[rolling.id].failed}}" class="picks-roll-thumb" mode="aspectFill"
+            src="{{photoStates[rolling.id].src || rolling.photoSrc}}" aria-hidden="true" />
+          <view wx:else class="picks-roll-thumb" aria-hidden="true" />
+          <text class="picks-rolling picks-serif">{{rolling.label}}</text>
+        </view>
+        <text wx:elif="{{loading}}">正在数签…</text>
+        <text wx:elif="{{error}}">{{error}}</text>
+        <text wx:elif="{{!ready}}">绑定空间后，就能一起攒签</text>
+        <text wx:elif="{{pool.length}}">筒里有 <text class="picks-stage-count picks-serif">{{pool.length}}</text> 支签</text>
+        <text wx:else>{{mode.id === 'wishes' ? '还没有未赴之约' : '筒里还空着'}}</text>
+      </view>
+      <button wx:if="{{!loading && error}}" class="picks-button picks-primary picks-shake" bindtap="refresh" hover-class="u-press">重新加载</button>
+      <button wx:elif="{{ready && !loading && !pool.length && mode.id === 'wishes'}}" class="picks-button picks-primary picks-shake" bindtap="openWishes" hover-class="u-press">去心愿清单</button>
+      <button wx:elif="{{ready && !loading && !pool.length}}" class="picks-button picks-primary picks-shake" bindtap="openEditor" disabled="{{busy}}" hover-class="u-press">放入第一支签</button>
+      <button wx:else class="picks-button picks-primary picks-shake" bindtap="shake" disabled="{{drawing || loading || busy || !ready}}" hover-class="u-press">
+        <text aria-hidden="{{true}}" class="picks-shake-mark">✧</text>{{drawing ? '摇签中…' : '摇一签'}}
+      </button>
+    </view>
+
+    <view wx:if="{{ready && !loading && !error && pool.length}}" class="picks-pool">
+      <view class="picks-pool-head">
+        <text class="picks-serif picks-pool-title" aria-role="heading">{{mode.id === 'wishes' ? '等着赴约' : '筒里的签'}}</text>
+        <button wx:if="{{mode.id === 'wishes'}}" class="picks-button picks-text-button" bindtap="openWishes" hover-class="u-press">心愿清单</button>
+        <button wx:else class="picks-button picks-text-button" bindtap="openEditor" disabled="{{drawing || busy}}" hover-class="u-press">＋ 放一支签</button>
+      </view>
+      <view wx:for="{{pool}}" wx:key="id" class="picks-row">
+        <button wx:if="{{item.photoSrc}}" class="picks-button picks-thumb" data-id="{{item.id}}" bindtap="openPickPhoto"
+          aria-label="{{photoStates[item.id].failed ? '重试加载 ' : '查看照片 '}}{{item.label}}" disabled="{{photoStates[item.id].retrying}}" hover-class="u-press">
+          <text wx:if="{{photoStates[item.id].failed}}" class="picks-photo-fallback">{{photoStates[item.id].retrying ? '加载中' : '重试'}}</text>
+          <image wx:else class="picks-thumb-image" mode="aspectFill" src="{{photoStates[item.id].src || item.photoSrc}}" lazy-load="{{true}}" webp="{{true}}"
+            data-id="{{item.id}}" data-src="{{photoStates[item.id].src || item.photoSrc}}" data-attempt="{{photoStates[item.id].attempt || 0}}" binderror="onPhotoError" aria-hidden="true" />
+        </button>
+        <view wx:else class="picks-row-number picks-serif" aria-hidden="{{true}}">{{item.numbered}}</view>
+        <view class="picks-row-main">
+          <text class="picks-row-title">{{item.label}}</text>
+          <view wx:if="{{item.address}}" class="picks-row-address">
+            <ui-icon name="pin" color="muted" size="24" aria-hidden="{{true}}" />
+            <text>{{item.address}}</text>
+          </view>
+          <text wx:if="{{item.note}}" class="picks-row-note">{{item.note}}</text>
+          <text wx:if="{{mode.id !== 'wishes'}}" class="picks-count-badge">抽中 {{item.pickedCount}} 次</text>
+        </view>
+        <view wx:if="{{mode.id !== 'wishes'}}" class="picks-row-actions">
+          <button class="picks-button picks-row-action" data-id="{{item.id}}" bindtap="openEditor" aria-label="编辑 {{item.label}}" disabled="{{drawing || busy}}" hover-class="u-press">编辑</button>
+          <button class="picks-button picks-row-action picks-row-remove" data-id="{{item.id}}" bindtap="removePick" aria-label="取出 {{item.label}}" disabled="{{drawing || busy}}" hover-class="u-press">取出</button>
+        </view>
+      </view>
+    </view>
+  </view>
+
+  <bottom-sheet visible="{{!!result}}" title="摇中的这一签" max-height="86vh" bindclose="closeResult">
+    <view wx:if="{{result}}" class="picks-sheet {{dark ? 'picks-dark' : ''}}" style="{{themeStyle}}">
+      <view class="picks-ticket">
+        <view class="picks-ticket-head">
+          <view class="picks-ticket-id">
+            <text class="picks-ticket-serial">NO. {{result.serial}}</text>
+            <text class="picks-ticket-kind">{{mode.stamp}}</text>
+          </view>
+          <text class="picks-stamp">第 {{result.pickedCount}} 次摇中</text>
+        </view>
+        <view class="picks-ticket-face">
+          <button wx:if="{{result.photoSrc}}" class="picks-button picks-photo-frame" data-id="{{result.id}}" bindtap="openPickPhoto"
+            aria-label="{{photoStates[result.id].failed ? '重试加载签面照片' : '查看签面照片'}}" disabled="{{photoStates[result.id].retrying}}" hover-class="u-press">
+            <text wx:if="{{photoStates[result.id].failed}}" class="picks-photo-fallback">{{photoStates[result.id].retrying ? '正在加载照片…' : '照片暂时打不开 · 点击重试'}}</text>
+            <image wx:else src="{{photoStates[result.id].src || result.photoSrc}}" mode="aspectFill" webp="{{true}}"
+              data-id="{{result.id}}" data-src="{{photoStates[result.id].src || result.photoSrc}}" data-attempt="{{photoStates[result.id].attempt || 0}}" binderror="onPhotoError" aria-hidden="true" />
+          </button>
+          <text wx:if="{{result.title || !result.address}}" class="picks-ticket-title picks-serif" aria-role="heading">{{result.title || result.label}}</text>
+          <button wx:if="{{result.address}}" class="picks-button picks-ticket-address" bindtap="openAddress" aria-label="{{(result.hasCoordinates ? '在地图打开 ' : '复制地址 ') + result.address}}" hover-class="u-press">
+            <ui-icon name="pin" color="accent" size="28" aria-hidden="{{true}}" />
+            <text class="picks-ticket-address-text">{{result.address}}</text>
+            <text class="picks-ticket-address-action">{{result.hasCoordinates ? '导航' : '复制'}}</text>
+          </button>
+          <text wx:if="{{result.note}}" class="picks-ticket-note">{{result.note}}</text>
+        </view>
+        <view class="picks-perforation" aria-hidden="{{true}}" />
+        <view class="picks-ticket-stub">
+          <button class="picks-button picks-secondary" bindtap="shake" disabled="{{navigating}}" hover-class="u-press">再摇一签</button>
+          <button class="picks-button picks-primary" bindtap="takeResult" disabled="{{navigating}}" hover-class="u-press">就定这个 · 收下</button>
+        </view>
+      </view>
+      <button class="picks-button picks-memory" bindtap="writeMemory" disabled="{{navigating}}" hover-class="u-press">
+        {{navigating ? '正在打开…' : mode.id === 'wishes' ? '去赴约记回忆' : '去记成回忆'}}
+        <ui-icon name="chevron-right" color="accent" size="24" aria-hidden="{{true}}" />
+      </button>
+    </view>
+  </bottom-sheet>
+
+  <bottom-sheet visible="{{editing}}" title="{{editId ? '编辑这支签' : '放一支签'}}" max-height="88vh" bindclose="stashEditor">
+    <view wx:if="{{editing}}" class="picks-sheet picks-form" style="{{themeStyle}}">
+      <text class="picks-form-hint">名称、地址、照片填任意一项或多项即可放入签筒。</text>
+      <view class="picks-field">
+        <text>名称 <text class="picks-optional">选填</text></text>
+        <input class="picks-input" value="{{form.title}}" maxlength="50" cursor-spacing="36" placeholder="{{mode.placeholder}}" placeholder-class="picks-placeholder"
+          aria-label="名称" data-field="title" bindinput="editText" disabled="{{busy || picking}}" />
+      </view>
+      <view class="picks-field">
+        <text>地址 <text class="picks-optional">选填</text></text>
+        <view class="picks-address-field">
+          <input class="picks-input" value="{{form.address}}" maxlength="120" cursor-spacing="36" placeholder="街道、商场或门牌" placeholder-class="picks-placeholder"
+            aria-label="地址" data-field="address" bindinput="editText" disabled="{{busy || picking}}" />
+          <button class="picks-button picks-secondary" bindtap="chooseLocation" disabled="{{busy || picking}}" hover-class="u-press">地图选点</button>
+        </view>
+        <view wx:if="{{form.latitude !== null && form.longitude !== null}}" class="picks-coordinate">
+          <text>已标记地图位置</text>
+          <button class="picks-button picks-text-button" bindtap="clearCoordinates" disabled="{{busy || picking}}" hover-class="u-press">清除坐标</button>
+        </view>
+      </view>
+      <view class="picks-field">
+        <text>照片 <text class="picks-optional">选填</text></text>
+        <view class="picks-photo-field">
+          <button wx:if="{{form.photoUrl}}" class="picks-button picks-form-preview" data-url="{{form.photoUrl}}" bindtap="previewPhoto" aria-label="预览已选照片" hover-class="u-press">
+            <image src="{{form.photoUrl}}" mode="aspectFill" />
+          </button>
+          <button class="picks-button picks-secondary" bindtap="choosePhoto" disabled="{{busy || picking}}" hover-class="u-press">{{form.photoFileId || form.localPhoto ? '替换照片' : '添加照片'}}</button>
+          <button wx:if="{{form.photoFileId || form.localPhoto}}" class="picks-button picks-text-button" bindtap="removePhoto" disabled="{{busy || picking}}" hover-class="u-press">移除照片</button>
+        </view>
+      </view>
+      <view class="picks-field">
+        <text>备注 <text class="picks-optional">选填</text></text>
+        <textarea class="picks-input picks-note-input" value="{{form.note}}" maxlength="120" cursor-spacing="36" placeholder="招牌必点、想看的理由…" placeholder-class="picks-placeholder"
+          aria-label="备注" data-field="note" bindinput="editText" disabled="{{busy || picking}}" />
+      </view>
+      <view class="picks-form-actions">
+        <button class="picks-button picks-secondary" bindtap="closeEditor" disabled="{{busy || picking}}" hover-class="u-press">{{restored ? '舍弃草稿' : '取消'}}</button>
+        <button class="picks-button picks-primary picks-save" bindtap="savePick" disabled="{{!canSave || busy || picking}}" hover-class="u-press">{{busy ? '正在保存…' : '保存这支签'}}</button>
+      </view>
+    </view>
+  </bottom-sheet>
+</view>

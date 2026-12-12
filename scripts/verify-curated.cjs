@@ -6,6 +6,93 @@ const ts = require('typescript')
 const { curatedService } = require('../cloudfunctions/ours/curated')
 const { loadCloud, post } = require('./verify-map-boundaries.cjs')
 
+test('合辑候选过滤锁定胶囊和系统记录，保留旧普通回忆及下一页游标', async () => {
+  const cursor = { id: 'locked' }
+  const calls = []
+  const exports = {}
+  const source = fs.readFileSync(require.resolve('../miniprogram/subpages/curated/curated-service.ts'), 'utf8')
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, {
+    exports,
+    require: name => name.endsWith('/cloud-api') ? { callOurs(action, payload, options) {
+      calls.push([action, payload, options])
+      return { nextCursor: cursor, items: [
+        { id: 'locked', capsuleLocked: true, unlockDate: '2099-04-01', images: ['cloud://hidden/photo'] },
+        { id: 'system', systemKind: 'checkin' }, { id: 'legacy', content: '旧回忆', images: [] },
+        { id: 'opened', capsuleUnlocked: true, hasPhoto: true, mediaLabel: '照片' },
+      ] }
+    } } : {},
+  })
+  const result = await exports.listCandidates('home', null)
+  assert.deepEqual(Array.from(result.items, item => item.id), ['legacy', 'opened'])
+  assert.equal(result.nextCursor, cursor)
+  assert.doesNotMatch(JSON.stringify(result.items), /locked|2099-04-01|cloud:\/\/hidden/)
+  assert.equal(calls[0][1].curatedPreview, true)
+  assert.equal(calls[0][2].fresh, true)
+})
+
+test('合辑条目与书架封面响应编辑，即刻换缓存键并拒绝旧封面回执', async () => {
+  let page, component, onEdit, onVisible
+  const listState = { followMomentEdits(listener) { onEdit = listener; return () => { onEdit = undefined } } }
+  const session = { status: 'ready', openid: 'reader', coupleId: 'home', role: 'B' }
+  const media = new Map()
+  const calls = []
+  const modules = {
+    'moments-list-state': listState, theme: { getThemeStyle: () => '', syncTheme() {} },
+    session: { getSession: () => session },
+    'collection-covers': { readCollectionCover(id, version) {
+      calls.push([id, version])
+      return new Promise(resolve => media.set(version, resolve))
+    } },
+  }
+  for (const name of ['subpages/curated/curated', 'components/collection-cover/collection-cover']) {
+    const source = fs.readFileSync(require.resolve(`../miniprogram/${name}.ts`), 'utf8')
+    vm.runInNewContext(ts.transpileModule(source, {
+      compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
+    }).outputText, {
+      exports: {}, require: id => modules[id.split('/').pop()], Page: def => { page = def },
+      Component: def => { component = def }, wx: {},
+    })
+  }
+  page.setData = patch => Object.assign(page.data, patch)
+  page.onLoad({})
+  page.reader = JSON.stringify(['reader', 'home', 'B'])
+  page.data.books = [{ id: 'book', coverId: 'shelf-photo', version: 2 }]
+  page.data.book = { id: 'book', version: 2, items: [{ id: 'entry-photo' }] }
+  const jacket = {
+    properties: { sourceId: 'entry-photo', version: 2, refreshKey: 0 }, data: { ...component.data },
+    setData(patch) { Object.assign(this.data, patch) },
+    createIntersectionObserver() {
+      return { relativeToViewport() { return this }, observe(_, listener) { onVisible = listener }, disconnect() {} }
+    },
+    ...component.methods,
+  }
+  component.lifetimes.ready.call(jacket)
+  onVisible({ intersectionRatio: 1 })
+  assert.deepEqual(calls, [['entry-photo', 2]])
+  page.onHide()
+  onEdit('unrelated')
+  assert.equal(Object.keys(page.data.coverRefreshKeys).length, 0)
+  onEdit('shelf-photo')
+  assert.ok(page.data.coverRefreshKeys['shelf-photo'] < 0)
+  onEdit('entry-photo')
+  jacket.properties.refreshKey = page.data.coverRefreshKeys['entry-photo']
+  assert.ok(jacket.properties.refreshKey < page.data.coverRefreshKeys['shelf-photo'])
+  component.observers['sourceId, version, refreshKey'].call(jacket)
+  assert.deepEqual(calls.at(-1), ['entry-photo', jacket.properties.refreshKey])
+  const newCover = { src: 'https://example.test/new.jpg' }
+  media.get(jacket.properties.refreshKey)(newCover)
+  await Promise.resolve()
+  media.get(2)({ src: 'https://example.test/old.jpg' })
+  await Promise.resolve()
+  assert.equal(jacket.data.cover, newCover)
+  const template = fs.readFileSync(require.resolve('../miniprogram/subpages/curated/curated.wxml'), 'utf8')
+  assert.match(template, /refresh-key="\{\{coverRefreshKeys\[item\.coverId\] \|\| 0\}\}"/)
+  assert.match(template, /refresh-key="\{\{coverRefreshKeys\[item\.id\] \|\| 0\}\}"/)
+  component.lifetimes.detached.call(jacket)
+  page.onUnload()
+  assert.equal(onEdit, undefined)
+})
+
 function fixture() {
   const spaces = { home: { members: ['A', 'B'] } }
   const moments = Object.fromEntries(['a', 'b', 'foreign', 'system'].map((id, i) => [id, {
@@ -30,7 +117,13 @@ function fixture() {
   } }
   const service = curatedService({ db, optionalDoc: (ref, id) => ref.doc(id).read(), roleOf: (user, space) => space.members.includes(user),
     requireMember: (user, id) => { if (!spaces[id]?.members.includes(user)) throw Error('无权'); return { couple: spaces[id] } },
-    assertAccessActive() {},
+    assertSpaceWriteMember(user, space) {
+      if (!space?.members.includes(user)) throw new Error('无权')
+    },
+    assertReadSucceeded(result, name) {
+      assert.equal(name, 'couples')
+      assert.equal(result?.errCode || 0, 0)
+    },
     assertTextSafe(user, title, label) {
       moderated.push({ user, title, label })
       if (title === '审核拒绝') throw Error('审核未通过')
@@ -212,7 +305,7 @@ test('合辑放映只收有效照片，明信片和异步请求随离页清理',
   const calls = []
   const session = { status: 'ready', openid: 'reader', coupleId: 'home', role: 'B' }
   const modules = {
-    session: { getSession: () => session }, theme: { getThemeStyle: () => '' }, haptics: { lightHaptic() {} },
+    session: { getSession: () => session }, theme: { getThemeStyle: () => '', syncTheme() {} }, haptics: { lightHaptic() {} },
     store: { getMoment: async id => {
       assert.equal(id, 'picture')
       return { mood: 'sunset', voices: [{ fileID: 'cloud://voice', duration: 8 }] }
@@ -247,17 +340,31 @@ test('合辑放映只收有效照片，明信片和异步请求随离页清理',
     { id: 'picture', hasPhoto: true, momentDate: '2025-04-02', location: { name: '公园' } }, { id: 'bad', hasPhoto: true },
   ] }
   const open = page.openReel()
-  release({ src: 'https://media.test/picture.jpg', excerpt: '去公园散步' })
+  release({ src: 'https://media.test/picture.jpg', fileID: 'cloud://original', excerpt: '去公园散步' })
   await open
   assert.deepEqual(calls, [['locked', 2], ['picture', 2], ['bad', 2]])
   const [slide] = page.data.reelSlides
   assert.equal(page.data.reelSlides.length, 1)
-  assert.deepEqual({ ...slide }, { id: 'picture', momentId: 'picture', src: 'https://media.test/picture.jpg',
+  assert.deepEqual({ ...slide }, { id: 'picture', momentId: 'picture', src: 'https://media.test/picture.jpg', fileID: 'cloud://original',
     dateLabel: '2025-04-02', location: '公园', excerpt: '去公园散步', moodLabel: '晚霞',
     voiceUrl: 'https://media.test/voice.mp3', voiceDuration: 8 })
   page.openReelPostcard({ detail: { slide } })
   assert.equal(page.data.postcardFrame, slide)
   assert.equal(page.data.reelSlides.length, 0)
+  const wxml = fs.readFileSync(require.resolve('../miniprogram/subpages/curated/curated.wxml'), 'utf8')
+  assert.match(wxml, /mood-label="{{postcardFrame.moodLabel}}"[^>]+bind:previewstart="onPostcardPreviewStart" bind:previewcancel="onPostcardPreviewCancel"/)
+  page.onPostcardPreviewStart()
+  page.onHide()
+  page.onPostcardPreviewCancel()
+  assert.equal(page.data.postcardFrame, slide)
+  const refresh = page.refresh
+  page.refresh = () => {}
+  page.onShow()
+  page.refresh = refresh
+  assert.equal(page.postcardPreviewing, '')
+  assert.equal(page.data.postcardFrame, slide)
+  page.onPostcardPreviewStart()
+  page.onPostcardPreviewCancel()
   page.onHide()
   assert.equal(page.data.postcardFrame, null)
   failSigning = true
@@ -266,6 +373,33 @@ test('合辑放映只收有效照片，明信片和异步请求随离页清理',
   await silent
   assert.equal(page.data.reelSlides[0].voiceUrl, '')
   assert.equal(page.data.reelSlides[0].moodLabel, '晚霞')
+  assert.match(wxml, /initial-index=[^>]+initial-pace=[^>]+initial-ambient=/)
+  assert.match(wxml, /mode="moment" edition-label=[^>]+postcardFrame.fileID/)
+  assert.match(wxml, /继续放映 ·/)
+  const frame = { ...slide, fileID: 'cloud://original' }
+  page.data.book.items.push({ id: 'first', hasPhoto: true })
+  page.data.reelSlides = [{ id: 'first' }, frame]
+  page.openReelPostcard({ detail: { slide: frame, pace: 'brisk', ambient: 'rain' } })
+  assert.equal(page.data.postcardFrame.fileID, frame.fileID)
+  page.closeReelCard()
+  assert.equal(page.data.reelStart.index, 1)
+  assert.equal(page.data.reelStart.paused, true)
+  assert.equal(page.data.reelStart.pace, 'brisk')
+  const paused = []
+  page.selectComponent = () => ({ setPlayback: playing => paused.push(playing) })
+  page.onReelReady({ detail: { attempt: 2 } })
+  assert.deepEqual(paused, [false])
+  page.openMoment = id => assert.equal(id, 'picture')
+  page.openReelMoment({ detail: { slide: frame } })
+  assert.equal(page.data.bookmark.index, 1)
+  assert.equal(page.data.bookmark.total, 2)
+  page.data.book.items.pop()
+  const resume = page.resumeReel()
+  release({ src: 'https://media.test/fresh.jpg', fileID: 'cloud://original' })
+  await resume
+  assert.equal(page.data.reelStart.index, 0)
+  assert.equal(page.data.reelSlides[0].src, 'https://media.test/fresh.jpg')
+  assert.equal(page.data.bookmark, null)
   const late = page.openReel()
   page.onUnload()
   release({ src: 'https://media.test/picture.jpg' })
@@ -414,6 +548,7 @@ test('新建先保留书架，收录失败可重试，收录成功但返回失�
     session: { getSession: () => session }, store: { getCouple: () => null },
     'page-boot': { ensureCloudReadyState: async () => 'ready' },
     theme: { getThemeStyle: () => 'dark', syncTheme() {} }, haptics: { lightHaptic() {} },
+    'moments-list-state': { followMomentEdits: () => () => {} },
   }
   const source = fs.readFileSync(require.resolve('../miniprogram/subpages/curated/curated.ts'), 'utf8')
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } }).outputText,

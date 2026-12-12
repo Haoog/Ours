@@ -2,13 +2,22 @@
   <view class="tab-bar__paper" aria-hidden="true" />
   <view class="tab-bar__row" aria-role="tablist" aria-label="底部导航">
     <block wx:for="{{tabs}}" wx:key="route">
-      <button wx:if="{{index === 2}}" class="tab-bar__compose" aria-label="写一条回忆" bind:tap="onComposeTap" hover-class="tab-bar__pressed">
-        <view class="tab-bar__plus" aria-hidden="true"><ui-icon name="plus" size="40" color="#FFFFFF" /></view>
+      <button wx:if="{{index === 2}}" class="tab-bar__compose" aria-label="写一条回忆" aria-expanded="{{menuOpen}}" bind:tap="onComposeTap" bind:longpress="onComposeLongPress" hover-class="tab-bar__pressed">
+        <view class="tab-bar__plus" aria-hidden="true"><ui-icon name="plus" size="{{iconSize}}" color="#FFFFFF" /></view>
       </button>
       <button class="tab-bar__tab {{selected === index ? 'tab-bar__tab--selected' : ''}}" aria-role="tab" aria-label="{{item.label}}" aria-selected="{{selected === index}}" data-index="{{index}}" bind:tap="onTabTap" hover-class="tab-bar__pressed">
-        <ui-icon name="{{item.icon}}" size="38" color="{{selected === index ? selectedInk : mutedInk}}" />
+        <ui-icon name="{{item.icon}}" size="{{iconSize}}" color="{{selected === index ? selectedInk : mutedInk}}" />
         <text>{{item.label}}</text>
       </button>
     </block>
+  </view>
+</view>
+<view wx:if="{{menuOpen && !hidden}}" class="quick-mask" style="{{themeStyle}}" catchtap="closeMenu" catchtouchmove="stopMove" aria-label="关闭记录菜单">
+  <view class="quick-menu" aria-role="dialog" aria-label="记录回忆" catchtap="stopMove">
+    <button class="quick-item" bindtap="chooseCompose" data-action="new">新记一条</button>
+    <button wx:if="{{hasDraft}}" class="quick-item" bindtap="chooseCompose" data-action="resume">继续草稿</button>
+    <picker mode="date" start="{{firstDay}}" end="{{today}}" value="{{today}}" bindchange="chooseDate" bindcancel="closeMenu">
+      <view class="quick-item" aria-role="button">补记其他日期</view>
+    </picker>
   </view>
 </view>

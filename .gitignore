@@ -4,7 +4,10 @@ miniprogram_npm/
 .DS_Store
 *.log
 project.private.config.json.user.*
-admin-web/.env
-admin-web/.env.*
-!admin-web/.env.example
+.env
+.env.*
+!.env.example
+chatcontinue/.bridge.json
+chatcontinue/config
 admin-web/dist/
+admin-web/dist-*.zip

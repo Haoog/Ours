@@ -1,4 +1,5 @@
 import { captureCoupleWriteSession, getSession } from './session'
+import { todayKey } from './date'
 
 // 回忆列表预取：在进入列表前用空闲时间提前发起首屏请求，命中后秒开
 const DEFAULT_KEY = 'default'
@@ -8,6 +9,7 @@ type PrefetchResult = { value: unknown }
 type PrefetchEntry = {
   key: string
   startedAt: number
+  cachedDate: string
   getCurrent: ReturnType<typeof captureCoupleWriteSession>['getCurrent']
   result?: PrefetchResult
   deliver?: (result: PrefetchResult) => void
@@ -29,7 +31,8 @@ export function prefetchMomentsFeed<T>(key: string, load: () => Promise<T>): voi
   const session = getSession()
   prefetch = null
   if (session?.status !== 'ready' || !session.coupleId) return
-  const entry: PrefetchEntry = { key, startedAt: Date.now(), getCurrent: captureCoupleWriteSession().getCurrent }
+  const entry: PrefetchEntry = { key, startedAt: Date.now(), cachedDate: todayKey(),
+    getCurrent: captureCoupleWriteSession().getCurrent }
   prefetch = entry
   const settle = (value: unknown) => {
     entry.result = { value }
@@ -42,7 +45,7 @@ export async function takePrefetchedFeed<T>(key: string): Promise<T | null> {
   const entry = prefetch
   // 每次刷新只消费一次预取，并结束上一次刷新对预取的等待。
   invalidateMomentsFeedPrefetch(true)
-  if (!entry || entry.key !== key || !entry.getCurrent()) return null
+  if (!entry || entry.key !== key || entry.cachedDate !== todayKey() || !entry.getCurrent()) return null
   const remaining = PREFETCH_MAX_AGE_MS - (Date.now() - entry.startedAt)
   if (remaining <= 0) return null
 
@@ -58,7 +61,7 @@ export async function takePrefetchedFeed<T>(key: string): Promise<T | null> {
     entry.deliver = finish
     cancelWaiting = () => finish(null)
   }))
-  if (!result || takenAtRevision !== revision || !entry.getCurrent()
+  if (!result || takenAtRevision !== revision || entry.cachedDate !== todayKey() || !entry.getCurrent()
     || Date.now() - entry.startedAt >= PREFETCH_MAX_AGE_MS) return null
   return result.value as T | null
 }

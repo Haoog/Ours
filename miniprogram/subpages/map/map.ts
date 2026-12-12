@@ -1,11 +1,12 @@
 // subpages/map/map.ts — 我们的足迹
 
-import { assertMapTimelineVersion, getMapPlaceStory, getSelectedMapPlaceStory, listMapPlaces, listMapPlaceVisits, listMomentsPage, MAP_PROTOCOL, mapPlaceCoverUrl, rememberMapPlaceCoverFailure, resolveMapPlaceCover, sameMapPlaceCover, type MapPlaceCoverRecovery } from '../../services/store'
+import { cancelCuratedSheet, onCuratedSheetReady, openCuratedSheet } from '../../utils/curated-sheet'
+import { assertMapTimelineVersion, getMapPlaceStory, getRelationshipMembers, getSelectedMapPlaceStory, listMapPlaces, listMapPlaceVisits, listMomentsPage, MAP_PROTOCOL, mapPlaceCoverUrl, rememberMapPlaceCoverFailure, resolveMapPlaceCover, sameMapPlaceCover, type MapPlaceCoverRecovery } from '../../services/store'
 import { truncateText } from '../../utils/truncate-text'
 import { labelMapPlaces } from '../../components/footprint-map/place-labels'
 import { ensureCloudReadyState } from '../../services/page-boot'
 import { MapPlace, MapCityStat, Moment } from '../../services/types'
-import { lightHaptic } from '../../utils/haptics'
+import { lightHaptic, lightHaptic as tapLight } from '../../utils/haptics'
 import { getThemeStyle, getThemeId, syncTheme } from '../../services/theme'
 import { isOpeningMomentsContext, openMomentsContext, prepareFootprintVisit } from '../../services/moments-list-state'
 import { captureCoupleWriteSession, getSession } from '../../services/session'
@@ -16,9 +17,10 @@ import { moodLabel } from '../../utils/moods'
 
 type ReelSlide = {
   id: string; momentId: string; src: string; dateLabel: string; location: string; excerpt: string
-  moodLabel?: string; voiceUrl?: string; voiceDuration?: number
+  fileID?: string; moodLabel?: string; voiceUrl?: string; voiceDuration?: number
 }
-type ReelEvent = WechatMiniprogram.CustomEvent<{ slide: ReelSlide }>
+type ReelEvent = WechatMiniprogram.CustomEvent<{ slide: ReelSlide; pace?: string; ambient?: string; paused?: boolean }>
+type Bookmark = { source: string; id: string; index: number; total: number; pace: string; ambient: string; paused: boolean }
 type PassportCity = { name: string; count: number; firstDate: string; stamp: string }
 
 function reelImage(src: string): boolean { return /^https?:\/\/[^\s/]+[^\s]*$/i.test(src) }
@@ -31,6 +33,7 @@ interface PlaceSelection {
   placeId: string
   chipSort: PlaceChipSort
   overview: boolean
+  journeyEnabled?: boolean
   revisitOpen: boolean
   isCurrent: () => boolean
   search?: { query: string; addressOnly: boolean; collapsed: boolean }
@@ -147,19 +150,53 @@ function validPassportDate(date?: string): string {
   return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === date ? date : ''
 }
 
+function cityFirstVisitMonth(city: CityVO, places: PlaceVO[]): string {
+  let date = validPassportDate(city.firstDate)
+  if (!date) {
+    for (const place of placesWithAddress(places, city.name.trim().toLowerCase())) {
+      const candidate = validPassportDate(place.firstMomentDate) ||
+        (place.momentCount === 1 ? validPassportDate(place.latestMomentDate) : '')
+      if (candidate && (!date || candidate < date)) date = candidate
+    }
+  }
+  return date.slice(0, 7).replace('-', '.')
+}
+
 function passportCityViews(cities: CityVO[], places: PlaceVO[]): PassportCity[] {
   const stamps = ['round-left', 'oval-right', 'square-left', 'round-right', 'oval-left', 'square-right']
-  return cities.map(({ name, count, firstDate }, index) => {
-    let date = validPassportDate(firstDate)
-    if (!date) {
-      for (const place of placesWithAddress(places, name.trim().toLowerCase())) {
-        const candidate = validPassportDate(place.firstMomentDate) ||
-          (place.momentCount === 1 ? validPassportDate(place.latestMomentDate) : '')
-        if (candidate && (!date || candidate < date)) date = candidate
-      }
-    }
-    return { name, count, firstDate: date.slice(0, 7).replace('-', '.'), stamp: stamps[index % stamps.length] }
-  })
+  return cities.map((city, index) => ({
+    name: city.name, count: city.count, firstDate: cityFirstVisitMonth(city, places), stamp: stamps[index % stamps.length],
+  }))
+}
+
+interface CityBoardingPass { name: string; firstVisitMonth: string; stationCount: number; memoryCount: number }
+
+function cityBoardingPass(city: CityVO, places: PlaceVO[]): CityBoardingPass {
+  return {
+    name: city.name,
+    firstVisitMonth: cityFirstVisitMonth(city, places),
+    stationCount: city.addressStationCount,
+    memoryCount: city.count,
+  }
+}
+
+function journeyStops(places: PlaceVO[]) {
+  const stops = places
+    .filter(({ latitude, longitude }) => Number.isFinite(latitude) && Math.abs(latitude) <= 90 &&
+      Number.isFinite(longitude) && Math.abs(longitude) <= 180)
+    .map(({ id, latitude, longitude, firstMomentDate, latestMomentDate }) => ({
+      id,
+      point: { latitude, longitude },
+      // Undated legacy stops stay in snapshot order after the dated stops.
+      date: validPassportDate(firstMomentDate || latestMomentDate) || '9999-99-99',
+    }))
+  return stops.sort((a, b) => a.date.localeCompare(b.date))
+}
+
+function buildJourneyPolyline(places: PlaceVO[], themeId: ReturnType<typeof getThemeId>): WechatMiniprogram.MapPolyline[] {
+  const stops = journeyStops(places)
+  if (stops.length < 2) return []
+  return [{ points: stops.map(stop => stop.point), color: themeId === 'darkroom' ? '#D8A47F' : '#AD725D', width: 2, dottedLine: true }]
 }
 
 function placeSearchDate(term: string): string | undefined {
@@ -337,9 +374,15 @@ Page({
   savedVisit: null as { isCurrent: () => boolean; message: string } | null,
   legacyStories: null as Map<string, Promise<MapPlace>> | null,
   coverRecoveries: null as Map<string, MapPlaceCoverRecovery> | null,
+  postcardSlides: [] as ReelSlide[],
+  postcardPreviewing: '' as '' | 'starting' | 'hidden',
   stationReelRequest: null as symbol | null,
+  onCuratedSheetReady,
   data: {
+    sheetAttempt: 0,
     passportOpen: false, passportPostcardOpen: false, passportSummary: '', passportCities: [] as PassportCity[],
+    passportYouName: '', passportThemName: '',
+    bookmark: null as Bookmark | null, reelStart: null as Bookmark | null,
     reelSlides: [] as ReelSlide[], reelLoading: false, postcardFrame: null as ReelSlide | null,
     themeStyle: getThemeStyle(),
     themeId: getThemeId(),
@@ -362,6 +405,9 @@ Page({
     placeSearchAddressOnly: false,
     placeSearchRevision: 0,
     cities: [] as CityVO[],
+    activeCity: null as CityBoardingPass | null,
+    journeyEnabled: false,
+    journeyPolyline: [] as WechatMiniprogram.MapPolyline[],
     empty: true,
     placeCount: 0,
     memoryCount: 0,
@@ -415,6 +461,7 @@ Page({
 
   async onShow() {
     if (this.unloaded) return
+    this.postcardPreviewing = ''
     const returning = !this.visible && !!this.mapSnapshot
     if (!this.visible) {
       // switchTab 本身也会隐藏足迹，返回时才取消尚未确认的交接。
@@ -424,8 +471,9 @@ Page({
     if (!isOpeningMomentsContext()) pendingPlaceNavigation = undefined
     this.visible = true
     syncTheme(this)
+    this.onThemeBoundary()
     this.setData({
-      themeId: getThemeId(), storyRetryRevision: this.data.storyRetryRevision + 1,
+      storyRetryRevision: this.data.storyRetryRevision + 1,
       monthRevision: this.data.monthRevision + 1,
       ...(this.data.monthKey ? { latestMonthKey: todayKey().slice(0, 7) } : {}),
       mapOverviewRevision: this.data.mapOverviewRevision + 1,
@@ -443,8 +491,18 @@ Page({
     this.restoreVisitReturn()
   },
 
+  onThemeBoundary() {
+    const themeId = getThemeId()
+    if (this.data.themeId === themeId) return
+    this.setData({
+      themeId,
+      ...(this.data.journeyPolyline.length ? { journeyPolyline: buildJourneyPolyline(this.data.places, themeId) } : {}),
+    })
+  },
+
   onHide() {
-    this.closeTravelMedia()
+    if (this.postcardPreviewing) this.postcardPreviewing = 'hidden'
+    else this.closeTravelMedia()
     if (this.data.stationMenuOpen) this.onCloseStationMenu()
     if (this.visitReturn?.scrollRevision !== undefined) this.visitReturn = null
     this.visible = false
@@ -467,6 +525,7 @@ Page({
   },
 
   onUnload() {
+    this.postcardPreviewing = ''
     this.onHide()
     this.cancelVisitHandoff?.()
     this.cancelVisitHandoff = null
@@ -507,11 +566,13 @@ Page({
     return !placeSearchOpen && placeSearchCollapsedRevision === placeSearchRevision
   },
 
-  refreshPlaceSearch(places: PlaceVO[], query: string, addressOnly: boolean, restoredCollapsed?: boolean) {
+  refreshPlaceSearch(places: PlaceVO[], cities: CityVO[], query: string, addressOnly: boolean, restoredCollapsed?: boolean) {
     const { placeSearchOpen, placeSearchRevision } = this.data
     const collapsed = restoredCollapsed ?? this.isPlaceSearchCollapsed()
     const revision = placeSearchRevision + 1
+    const city = addressOnly ? cities.find(item => item.name === query) : undefined
     return {
+      activeCity: city ? cityBoardingPass(city, places) : null,
       placeSearchQuery: query,
       placeSearchAddressOnly: addressOnly,
       placeSearchRevision: revision,
@@ -526,7 +587,7 @@ Page({
     if (!this.visible || this.displayedScope || !selection || selection !== returnSelection || !preview ||
       selection.scope !== scope || !selection.isCurrent()) return
     const { snapshot, places, selectedPlace, revisit, coverFailed, storyState, coverRetry, scrollTop } = preview
-    const cities = snapshot.cities ?? []
+    const cities = cityViews(snapshot.cities ?? [], places)
     const rankedPlaceChips = rankPlaceChips(places, selection.chipSort)
     const index = placeChipIndex(places, rankedPlaceChips, selection.chipSort, selection.placeId)
     if (index < 0) return
@@ -538,12 +599,14 @@ Page({
       ? rememberMapPlaceCoverFailure(selectedPlace, selectedPlace.latestCover) : undefined)
     if (recovery) this.coverRecoveries = new Map([[selectedPlace.id, recovery]])
     this.setData({
-      restoringPlace: true, empty: false, places, cities: cityViews(cities, places), placeCount: places.length,
+      restoringPlace: true, empty: false, places, cities, placeCount: places.length,
       placeChipSort: selection.chipSort, rankedPlaceChips,
-      ...this.refreshPlaceSearch(places, query, addressOnly, collapsed),
+      ...this.refreshPlaceSearch(places, cities, query, addressOnly, collapsed),
       memoryCount: places.reduce((sum, place) => sum + place.momentCount, 0), cityCount: cities.length,
       unknownCityMomentCount: snapshot.unknownCityMomentCount ?? 0,
       selectedPlaceId: selection.placeId, selectedPlace, selectedChipId: `place-chip-${index}`,
+      journeyEnabled: !!selection.journeyEnabled,
+      journeyPolyline: selection.journeyEnabled && selection.overview ? buildJourneyPolyline(places, this.data.themeId) : [],
       mapOverview: selection.overview, revisitOpen: selection.revisitOpen, revisit, revisitState: 'idle',
       coverFailed, storyState, coverAttempt: this.data.coverAttempt + 1,
       placeActionRevision: this.data.placeActionRevision + 1,
@@ -578,8 +641,8 @@ Page({
     this.setData({
       restoringPlace: false, revisitOpen: false, revisit: null, revisitState: 'idle',
       empty: true, places: [], rankedPlaceChips: [], cities: [], placeCount: 0, cityCount: 0, memoryCount: 0, unknownCityMomentCount: 0,
-      placeSearchQuery: '', placeSearchResults: [], placeSearchAddressOnly: false,
-      placeSearchOpen: false, placeSearchCollapsedRevision: -1,
+      placeSearchQuery: '', placeSearchResults: [], placeSearchAddressOnly: false, activeCity: null,
+      journeyEnabled: false, journeyPolyline: [], bookmark: null, placeSearchOpen: false, placeSearchCollapsedRevision: -1,
       placeSearchRevision: this.data.placeSearchRevision + 1,
       selectedPlaceId: '', selectedChipId: '', selectedPlace: null, mapOverview: true, coverFailed: false, storyState: 'idle',
       deletedMoments: {}, movedMoments: {},
@@ -699,8 +762,8 @@ Page({
       }
       this.mapSnapshot = snapshot
       const { places: rawPlaces, unknownCityMomentCount = 0 } = snapshot
-      const cities = snapshot.cities ?? []
       const places = placeViewsWithLabels(rawPlaces)
+      const cities = cityViews(snapshot.cities ?? [], places)
       const empty = places.length === 0
       const selection = this.restoredSelection
       const restored = selection === returnSelection && selection?.scope === scope && selection.isCurrent() ? selection : null
@@ -711,6 +774,8 @@ Page({
       this.requestedPlaceId = ''
       const selectedPlaceId = this.data.selectedPlaceId || restored?.placeId || requestedPlace
       const matchedIndex = places.findIndex(place => place.id === selectedPlaceId)
+      const mapOverview = matchedIndex < 0 || (this.data.selectedPlaceId ? this.data.mapOverview : (restored?.overview ?? !requestedPlace))
+      const journeyEnabled = !empty && (this.data.selectedPlaceId ? this.data.journeyEnabled : !!restored?.journeyEnabled)
       const selectedIndex = Math.max(0, matchedIndex)
       const selectedPlace = places[selectedIndex] ?? null
       const placeChipSort = this.data.selectedPlaceId ? this.data.placeChipSort : (restored?.chipSort ?? this.data.placeChipSort)
@@ -768,9 +833,12 @@ Page({
         loadError: '',
         empty,
         places, placeChipSort, rankedPlaceChips,
-        ...this.refreshPlaceSearch(places, empty ? '' : searchQuery, !empty && searchAddressOnly, restoredSearch?.collapsed),
+        ...this.refreshPlaceSearch(places, cities, empty ? '' : searchQuery, !empty && searchAddressOnly, restoredSearch?.collapsed),
         ...(empty ? { placeSearchOpen: false, placeSearchCollapsedRevision: -1 } : {}),
-        cities: empty ? [] : cityViews(cities, places),
+        journeyEnabled,
+        journeyPolyline: journeyEnabled && mapOverview ? buildJourneyPolyline(places, this.data.themeId) : [],
+        ...(this.data.bookmark && selectedPlace?.id !== this.data.bookmark.source ? { bookmark: null } : {}),
+        cities: empty ? [] : cities,
         placeCount: places.length,
         memoryCount: places.reduce((sum, place) => sum + place.momentCount, 0),
         cityCount: empty ? 0 : cities.length,
@@ -782,7 +850,7 @@ Page({
         selectedPlace: selectedPlace && (keepCoverFailure || hideCover)
           ? { ...selectedPlace, latestCover: keepCoverFailure ? coverRecovery.failedUrls[0] ?? '' : '' }
           : selectedPlace,
-        mapOverview: matchedIndex < 0 || (this.data.selectedPlaceId ? this.data.mapOverview : (restored?.overview ?? !requestedPlace)),
+        mapOverview,
         coverAttempt: this.data.coverAttempt + 1,
         coverFailed: Boolean(keepCoverFailure),
         ...(keepCoverFailure ? { storyState: 'idle' as const } : {}),
@@ -846,6 +914,32 @@ Page({
     })
   },
 
+  onToggleJourney(event: WechatMiniprogram.BaseEvent) {
+    const scope = getMapScope()
+    const { mapOverview, mapOverviewRevision, journeyPolyline, places, themeId } = this.data
+    if (!this.visible || !scope || scope !== this.displayedScope || !mapOverview || !this.isCurrentPlaceAction() ||
+      event.currentTarget.dataset.mapOverviewRevision !== mapOverviewRevision) return
+    tapLight()
+    const polyline = journeyPolyline.length ? [] : buildJourneyPolyline(places, themeId)
+    if (!journeyPolyline.length && !polyline.length) {
+      wx.showToast({ title: '再多走一个地方就能连成旅途啦', icon: 'none' })
+      return
+    }
+    this.setData({ journeyEnabled: !!polyline.length, journeyPolyline: polyline })
+  },
+
+  stepStation(event: WechatMiniprogram.BaseEvent) {
+    const { places, selectedPlaceId, placeSearchResults } = this.data
+    if (!this.visible || !this.isCurrentPlaceAction(event) || getMapScope() !== this.displayedScope) return
+    const { city, step, mapOverviewRevision } = event.currentTarget.dataset
+    if (Number(mapOverviewRevision) !== this.data.mapOverviewRevision || (city && city !== this.data.activeCity?.name)) return
+    const stops = journeyStops(places).filter(stop => !city || placeSearchResults.some(row => row.id === stop.id))
+    if (!stops.length || Math.abs(Number(step)) !== 1) return
+    const current = stops.findIndex(stop => stop.id === selectedPlaceId)
+    const index = current < 0 ? (Number(step) > 0 ? 0 : stops.length - 1) : (current + Number(step) + stops.length) % stops.length
+    this.selectPlace(stops[index].id, true)
+  },
+
   selectPlace(placeId: string, revealChip = false) {
     if (!this.visible || getMapScope() !== this.displayedScope || !this.isCurrentPlaceAction()) return
     const selectedIndex = this.data.places.findIndex(place => place.id === placeId)
@@ -855,14 +949,14 @@ Page({
     if (this.data.selectedPlaceId === placeId) {
       if (selectedChipId && this.data.selectedChipId === selectedChipId) {
         // Let the view clear the old target before asking it to scroll to the same chip.
-        this.setData({ mapOverview: false, selectedChipId: '', mapOverviewRevision: this.data.mapOverviewRevision + 1 }, () => {
+        this.setData({ mapOverview: false, journeyPolyline: [], selectedChipId: '', mapOverviewRevision: this.data.mapOverviewRevision + 1 }, () => {
           if (this.unloaded || scrollRevision !== this.chipScrollRevision || this.data.mapOverview ||
             this.data.selectedPlaceId !== placeId || getMapScope() !== this.displayedScope) return
           const index = this.selectedPlaceChipIndex(placeId)
           if (index >= 0) this.setData({ selectedChipId: `place-chip-${index}` })
         })
       } else if (this.data.mapOverview || this.data.selectedChipId !== selectedChipId) {
-        this.setData({ mapOverview: false, selectedChipId, mapOverviewRevision: this.data.mapOverviewRevision + 1 })
+        this.setData({ mapOverview: false, journeyPolyline: [], selectedChipId, mapOverviewRevision: this.data.mapOverviewRevision + 1 })
       }
       if (this.data.storyState === 'failed') this.onRetryStory()
       else if (this.data.coverFailed) this.onRetryCover()
@@ -877,13 +971,14 @@ Page({
     this.revisitRevision++
     this.setData({
       revisitOpen: false, revisit: null, revisitState: 'idle',
-      selectedPlaceId: placeId,
+      selectedPlaceId: placeId, bookmark: null,
       movedMoments: this.movedMomentsAt(placeId),
       placeActionRevision: this.data.placeActionRevision + 1,
       selectedChipId,
       selectedPlace: recovery && (selectedPlace.latestMomentId || recovery.failedUrls.includes(selectedPlace.latestCover))
         ? { ...selectedPlace, latestCover: '' } : selectedPlace,
       mapOverview: false,
+      journeyPolyline: [],
       coverAttempt: this.data.coverAttempt + 1,
       coverFailed: false,
     })
@@ -1117,14 +1212,14 @@ Page({
     this.setData({ revisitState: 'loading', revisitAttempt: this.data.revisitAttempt + 1 })
     try {
       if (!this.mapSnapshot) throw new Error('无法确认足迹版本')
-      const { mapProtocol, timelineVersion } = this.mapSnapshot
+      const { mapProtocol, timelineVersion, cachedDate } = this.mapSnapshot
       let first: Visit
       let recent: Visit[]
       const monthKey = this.data.monthKey
       if (mapProtocol === undefined) {
         const visits = await findLegacyPlaceVisits(place, isCurrent, monthKey)
         if (!visits || !isCurrent()) return
-        if (timelineVersion !== undefined) await assertMapTimelineVersion(timelineVersion)
+        if (timelineVersion !== undefined) await assertMapTimelineVersion(timelineVersion, cachedDate)
         first = toVisit(visits.first)
         recent = visits.preview.map(toVisit)
       } else {
@@ -1274,6 +1369,7 @@ Page({
     this.scrollRevision++
     this.setData({
       placeSearchOpen: true,
+      activeCity: null,
       placeSearchQuery: query, placeSearchResults: findPlaces(this.data.places, query), placeSearchAddressOnly: false,
       placeSearchRevision: this.data.placeSearchRevision + 1,
     })
@@ -1293,7 +1389,10 @@ Page({
   onSavePassport() {
     if (!this.data.passportOpen || !this.visible || getMapScope() !== this.displayedScope) return
     lightHaptic()
-    this.setData({ passportOpen: false, passportPostcardOpen: true })
+    const { me, partner } = getRelationshipMembers()
+    this.setData({ passportOpen: false, passportPostcardOpen: true,
+      passportYouName: me.nickname?.trim() || '', passportThemName: partner?.nickname?.trim() || '',
+      sheetAttempt: openCuratedSheet(this, () => this.onCloseTravelPostcard()) })
   },
 
   onPassportCity(event: WechatMiniprogram.BaseEvent) {
@@ -1303,14 +1402,16 @@ Page({
   onFindCityPlaces(event: WechatMiniprogram.BaseEvent, fromPassport = false) {
     const scope = getMapScope()
     if (!this.visible || !scope || scope !== this.displayedScope) return
-    const { city } = event.currentTarget.dataset
-    if (!this.data.cities.some(item => item.name === city && (fromPassport || item.addressStationCount > 0))) return
+    const city = this.data.cities.find(item => item.name === event.currentTarget.dataset.city)
+    if (!city || (!fromPassport && !city.addressStationCount)) return
     if (fromPassport) lightHaptic()
-    const results = findPlaces(this.data.places, city, true)
+    const { places } = this.data
+    const results = findPlaces(places, city.name, true)
     const revision = ++this.scrollRevision
     this.setData({
       ...(fromPassport ? { passportOpen: false, placeSearchOpen: true } : {}),
-      placeSearchQuery: city, placeSearchResults: results, placeSearchAddressOnly: true,
+      activeCity: cityBoardingPass(city, places),
+      placeSearchQuery: city.name, placeSearchResults: results, placeSearchAddressOnly: true,
       placeSearchRevision: this.data.placeSearchRevision + 1,
     }, () => {
       if (!this.visible || revision !== this.scrollRevision || scope !== getMapScope()) return
@@ -1410,12 +1511,49 @@ Page({
     this.setData({ stationMenuOpen: false })
   },
 
-  async onOpenStationReel(event: WechatMiniprogram.BaseEvent) {
+  rememberFrame(event: ReelEvent) {
+    const { reelSlides } = this.data
+    const index = reelSlides.findIndex(frame => frame.id === event.detail.slide.id)
+    if (index < 0) return
+    const { pace = 'slow', ambient = 'off', paused = false } = event.detail
+    const bookmark = { source: this.data.selectedPlaceId, id: reelSlides[index].id, index, total: reelSlides.length, pace, ambient, paused }
+    this.setData({ bookmark })
+    return reelSlides[index]
+  },
+  showReel(slides: ReelSlide[], resume: boolean) {
+    const mark = resume ? this.data.bookmark : null
+    const index = mark ? slides.findIndex(slide => slide.id === mark.id) : -1
+    const reelStart = mark && index >= 0 ? { ...mark, index } : null
+    this.setData({ reelSlides: slides, reelStart, bookmark: null, sheetAttempt: openCuratedSheet(this, () => this.onCloseStationReel()) })
+  },
+  onReelReady(event: WechatMiniprogram.CustomEvent<{ attempt: number }>) {
+    if (event.detail.attempt !== this.data.sheetAttempt) return
+    onCuratedSheetReady.call(this, event)
+    const start = this.data.reelStart
+    if (start?.paused && this.data.reelSlides[start.index]?.id === start.id) {
+      this.selectComponent('#story-reel')?.setPlayback(false)
+    }
+  },
+  resumeReel(event: WechatMiniprogram.BaseEvent) {
+    if (!this.data.bookmark || this.data.bookmark.source !== this.data.selectedPlaceId) return
+    return this.onOpenStationReel(event, true)
+  },
+  returnFromCard() {
+    const slides = this.postcardSlides
+    this.postcardSlides = []
+    const mark = this.data.bookmark
+    if (!slides.length || !mark || mark.source !== this.data.selectedPlaceId || !this.visible || getMapScope() !== this.displayedScope) return
+    const valid = slides.filter((slide: ReelSlide) => !this.data.deletedMoments[slide.id] && !this.data.movedMoments[slide.id])
+    if (!valid.some((slide: ReelSlide) => slide.id === mark.id)) return this.setData({ bookmark: null })
+    this.setData({ bookmark: { ...mark, paused: true } })
+    this.showReel(valid, true)
+  },
+  async onOpenStationReel(event: WechatMiniprogram.BaseEvent, resume = false) {
     const place = this.data.selectedPlace
     const scope = this.displayedScope
     if (!place || !scope || scope !== getMapScope() || !this.visible || !this.isCurrentPlaceAction(event)) return
     const { placeActionRevision, monthKey, coverFailed, deletedMoments, movedMoments } = this.data
-    if (this.stationReelRequest || this.data.restoringPlace) return
+    if (this.stationReelRequest || this.data.restoringPlace || this.data.reelSlides.length || this.data.postcardFrame || this.data.passportPostcardOpen) return
     lightHaptic()
     if (this.data.stationMenuOpen) this.onCloseStationMenu()
     const request = Symbol()
@@ -1428,7 +1566,8 @@ Page({
     const allowed = (id: string) => id && !deletedMoments[id] && !movedMoments[id]
     const latestId = place.latestMomentId || ''
     if (allowed(latestId) && !coverFailed && reelImage(place.latestCover)) {
-      frames.set(latestId, { id: latestId, momentId: latestId, src: place.latestCover, dateLabel: place.latestDateLabel,
+      frames.set(latestId, { id: latestId, momentId: latestId, src: place.latestCover,
+        fileID: place.latestMomentCoverFileID?.startsWith('cloud://') ? place.latestMomentCoverFileID : '', dateLabel: place.latestDateLabel,
         location: place.name, excerpt: place.latestContent })
     }
     try {
@@ -1444,7 +1583,10 @@ Page({
           const src = existing?.src || [moment.coverUrl, ...moment.images ?? [], ...moment.livePhotos?.map(photo => photo.cover) ?? [], moment.videoCover]
             .map(source => source?.trim() || '').find(source => reelImage(source) || source.startsWith('cloud://'))
           if (!src) return []
-          return [{ id: moment.id, momentId: moment.id, src, dateLabel: formatPlaceDate(momentDateOf(moment)),
+          const fileID = [moment.previewOriginals?.[src], moment.imagePreviews?.find(row => row.image === src)?.fileID,
+            existing?.fileID, src, moment.images?.[0], moment.livePhotos?.[0]?.cover, moment.videoCover]
+            .find(value => value?.startsWith('cloud://')) || ''
+          return [{ id: moment.id, momentId: moment.id, src, fileID, dateLabel: formatPlaceDate(momentDateOf(moment)),
             location: place.name, excerpt: moment.content || existing?.excerpt || '',
             moodLabel: moodLabel(moment.mood), voice: moment.voices?.[0] }]
         })
@@ -1466,7 +1608,7 @@ Page({
       if (isCurrent()) {
         const slides = Array.from(frames.values()).filter(frame =>
           !this.data.deletedMoments[frame.momentId] && !this.data.movedMoments[frame.momentId])
-        if (slides.length) this.setData({ reelSlides: slides })
+        if (slides.length) this.showReel(slides, resume)
         else wx.showToast({ title: '暂时没有可放映的照片', icon: 'none' })
       }
       if (this.stationReelRequest === request) {
@@ -1477,6 +1619,9 @@ Page({
   },
 
   closeTravelMedia() {
+    this.postcardSlides = []
+    this.postcardPreviewing = ''
+    cancelCuratedSheet(this)
     this.stationReelRequest = null
     if (this.data.passportOpen || this.data.passportPostcardOpen || this.data.reelLoading ||
         this.data.reelSlides.length || this.data.postcardFrame) {
@@ -1485,17 +1630,31 @@ Page({
     }
   },
 
-  onCloseStationReel() { this.setData({ reelSlides: [] }) },
-  onCloseTravelPostcard() { this.setData({ passportPostcardOpen: false, postcardFrame: null }) },
+  onCloseStationReel() { cancelCuratedSheet(this); this.setData({ reelSlides: [] }) },
+  onPostcardPreviewStart() {
+    if (this.visible && (this.data.passportPostcardOpen || this.data.postcardFrame)) this.postcardPreviewing = 'starting'
+  },
+  onPostcardPreviewCancel() {
+    if (this.postcardPreviewing === 'starting') this.postcardPreviewing = ''
+  },
+  onCloseTravelPostcard() {
+    this.postcardPreviewing = ''
+    cancelCuratedSheet(this)
+    this.setData({ passportPostcardOpen: false, postcardFrame: null })
+    this.returnFromCard()
+  },
   onReelMoment(event: ReelEvent) {
-    const slide = this.data.reelSlides.find(frame => frame.id === event.detail.slide.id)
+    const slide = this.rememberFrame(event)
     if (!slide) return
     this.onCloseStationReel()
     this.openStoryMoment(slide.momentId, this.data.selectedPlaceId)
   },
   onReelPostcard(event: ReelEvent) {
-    const slide = this.data.reelSlides.find(frame => frame.id === event.detail.slide.id)
-    if (slide) this.setData({ reelSlides: [], postcardFrame: slide })
+    const slide = this.rememberFrame(event)
+    if (!slide) return
+    this.postcardSlides = this.data.reelSlides
+    this.onCloseStationReel()
+    this.setData({ postcardFrame: slide, sheetAttempt: openCuratedSheet(this, () => this.onCloseTravelPostcard()) })
   },
 
   onShowStationStory(event: WechatMiniprogram.BaseEvent) {
@@ -1528,7 +1687,8 @@ Page({
       !this.isCurrentPlaceAction(event) ||
       Number(event.currentTarget.dataset.mapOverviewRevision) !== this.data.mapOverviewRevision) return
     this.scrollRevision++
-    this.setData({ mapOverview: true, mapOverviewRevision: this.data.mapOverviewRevision + 1 })
+    this.setData({ mapOverview: true, journeyPolyline: this.data.journeyEnabled ? buildJourneyPolyline(this.data.places, this.data.themeId) : [],
+      mapOverviewRevision: this.data.mapOverviewRevision + 1 })
   },
 
   onOpenPlacePhotos(event: WechatMiniprogram.BaseEvent) {
@@ -1568,7 +1728,7 @@ Page({
       !Object.keys(this.data.deletedMoments).length && !Object.keys(this.data.movedMoments).length
     const monthKey = this.data.monthKey
     const selection: PlaceSelection = { scope, month: monthKey, placeId: place.id, chipSort: this.data.placeChipSort,
-      overview: this.data.mapOverview, revisitOpen: this.data.revisitOpen, isCurrent,
+      overview: this.data.mapOverview, journeyEnabled: this.data.journeyEnabled, revisitOpen: this.data.revisitOpen, isCurrent,
       search: { query: this.data.placeSearchQuery, addressOnly: this.data.placeSearchAddressOnly,
         collapsed: this.isPlaceSearchCollapsed() },
       ...(snapshot && canPreview ? { preview: {

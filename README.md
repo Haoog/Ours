@@ -41,6 +41,25 @@ Ours 是一个面向情侣的微信小程序，用一个双人空间保存照片
 
 共编合辑可从回忆详情收录与共同排序，封存胶囊到期后才可收录。「我们」和月度画册也可生成相纸明信片。
 
+### 五项创意功能
+
+| 功能 | 入口与行为 |
+| --- | --- |
+| 偏爱手账 | 「我们」中按成员和分类记录小偏好，可置顶常看的条目。 |
+| 今日签筒 | 从首页或「我们」抽晚餐、周末去处和未赴之约，晚餐与周末签可附照片。 |
+| 多格暗房冲印机 | 从回忆详情选照片，按 2、3、4、6 或 9 格排版，任选 4 档胶片调色及颗粒、暗角效果后保存。 |
+| 我们的年度特刊 | 从「回忆 → 回顾」或「我们」翻阅年度统计与精选回忆。 |
+| 评论暖纸印章与放映厅氛围声场 | 回忆详情可发送印章评论。回忆胶卷可切换静音、细雨和黑胶。 |
+
+### 日常记录与回看的细节
+
+- 回忆和双人明信片可存为 9:19.5 手机锁屏壁纸，顶部为时钟留白。
+- 「我们」可开启入夜自动切换暗房。首页随时辰变换淡淡的天光。
+- 写回忆可用灵感签起笔。发布成功后亮起盖章动效，时光胶囊则以火漆封口。
+- 到期胶囊拆封时散出暖金微光。
+- 足迹地图用虚线串起旅途，选中城市可查看列有首访时间、站点数和回忆数的复古登机牌。
+- 纪念日页展示 520、1314 等相伴天数里程碑。
+
 ## 技术栈
 
 | 部分 | 技术 |
@@ -57,17 +76,19 @@ Ours 是一个面向情侣的微信小程序，用一个双人空间保存照片
 .
 |-- miniprogram/               # 微信小程序
 |   |-- pages/                # 首页、回忆、我们、发布、详情、激活与邀请
+|   |   `-- moment-detail/components/film-strip-sheet/
 |   |-- custom-tab-bar/       # 自定义底部导航
 |   |-- subpages/             # 纪念日、足迹地图与备份等子页面
-|   |   |-- curated/          # 共编合辑
+|   |   |-- curated/components/ # memory-reel、postcard-sheet
+|   |   |-- lover-notes/       # 偏爱手账
+|   |   |-- picks/             # 今日签筒
+|   |   |-- zine/              # 年度特刊
 |   |   `-- wishes/           # 未赴之约
 |   |-- components/           # 共享组件（另有实况照片和足迹地图）
 |   |   |-- bottom-sheet/
 |   |   |-- collection-cover/
 |   |   |-- empty-state/
-|   |   |-- memory-reel/
 |   |   |-- nav-bar/
-|   |   |-- postcard-sheet/
 |   |   |-- thumbnail-image/
 |   |   |-- ui-icon/
 |   |   `-- voice-wave/
@@ -78,6 +99,9 @@ Ours 是一个面向情侣的微信小程序，用一个双人空间保存照片
 |-- cloudfunctions/
 |   |-- ours/                 # 小程序业务云函数
 |   |   |-- curated.js        # 共编合辑操作
+|   |   |-- lover-notes.js    # 偏爱手账
+|   |   |-- picks.js          # 今日签筒
+|   |   |-- annual-zine.js    # 年度特刊
 |   |   `-- wishes.js         # 双人心愿操作
 |   |-- admin-api/            # 网页管理台云函数
 |   `-- cos-trial/            # COS 试用云函数
@@ -90,7 +114,7 @@ Ours 是一个面向情侣的微信小程序，用一个双人空间保存照片
 `-- README.en.md              # English README
 ```
 
-项目包含 9 个分包。`pages/` 下有 `moment-detail`、`compose`、`bind`，`subpages/` 下有 `curated`、`map`、`anniversaries`、`wishes`、`backup`，另有独立 `cos-trial`。注册配置见 [`miniprogram/app.json`](./miniprogram/app.json)。心愿与版本存于 `couples.wishes` 和 `couples.wishVersion`，回忆可选 `moments.mood` 和 `moments.unlockDate`。
+项目包含 12 个分包。`pages/` 下有 `moment-detail`、`compose`、`bind`，`subpages/` 下有 `curated`、`map`、`anniversaries`、`wishes`、`backup`、`lover-notes`、`picks`、`zine`，另有独立 `cos-trial`。注册配置见 [`miniprogram/app.json`](./miniprogram/app.json)。心愿与版本存于 `couples.wishes` 和 `couples.wishVersion`，回忆可选 `moments.mood` 和 `moments.unlockDate`。偏爱和签条分别存于 `couples.loverNotes` 与 `couples.picks`，签筒照片使用 `moments/{coupleId}/picks/*`，评论印章使用 `moment_comments.stampId`。
 
 ## 快速开始
 
@@ -208,7 +232,8 @@ npm run dev
 | `npm run typecheck` | 检查小程序 TypeScript 类型。 |
 | `npm run verify:core` | 使用本地模拟数据库与微信 API 校验核心流程，不连接线上数据。 |
 | `npm run verify:frontend` | 运行页面交互、生命周期与无障碍回归。 |
-| `npm run verify:features` | 校验搜索、媒体、上传与备份等功能。 |
+| `npm run verify:features` | 校验搜索、媒体、上传、备份及创意功能。 |
+| `cd web && npm run build && npm test` | 构建独立网页版并运行单测、浏览器及 Service Worker 回归，依赖 Node.js 22、Chrome/Chromium 和 Node/Python Playwright。 |
 | `npm run verify:curated` | 校验精选合辑与合辑封面。 |
 | `npm --prefix admin-web ci` | 安装管理台依赖。 |
 | `npm run admin:dev` | 启动管理台开发服务；需先配置 `admin-web/.env`。 |
@@ -241,5 +266,6 @@ npm run dev
 - [云开发部署说明：数据库、索引、云函数与额度](./cloud/README.md)
 - [网页管理台：本地运行、管理员初始化与部署](./admin-web/README.md)
 - [产品功能说明：产品设计、历史功能与变更记录](./docs/产品功能说明.md)
+- [交付前对抗自检清单](./docs/交付自检清单.md)
 
 欢迎通过 [GitHub Issues](https://github.com/Haoog/Ours/issues) 反馈问题与建议，也欢迎提交 Pull Request。

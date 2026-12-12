@@ -1,5 +1,6 @@
-// pages/moments/moments.ts — 回忆 Tab（回忆 / 足迹 / 合辑 / 回顾）
+// pages/moments/moments.ts — 回忆 Tab（时间轴 / 照片 / 合辑 / 回顾与足迹）
 
+import { cancelCuratedSheet, onCuratedSheetReady, openCuratedSheet } from '../../utils/curated-sheet'
 import {
   listMomentsPage,
   hideAutomaticCheckins,
@@ -12,6 +13,7 @@ import {
   getOldestRecapYear,
   getMomentsStats,
   getYearHeatmap,
+  getAnniversaryScope,
   type RecapCandidates,
   type RecapPairing,
   listMomentCollections,
@@ -32,8 +34,9 @@ import {
   setMomentLike,
 } from '../../services/store'
 import { MOMENT_TAG_FILTERS, MOMENT_TAG_POST, tagLabel } from '../../utils/tags'
-import { Moment, MomentCollectionPlace, MomentCollectionTag, MomentFilters, MomentTag, RecapRecordedDay, RecapSameDay } from '../../services/types'
+import { type Anniversary, Moment, MomentCollectionPlace, MomentCollectionTag, MomentFilters, MomentTag, RecapRecordedDay, RecapSameDay } from '../../services/types'
 import { lightHaptic } from '../../utils/haptics'
+import { callOurs, getHomeWriteRevision } from '../../services/cloud-api'
 import { ensureCloudReadyState } from '../../services/page-boot'
 import {
   buildTimelineRows,
@@ -98,17 +101,22 @@ const TIMELINE_MOOD_OPTIONS = (Object.keys(SCENE_MOODS) as TimelineMood[]).map(k
 const RITUAL_FILTER_DEFAULTS = { capsuleOnly: false, mood: '' as TimelineMood | '' }
 
 type ReelSlide = {
-  id: string; momentId: string; src: string; dateLabel: string; location: string;
+  id: string; momentId: string; src: string; fileID?: string; dateLabel: string; location: string;
   excerpt: string; moodLabel: string; voiceUrl: string; voiceDuration: number
 }
+
+type ReelState = { title: string; slides: ReelSlide[]; index: number; pace: 'slow' | 'brisk'; ambient: 'off' | 'rain' | 'vinyl'; paused?: boolean }
+type ReelAction = Pick<ReelState, 'index' | 'pace' | 'ambient'> & { slide: ReelSlide }
 
 function reelSlide(moment: Moment): ReelSlide | undefined {
   if (moment.capsuleLocked) return
   const visual = moment.images?.find(Boolean) || moment.livePhotos?.find(photo => photo.cover)?.cover
   if (!visual) return
+  const original = moment.previewOriginals?.[visual] || visual
   const cover = moment.previewImages?.find(url => url === visual || moment.previewOriginals?.[url] === visual)
   return {
     id: moment.id, momentId: moment.id, src: cover || visual,
+    ...(original.startsWith('cloud://') ? { fileID: original } : {}),
     dateLabel: momentDateOf(moment).replace(/-/g, '.'), location: moment.location?.name ?? '',
     excerpt: Array.from((moment.content ?? '').replace(/\s+/g, ' ').trim()).slice(0, 80).join(''),
     moodLabel: SCENE_MOODS[moment.mood ?? '']?.label ?? '',
@@ -151,6 +159,11 @@ function historyAuthor(authorRole: Moment['authorRole'] | undefined, myRole: Mom
   return names[authorRole]
 }
 type OnThisDaySource = { owner: string; date: string; cursor?: MomentsCursor; version?: number; remaining?: OnThisDayTicket[]; invalidated?: true }
+
+function historyExcerpt(content: string | undefined): string {
+  const firstLine = (content || '').trim().split(/\r?\n/, 1)[0]
+  return Array.from(firstLine).slice(0, 49).join('')
+}
 
 function isHistoricalDate(value: unknown, today: string): value is string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
@@ -677,7 +690,9 @@ function jsonBytes(json: string): number {
 }
 
 Page({
+  onCuratedSheetReady,
   data: {
+    sheetAttempt: 0,
     themeStyle: getThemeStyle(),
     themeId: getThemeId(),
     viewMode: 'timeline' as ViewMode,
@@ -710,7 +725,7 @@ Page({
     tagBrowseSource: null as { id: string; tag: MomentTag; owner: string } | null,
     mediaFilter: '' as NonNullable<MomentFilters['mediaFilter']>,
     authorFilter: '' as NonNullable<MomentFilters['authorFilter']>,
-    ...RITUAL_FILTER_DEFAULTS, timelineMoodOptions: TIMELINE_MOOD_OPTIONS,
+    ...RITUAL_FILTER_DEFAULTS, timelineMoodOptions: TIMELINE_MOOD_OPTIONS, timelineMoodDetails: SCENE_MOODS,
     mediaFilterLabels: TIMELINE_MEDIA_FILTER_LABELS,
     authorFilterLabels: TIMELINE_AUTHOR_FILTER_LABELS,
     tagFilters: MOMENT_TAG_FILTERS,
@@ -728,6 +743,8 @@ Page({
     awaitingSearch: false,
     searchInputFocused: false,
     timelineFiltersOpen: false,
+    filterDraft: null as TimelineFilterSelection | null,
+    filterDraftRevision: 0, filterDraftCount: 0, filterDraftChanged: false,
     timelinePlacesOpen: false,
     timelinePlaceQuery: '',
     timelinePlaceState: 'idle' as 'idle' | 'loading' | 'ready' | 'failed',
@@ -766,14 +783,15 @@ Page({
     recapPostcardOpen: false,
     collectionReelFeature: null as ReturnType<typeof featuredCollection>,
     recapHasReel: false,
-    memoryReel: null as { title: string; slides: ReelSlide[] } | null,
+    memoryReel: null as ReelState | null,
+    reelResumeLabel: '',
     reelLoading: false,
-    vinylPlayingId: '',
+    vinylPlayingId: '', vinylLoadingId: '',
     yearHeatmap: null as { year: number; totalMoments: number; activeDays: number; longestStreak: number; months: ReturnType<typeof heatmapMonths> } | null,
     heatmapErrorYear: 0,
     heatmapDay: null as (HeatmapCell & { year: number }) | null,
     reelPostcard: false,
-    recapPostcard: { monthLabel: '', summaryLine: '', metaLine: '', imageUrl: '', caption: '', dateLabel: '' },
+    recapPostcard: { monthLabel: '', summaryLine: '', metaLine: '', imageUrl: '', caption: '', dateLabel: '' } as { monthLabel: string; summaryLine: string; metaLine: string; imageUrl: string; caption: string; dateLabel: string; location?: string; moodLabel?: string },
     ...({} as { recapIndexTarget?: string }),
     recapHasVoice: false,
     recapHasVideo: false,
@@ -811,6 +829,7 @@ Page({
     secondaryLoading: false,
     briefStats: { total: null as number | null },
     recapYear: 0,
+    openingAnnualZine: false,
     recapMonth: 0,
     recapSavedMomentId: '',
     recapCurrentMonthKey: '',
@@ -899,6 +918,7 @@ Page({
   loadedQueryKey: '',
   nextCursor: undefined as MomentsCursor | null | undefined,
   timelineVersion: undefined as number | undefined,
+  timelineCachedDate: undefined as string | undefined,
   rawMoments: [] as Moment[],
   rawMomentsOwner: '',
   loadedMomentIds: new Set<string>(),
@@ -919,7 +939,7 @@ Page({
   cancelComposeHandoff: null as (() => void) | null,
   confirmedLikes: new Map<string, { likedByMe: boolean; likeCount: number; revision: number }>(),
   collectionsLoaded: false,
-  collectionsCache: null as { owner: string; snapshot: MomentCollections } | null,
+  collectionsCache: null as { owner: string; snapshot: MomentCollections; cachedDate?: string } | null,
   renderedCollections: null as MomentCollections | null,
   collectionsReads: new Map<string, Promise<MomentCollections>>(),
   timelinePlaceCatalog: [] as (MomentCollectionPlace & { rowKey: string; chipAddress: string })[],
@@ -932,11 +952,15 @@ Page({
   recapWarmTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   recapCache: {} as Partial<Record<string, RecapCacheEntry>>,
   heatmapCache: new Map<string, YearHeatmap>(),
+  heatmapWriteRevision: null as number | null,
+  heatmapWriteTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   staleHeatmapKeys: new Set<string>(),
   heatmapReads: new Map<string, Promise<YearHeatmap>>(),
   heatmapFailures: new Set<string>(),
   vinylAudio: undefined as WechatMiniprogram.InnerAudioContext | undefined,
   vinylRequest: undefined as symbol | undefined,
+  anniversaryOpening: undefined as symbol | undefined,
+  reelBookmark: null as (ReelState & { owner: string; view: ViewMode }) | null,
   reelRequest: undefined as symbol | undefined,
   recapRequests: {} as Partial<Record<string, RecapRequest>>,
   albumPhotoAttempt: 0,
@@ -954,6 +978,7 @@ Page({
   recapOwnerRevision: 0,
   recapPhotoRequest: null as symbol | null,
   recapMapNavigation: null as symbol | null,
+  zineNavigation: null as symbol | null,
   curatedNavigation: null as symbol | null,
   recapCoverAttempt: 0,
   failedRecapPreviews: new Map<string, Set<string>>(),
@@ -981,6 +1006,7 @@ Page({
   recapAlbumReturn: null as RecapAlbumReturn | null,
   recapSearchReturn: null as CollectionSearchReturn | null,
   profileAuthorFilterOwner: '',
+  filterEntry: null as TimelineFilterUndo | null,
   timelineFilterUndo: null as TimelineFilterUndo | null,
   recentTimelineSearches: [] as RecentTimelineSearch[],
   collectionOverviewReturn: null as CollectionOverviewReturn | null,
@@ -1134,6 +1160,8 @@ Page({
     this.composeNavigation = null
     this.detailNavigation = null
     this.recapMapNavigation = null
+    this.zineNavigation = null
+    if (this.data.openingAnnualZine) this.setData({ openingAnnualZine: false })
     this.curatedNavigation = null
     const detailSearch = this.detailSearchReturn
     if (detailSearch && detailSearch.visibility !== this.visibilityRevision - 1) this.detailSearchReturn = null
@@ -1163,7 +1191,10 @@ Page({
     if (Object.keys(headerPatch).length) this.setAlbumHeaderData(headerPatch)
     if (returningFromPostcard && this.data.recapPostcardOpen && this.data.bootState === 'ready' &&
         (this.data.viewMode === 'recap' || this.data.viewMode === 'collections') &&
-        this.likeOwner === this.currentLikeOwner() && !this.pendingMomentsContext) return
+        this.likeOwner === this.currentLikeOwner() && !this.pendingMomentsContext) {
+      void this.loadYearHeatmap(this.data.recapYear)
+      return
+    }
     const previousMapRead = this.mapRead
     this.cancelComposeHandoff?.()
     this.cancelComposeHandoff = null
@@ -1190,15 +1221,35 @@ Page({
   },
 
   onHide() {
-    this.onCloseMemoryReel()
+    const reel = this.data.memoryReel
+    if (reel) {
+      const player = this.selectComponent?.('#moments-reel')?.data
+      const index = player?.index ?? reel.index
+      this.rememberReelFrame({ index, slide: reel.slides[index], ambient: player?.ambientMode ?? reel.ambient,
+        pace: player?.duration == null ? reel.pace : player.duration === 3200 ? 'brisk' : 'slow' })
+    }
+    this.pageVisible = false
+    this.anniversaryOpening = undefined
+    cancelCuratedSheet(this, true)
+    this.suspendMemoryReel()
+    if (this.reelBookmark && !this.detailNavigation && !this.recapPostcardPreviewUntil) {
+      wx.nextTick?.(() => {
+        const pages = typeof getCurrentPages === 'function' ? getCurrentPages() : []
+        const route = pages[pages.length - 1]?.route
+        if (!this.unloaded && !this.pageVisible && (route === 'pages/home/home' || route === 'pages/profile/profile')) {
+          this.onCloseMemoryReel()
+          if (this.data.reelPostcard) this.onCloseRecapPostcard()
+        }
+      })
+    }
     this.stopVinyl()
+    this.clearHeatmapWriteTimer()
     this.albumGridMeasure = null
     // Keep the marker for the whole native visit once it has hidden the page.
     this.recapPostcardPreviewUntil = this.recapPostcardPreviewUntil > Date.now() ? Infinity : 0
     this.stopAlbumScrollUpdate()
     if (this.data.albumViewer) this.setAlbumTabBarHidden(false)
     this.stopActivePull()
-    this.pageVisible = false
     this.curatedNavigation = null
     this.detailReturnRetry = null
     this.albumReturnRetry = null
@@ -1223,8 +1274,10 @@ Page({
   },
 
   onUnload() {
+    cancelCuratedSheet(this)
     this.onCloseMemoryReel()
     this.stopVinyl()
+    this.clearHeatmapWriteTimer()
     this.cancelRecapWarmup()
     this.albumGridMeasure = null
     this.stopAlbumScrollUpdate()
@@ -1408,7 +1461,7 @@ Page({
       return [{
         id, year: momentDate.slice(0, 4), md: momentDate.slice(5).replace('-', '.'),
         authorRole: moment.authorRole, author: historyAuthor(moment.authorRole, myRole, this.data.authorNames),
-        content: Array.from((moment.content || '').trim()).slice(0, 49).join(''), coverUrl,
+        content: historyExcerpt(moment.content), coverUrl,
         hasPhotos, hasLive, hasVideo, showPhotoPlaceholder: !coverUrl && hasPhotos,
         ...(hasVoice ? { hasVoice: true as const } : {}),
         hasVideoCover: Boolean(coverUrl && hasVideo && !hasPhotos && !moment.livePhotos?.some(photo => photo.cover) && moment.videoCover),
@@ -1423,7 +1476,7 @@ Page({
     return page.items.filter(item => item.id && isHistoricalDate(item.momentDate, page.date)).map(item => ({
       id: item.id, year: item.momentDate.slice(0, 4), md: item.momentDate.slice(5).replace('-', '.'),
       authorRole: item.authorRole, author: historyAuthor(item.authorRole, myRole, this.data.authorNames),
-      content: item.content, coverUrl: item.coverUrl,
+      content: historyExcerpt(item.content), coverUrl: item.coverUrl,
       hasPhotos: item.hasPhoto, hasLive: item.hasLive, hasVideo: item.hasVideo, hasVideoCover: item.hasVideoCover,
       showPhotoPlaceholder: !item.coverUrl && item.hasPhoto,
       ...(item.hasVoice === true ? { hasVoice: item.hasVoice } : {}),
@@ -1465,7 +1518,10 @@ Page({
     } finally {
       this.checkingSession = false
     }
-    if (state !== 'ready') this.closeAlbumViewer()
+    if (state !== 'ready') {
+      cancelCuratedSheet(this, true)
+      this.closeAlbumViewer()
+    }
     if (state === 'offline') {
       this.setData({
         bootState: state, loading: false, loadingMore: false, loadError: '暂时连不上，请稍后重试',
@@ -1980,12 +2036,20 @@ Page({
     await this.loadMore()
   },
 
+  onRetapCurrentTab() {
+    if (!this.pageVisible || this.data.bootState !== 'ready') return
+    this.scrollRestoreRevision++
+    consumeMomentsScrollTop()
+    this.viewScrollOffsets[this.data.viewMode] = 0
+    wx.pageScrollTo({ scrollTop: 0, duration: 280 })
+  },
+
   onReturnToTimelineFilters(e: WechatMiniprogram.BaseEvent) {
     const { skip, loading, loadingMore } = this.data
     if (!this.isCurrentTimelineFilterAction(e) || skip <= PAGE_SIZE || loading || loadingMore) return
     this.scrollRestoreRevision++
     lightHaptic()
-    this.setAlbumHeaderData({ timelineFiltersOpen: true })
+    this.beginTimelineFilters()
     this.scrollBelowNav('#timeline-filter-start')
   },
 
@@ -2059,17 +2123,40 @@ Page({
   },
 
   onSwitchView(e: WechatMiniprogram.BaseEvent) {
-    const mode = (e.currentTarget.dataset.mode ?? 'timeline') as ViewMode
+    const { mode = 'timeline', timelineSegment } = e.currentTarget.dataset as { mode?: ViewMode | 'photos'; timelineSegment?: boolean }
+    if (mode === 'photos' || (mode === 'timeline' && timelineSegment)) {
+      if (!this.pageVisible || this.data.bootState !== 'ready') return
+      const photos = mode === 'photos'
+      if (this.data.viewMode === 'timeline') return this.selectTimelineSegment(photos)
+      if (!this.changesTimelineSegment(photos)) lightHaptic()
+      return this.switchView('timeline', photos)
+    }
     if (mode === this.data.viewMode) return
     lightHaptic()
     this.switchView(mode)
   },
 
+  changesTimelineSegment(photos: boolean) {
+    const { mediaFilter, photoAlbumMode } = this.data
+    return photos ? mediaFilter !== 'image' || !photoAlbumMode : mediaFilter === 'image' && photoAlbumMode
+  },
+
+  selectTimelineSegment(photos: boolean) {
+    if (!this.changesTimelineSegment(photos)) return
+    if (photos && this.data.mediaFilter === 'image') {
+      lightHaptic()
+      return this.showPhotoWall()
+    }
+    return this.toggleTimelineMedia('image', photos)
+  },
+
   retireTimelineControls() {
     this.stopVinyl()
+    this.filterEntry = null
     this.timelinePlaceCatalog = []
     if (this.searchBlurTimer !== undefined) clearTimeout(this.searchBlurTimer)
     return {
+      ...(this.data.filterDraft ? { timelineFiltersOpen: false, filterDraft: null, filterDraftChanged: false } : {}),
       ...(this.data.searchInputFocused ? { searchInputFocused: false } : {}),
       feedRetryRevision: this.data.feedRetryRevision + 1,
       feedActionRevision: this.data.feedActionRevision + 1,
@@ -2085,6 +2172,7 @@ Page({
   retireRecapControls({ keepSwiper = false, keepYearPicker = false, keepPhotoNotice = false, keepPostcard = false } = {}) {
     this.cancelRecapWarmup()
     this.recapPhotoRequest = null
+    if (!keepPostcard && this.data.recapPostcardOpen) cancelCuratedSheet(this)
     return {
       ...(this.data.recapPhotoOpening ? { recapPhotoOpening: false } : {}),
       ...(!keepPostcard && this.data.recapPostcardOpen ? { recapPostcardOpen: false } : {}),
@@ -2097,8 +2185,9 @@ Page({
     }
   },
 
-  switchView(mode: ViewMode) {
+  switchView(mode: ViewMode, photoSegment?: boolean) {
     if (mode === this.data.viewMode) return
+    const changesSegment = mode === 'timeline' && photoSegment !== undefined && this.changesTimelineSegment(photoSegment)
     this.onCloseMemoryReel()
     this.onCloseRecapPostcard()
     if (mode === 'timeline' && this.timelineDirty === 'none' && this.data.feedLoaded &&
@@ -2123,7 +2212,7 @@ Page({
     const savedOverview = leavingTimeline && mode === 'collections' &&
       this.collectionOverviewReturn?.owner === this.currentLikeOwner() ? this.collectionOverviewReturn : null
     this.clearCollectionOverviewReturn()
-    const returningFromCollections = mode === 'timeline' && this.data.viewMode === 'collections'
+    const returningFromCollections = !changesSegment && mode === 'timeline' && this.data.viewMode === 'collections'
     const savedSearch = returningFromCollections && !this.collectionSearchReturn?.openedAlbum &&
       this.collectionSearchReturn?.owner === this.currentLikeOwner() &&
       this.collectionSearchReturn.queryKey === JSON.stringify(this.feedFilters()) ? this.collectionSearchReturn : null
@@ -2133,7 +2222,7 @@ Page({
     } else if (!(returningFromCollections && this.collectionSearchReturn?.openedAlbum)) {
       this.clearCollectionSearchReturn()
     }
-    const returningFromRecap = mode === 'timeline' && this.data.viewMode === 'recap'
+    const returningFromRecap = !changesSegment && mode === 'timeline' && this.data.viewMode === 'recap'
     const recapSearch = returningFromRecap && this.recapSearchReturn?.openedAlbum &&
       this.recapSearchReturn.owner === this.currentLikeOwner() ? this.recapSearchReturn : null
     if (leavingTimeline && mode === 'recap') {
@@ -2187,6 +2276,8 @@ Page({
         consumeMomentsScrollTop()
         if (this.pageScrollTop !== savedMap.scrollTop) wx.pageScrollTo({ scrollTop: savedMap.scrollTop, duration: 0 })
       } : savedSearch || recapSearch || hasRecapReturn ? undefined : restoreViewScroll)
+    const segmentRefresh = changesSegment ? this.selectTimelineSegment(photoSegment) : undefined
+    if (segmentRefresh) return segmentRefresh
     if (mode === 'timeline') {
       const choices = this.recentSearchChoicesPatch(JSON.stringify(this.feedFilters()))
       if (choices) this.setData(choices)
@@ -2397,14 +2488,15 @@ Page({
     return { submittedKeyword, filterTag, mediaFilter, authorFilter, capsuleOnly, mood, locationName, locationKey, contextLabel, dateYear, dateMonth, dateDay }
   },
 
-  rememberTimelineFilterChange(patch: TimelineFilterPatch) {
+  rememberTimelineFilterChange(patch: TimelineFilterPatch, entry?: TimelineFilterUndo) {
     const owner = this.currentLikeOwner()
     if (!owner || !this.pageVisible || this.data.bootState !== 'ready' || this.data.viewMode !== 'timeline' ||
         (this.likeOwner && owner !== this.likeOwner)) return
     const { searchKeyword, draftKeyword } = this.data
-    const selection = this.timelineFilterSelection()
+    const selection = entry?.selection ?? this.timelineFilterSelection()
     this.timelineFilterUndo = {
-      owner, selection, photoAlbumMode: this.data.photoAlbumMode, profileAuthorFilterOwner: this.profileAuthorFilterOwner,
+      owner, selection, photoAlbumMode: entry?.photoAlbumMode ?? this.data.photoAlbumMode,
+      profileAuthorFilterOwner: entry?.profileAuthorFilterOwner ?? this.profileAuthorFilterOwner,
       input: patch.searchKeyword !== undefined ? { searchKeyword, draftKeyword } : undefined,
     }
     return timelineFilterSummary(selection, this.data.authorFilterLabels)
@@ -2475,8 +2567,8 @@ Page({
     return this.refreshSearch()
   },
 
-  applyTimelineFilterChange(patch: TimelineFilterPatch) {
-    const filterUndoSummary = this.rememberTimelineFilterChange(patch)
+  applyTimelineFilterChange(patch: TimelineFilterPatch, entry?: TimelineFilterUndo) {
+    const filterUndoSummary = this.rememberTimelineFilterChange(patch, entry)
     if (patch.authorFilter !== undefined && patch.authorFilter !== this.data.authorFilter) this.profileAuthorFilterOwner = ''
     const { canReturnToCollections, filterTag, submittedKeyword, placeMonthPickerRevision } = this.data
     const changesCollectionTag = canReturnToCollections && patch.filterTag !== undefined && patch.filterTag !== filterTag
@@ -2536,18 +2628,61 @@ Page({
       return
     }
     lightHaptic()
-    this.setAlbumHeaderData({ timelineFiltersOpen: true })
+    this.beginTimelineFilters()
+  },
+
+  beginTimelineFilters() {
+    const selection = this.timelineFilterSelection()
+    this.filterEntry = { owner: this.currentLikeOwner(), selection, photoAlbumMode: this.data.photoAlbumMode,
+      profileAuthorFilterOwner: this.profileAuthorFilterOwner }
+    this.setAlbumHeaderData({ timelineFiltersOpen: true, filterDraft: { ...selection }, filterDraftChanged: false,
+      filterDraftRevision: this.data.filterDraftRevision + 1, filterDraftCount: 0 })
+  },
+
+  isDraftControl(e: WechatMiniprogram.BaseEvent) {
+    return Number(e.currentTarget.dataset.draftRevision) > 0
+  },
+
+  stageTimelineFilters(e: WechatMiniprogram.BaseEvent, patch: Partial<TimelineFilterSelection>) {
+    const { filterDraft, filterDraftRevision, timelineFiltersOpen, authorFilterLabels } = this.data
+    const entry = this.filterEntry
+    if (!entry || !timelineFiltersOpen || !filterDraft || entry.owner !== this.currentLikeOwner() ||
+        e.currentTarget.dataset.draftRevision !== filterDraftRevision) return
+    const next = { ...filterDraft, ...patch }
+    const changed = (Object.keys(next) as (keyof TimelineFilterSelection)[]).some(key => next[key] !== entry.selection[key])
+    this.setData({ filterDraft: next, filterDraftChanged: changed,
+      filterDraftCount: timelineFilterLabels(next, authorFilterLabels).length + Number(!!next.submittedKeyword) })
   },
 
   onApplyTimelineFilters(e: WechatMiniprogram.BaseEvent) {
     if (!this.data.timelineFiltersOpen || !this.isCurrentTimelineFilterAction(e)) return
+    const { filterDraft: draft, filterDraftChanged, filterDraftRevision, placeMonthPickerRevision } = this.data
+    const entry = this.filterEntry
+    if (!draft || !entry || this.checkingSession || entry.owner !== this.currentLikeOwner() ||
+        e.currentTarget.dataset.draftRevision !== filterDraftRevision) return
     lightHaptic()
-    this.onToggleTimelineFilters(e)
+    this.closeTimelineFilters()
+    if (!filterDraftChanged) return
+    const { mediaFilter, filterTag, dateDay, dateYear, dateMonth } = draft
+    const album = this.recapReturnForMonth(dateYear, dateMonth, dateDay)
+    if (album && !dateDay && ((mediaFilter && mediaFilter !== entry.selection.mediaFilter) ||
+        (filterTag && filterTag !== entry.selection.filterTag && !album.dayPanel && !album.albumDay))) album.followSelectedMonth = true
+    const clearKeyword = !!entry.selection.submittedKeyword && !draft.submittedKeyword
+    const keepInput = this.data.draftKeyword !== this.data.submittedKeyword
+    if (clearKeyword) this.clearCollectionSearchReturn()
+    this.dismissSearchKeyboard()
+    this.applyTimelineFilterChange({ ...draft, canReturnToRecapAlbum: Boolean(album),
+      ...(mediaFilter !== entry.selection.mediaFilter && mediaFilter !== 'image' ? { photoAlbumMode: false } : {}),
+      ...(clearKeyword ? { searchActive: false, ...(keepInput ? {} : { searchKeyword: '', draftKeyword: '', searchBarOpen: null }) } : {}),
+      placeMonthPickerRevision: placeMonthPickerRevision + 1, tagFilterRevision: (this.data.tagFilterRevision ?? 0) + 1,
+    }, entry)
+    return this.refresh()
   },
 
   closeTimelineFilters() {
+    this.filterEntry = null
     this.setAlbumHeaderData({
-      timelineFiltersOpen: false,
+      timelineFiltersOpen: false, filterDraft: null, filterDraftChanged: false, filterDraftCount: 0,
       timelinePlacesOpen: false,
       timelinePlaceState: 'idle',
       timelinePlaceChoices: [],
@@ -2618,6 +2753,10 @@ Page({
         this.likeOwner !== this.currentLikeOwner() || placeRevision !== this.data.timelinePlaceRevision) return
     const place = this.data.timelinePlaceChoices.find(item => item.rowKey === rowKey)
     if (!place) return
+    if (this.isDraftControl(e)) return this.stageTimelineFilters(e, {
+      locationKey: place.key ?? '', locationName: place.key ? '' : place.name,
+      contextLabel: place.chipAddress ? `${place.name} · ${place.chipAddress}` : place.name,
+    })
     this.setAlbumHeaderData({ timelineFiltersOpen: false, timelinePlacesOpen: false, timelinePlaceState: 'idle', timelinePlaceChoices: [],
       timelinePlaceRevision: this.data.timelinePlaceRevision + 1 })
     const locationKey = place.key ?? ''
@@ -2658,6 +2797,7 @@ Page({
     if (tagRevision !== undefined && (!this.pageVisible || this.data.bootState !== 'ready' ||
         this.data.viewMode !== 'timeline' || tagRevision !== (this.data.tagFilterRevision ?? 0))) return
     const filterTag = (key ?? '') as MomentTag | ''
+    if (this.isDraftControl(e)) return this.stageTimelineFilters(e, { filterTag })
     if (filterTag === this.data.filterTag) return this.retryCurrentFeedIfNeeded()
     lightHaptic()
     const { dateYear, dateMonth, dateDay, canReturnToRecapAlbum } = this.data
@@ -2672,11 +2812,16 @@ Page({
     // The photo control and date pickers share a revision across scope changes.
     if (e && (!this.pageVisible || this.data.bootState !== 'ready' || this.data.viewMode !== 'timeline' ||
         e.currentTarget.dataset.mediaRevision !== this.data.placeMonthPickerRevision)) return
+    if (e && this.isDraftControl(e)) return this.stageTimelineFilters(e, { mediaFilter: this.data.filterDraft?.mediaFilter === 'image' ? '' : 'image' })
     return this.toggleTimelineMedia('image')
   },
 
   onSwitchToPhotoWall(e: WechatMiniprogram.BaseEvent) {
     if (!this.isCurrentTimelineFilterAction(e) || this.data.mediaFilter !== 'image' || this.data.photoAlbumMode) return
+    this.showPhotoWall()
+  },
+
+  showPhotoWall() {
     this.dismissSearchKeyboard()
     this.setAlbumHeaderData({ photoAlbumMode: true, ...(this.data.albumWindow ? { rows: [], timelineMonths: [] } : {}) })
   },
@@ -2684,11 +2829,17 @@ Page({
   onPickTimelineMedia(e: WechatMiniprogram.BaseEvent) {
     if (!this.isCurrentTimelineFilterAction(e)) return
     const { media } = e.currentTarget.dataset
+    if (this.isDraftControl(e)) {
+      if (media === 'all' || media === 'voice' || media === 'video' || media === 'live') {
+        this.stageTimelineFilters(e, { mediaFilter: media === 'all' || media === this.data.filterDraft?.mediaFilter ? '' : media })
+      }
+      return
+    }
     if (media === 'voice' || media === 'video' || media === 'live') return this.toggleTimelineMedia(media)
     if (media === 'all' && this.data.canReturnToRecapAlbum && this.data.mediaFilter) return this.toggleTimelineMedia('')
   },
 
-  toggleTimelineMedia(media: NonNullable<MomentFilters['mediaFilter']>) {
+  toggleTimelineMedia(media: NonNullable<MomentFilters['mediaFilter']>, albumMode?: boolean) {
     this.dismissSearchKeyboard()
     const { mediaFilter, dateYear, dateMonth, dateDay, canReturnToRecapAlbum } = this.data
     const nextMedia = mediaFilter === media ? '' : media
@@ -2699,17 +2850,23 @@ Page({
     }
     this.applyTimelineFilterChange({
       mediaFilter: nextMedia,
-      ...(this.data.canReturnToCollections || nextMedia !== 'image' ? { photoAlbumMode: nextMedia === 'image' } : {}),
+      ...(albumMode !== undefined || this.data.canReturnToCollections || nextMedia !== 'image'
+        ? { photoAlbumMode: albumMode ?? nextMedia === 'image' } : {}),
       placeMonthPickerRevision: this.data.placeMonthPickerRevision + 1,
     })
     return this.refresh()
   },
 
   onPickTimelineRitual(e: WechatMiniprogram.BaseEvent) {
-    if (!this.isCurrentTimelineFilterAction(e) || !this.data.timelineFiltersOpen) return
-    const { ritual } = e.currentTarget.dataset
+    if (!this.isCurrentTimelineFilterAction(e)) return
+    const { ritual, clear } = e.currentTarget.dataset
+    if (clear === true) {
+      if (ritual === 'capsule' ? !this.data.capsuleOnly : ritual !== this.data.mood || !this.data.mood) return
+    } else if (!this.data.timelineFiltersOpen) return
     if (ritual !== 'capsule' && !TIMELINE_MOOD_OPTIONS.some(option => option.key === ritual)) return
     lightHaptic()
+    if (this.isDraftControl(e)) return this.stageTimelineFilters(e, ritual === 'capsule'
+      ? { capsuleOnly: !this.data.filterDraft?.capsuleOnly } : { mood: this.data.filterDraft?.mood === ritual ? '' : ritual as TimelineMood })
     this.dismissSearchKeyboard()
     this.applyTimelineFilterChange(ritual === 'capsule' ? { capsuleOnly: !this.data.capsuleOnly }
       : { mood: this.data.mood === ritual ? '' : ritual as TimelineMood })
@@ -2720,6 +2877,7 @@ Page({
     if (!this.isCurrentTimelineFilterAction(e)) return
     const { author } = e.currentTarget.dataset
     if (author !== 'me' && author !== 'partner') return
+    if (this.isDraftControl(e)) return this.stageTimelineFilters(e, { authorFilter: this.data.filterDraft?.authorFilter === author ? '' : author })
     lightHaptic()
     this.dismissSearchKeyboard()
     this.applyTimelineFilterChange({
@@ -3083,19 +3241,22 @@ Page({
   },
 
   canChangeTimelineDate(steppingDay = false) {
-    const { bootState, viewMode, submittedKeyword, canReturnToRecapAlbum, authorFilter, mediaFilter, dateDay, filterTag } = this.data
+    const { bootState, viewMode, submittedKeyword, canReturnToRecapAlbum, authorFilter, mediaFilter, capsuleOnly, mood, dateDay, filterTag } = this.data
     return this.pageVisible && bootState === 'ready' && viewMode === 'timeline' &&
-      (!canReturnToRecapAlbum || Boolean((steppingDay && dateDay) || submittedKeyword || authorFilter || mediaFilter ||
+      (!canReturnToRecapAlbum || Boolean((steppingDay && dateDay) || submittedKeyword || authorFilter || mediaFilter || capsuleOnly || mood ||
         (filterTag && !dateDay)) || this.hasTimelineMonthContext())
   },
 
   isCurrentTimelineDateControl(e: WechatMiniprogram.BaseEvent) {
-    return this.canChangeTimelineDate() && Number(e.currentTarget.dataset.pickerRevision) === this.data.placeMonthPickerRevision
+    if (Number(e.currentTarget.dataset.pickerRevision) !== this.data.placeMonthPickerRevision) return false
+    if (!this.isDraftControl(e)) return this.canChangeTimelineDate()
+    return this.pageVisible && this.data.bootState === 'ready' && this.data.viewMode === 'timeline' &&
+      !!this.data.filterDraft && this.data.filterDraftRevision === e.currentTarget.dataset.draftRevision
   },
 
   onPickTimelineDay(e: WechatMiniprogram.PickerChange) {
     if (!this.isCurrentTimelineDateControl(e)) return
-    return this.setTimelineDay(String(e.detail.value))
+    return this.setTimelineDay(String(e.detail.value), e)
   },
 
   onStepTimelineDay(e: WechatMiniprogram.BaseEvent) {
@@ -3109,10 +3270,15 @@ Page({
     return this.setTimelineDay(date.toISOString().slice(0, 10))
   },
 
-  setTimelineDay(dateDay: string) {
+  setTimelineDay(dateDay: string, event?: WechatMiniprogram.BaseEvent) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateDay) || dateDay < '1970-01-01' || dateDay > todayKey()) return
     const parsed = new Date(`${dateDay}T00:00:00Z`)
     if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== dateDay) return
+    if (event && this.isDraftControl(event)) {
+      const recap = this.data.canReturnToRecapAlbum && this.data.dateDay
+      return this.stageTimelineFilters(event, { dateDay, dateYear: recap ? parsed.getUTCFullYear() : 0,
+        dateMonth: recap ? parsed.getUTCMonth() + 1 : 0, ...(recap ? { contextLabel: dateDay } : {}) })
+    }
     if (dateDay === this.data.dateDay) return this.retryCurrentFeedIfNeeded()
     this.dismissSearchKeyboard()
     const current = this.data
@@ -3128,18 +3294,18 @@ Page({
   },
 
   onPickPlaceYear(e: WechatMiniprogram.PickerChange) {
-    if (!this.isCurrentTimelineDateControl(e) ||
-        !(this.data.submittedKeyword || this.data.locationKey || this.data.locationName ||
-          (this.data.dateYear && !this.data.dateMonth))) return
+    const selection = this.isDraftControl(e) && this.data.filterDraft || this.data
+    if (!this.isCurrentTimelineDateControl(e) || !(selection.submittedKeyword || selection.locationKey || selection.locationName ||
+        (selection.dateYear && !selection.dateMonth))) return
     const match = /^(\d{4})(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)?$/.exec(String(e.detail.value))
-    if (match) return this.setTimelineDateRange(Number(match[1]), 0)
+    if (match) return this.setTimelineDateRange(Number(match[1]), 0, e)
   },
 
   onPickPlaceMonth(e: WechatMiniprogram.PickerChange) {
     if (!this.isCurrentTimelineDateControl(e)) return
     const match = /^(\d{4})-(0[1-9]|1[0-2])(?:-\d{2})?$/.exec(String(e.detail.value))
     if (!match) return
-    return this.setTimelineDateRange(Number(match[1]), Number(match[2]))
+    return this.setTimelineDateRange(Number(match[1]), Number(match[2]), e)
   },
 
   onStepTimelineMonth(e: WechatMiniprogram.BaseEvent) {
@@ -3171,8 +3337,9 @@ Page({
     return this.setTimelineDateRange(dateDay ? Number(dateDay.slice(0, 4)) : dateYear, 0)
   },
 
-  setTimelineDateRange(dateYear: number, dateMonth: number) {
+  setTimelineDateRange(dateYear: number, dateMonth: number, event?: WechatMiniprogram.BaseEvent) {
     if (dateYear < 1970 || dateYear > 9999) return
+    if (event && this.isDraftControl(event)) return this.stageTimelineFilters(event, { dateYear, dateMonth, dateDay: '' })
     if (!this.data.dateDay && dateYear === this.data.dateYear && dateMonth === this.data.dateMonth) return this.retryCurrentFeedIfNeeded()
     if (dateMonth) lightHaptic()
     this.dismissSearchKeyboard()
@@ -3240,6 +3407,10 @@ Page({
 
   async onClearAllFilters(e?: WechatMiniprogram.BaseEvent) {
     if (e && !this.isCurrentTimelineFilterAction(e)) return
+    if (e && this.isDraftControl(e)) return this.stageTimelineFilters(e, {
+      ...RITUAL_FILTER_DEFAULTS, filterTag: '', mediaFilter: '', authorFilter: '', submittedKeyword: '',
+      locationName: '', locationKey: '', contextLabel: '', dateYear: 0, dateMonth: 0, dateDay: '',
+    })
     if (!this.data.hasActiveFilters) return
     if (this.data.timelineFiltersOpen) this.closeTimelineFilters()
     this.clearCollectionSearchReturn()
@@ -3796,6 +3967,11 @@ Page({
     return this.refresh()
   },
 
+  clearHeatmapWriteTimer() {
+    if (this.heatmapWriteTimer !== undefined) clearTimeout(this.heatmapWriteTimer)
+    this.heatmapWriteTimer = undefined
+  },
+
   invalidateYearHeatmap(forceCurrent = false) {
     for (const keys of [this.heatmapCache.keys(), this.heatmapReads.keys(), this.heatmapFailures.keys()]) {
       for (const key of keys) this.staleHeatmapKeys.add(key)
@@ -3813,10 +3989,29 @@ Page({
   async loadYearHeatmap(year: number, retry = false) {
     if (typeof getYearHeatmap !== 'function' || !year || !this.pageVisible || this.data.viewMode !== 'recap') return
     const owner = this.currentLikeOwner()
-    if (!owner || owner !== this.likeOwner) return
+    if (!owner || owner !== this.likeOwner || this.data.recapYear !== year) return
+    const writeRevision = getHomeWriteRevision()
+    this.clearHeatmapWriteTimer()
+    if (writeRevision === undefined) {
+      this.heatmapWriteTimer = setTimeout(() => {
+        this.heatmapWriteTimer = undefined
+        if (owner === this.currentLikeOwner()) void this.loadYearHeatmap(year, retry)
+      }, 250)
+      return
+    }
+    if (this.heatmapWriteRevision !== null && this.heatmapWriteRevision !== writeRevision) this.invalidateYearHeatmap(true)
+    this.heatmapWriteRevision = writeRevision
     const key = JSON.stringify([owner, year])
     const isCurrent = () => this.pageVisible && !this.unloaded && this.data.viewMode === 'recap' &&
       this.data.recapYear === year && owner === this.currentLikeOwner()
+    const canApply = () => {
+      if (this.heatmapReads.get(key) !== read || this.unloaded || owner !== this.currentLikeOwner()) return false
+      if (getHomeWriteRevision() === writeRevision) return true
+      this.staleHeatmapKeys.add(key)
+      this.heatmapReads.delete(key)
+      if (isCurrent()) void this.loadYearHeatmap(year, retry)
+      return false
+    }
     const show = (result: YearHeatmap) => {
       if (!isCurrent() || this.data.yearHeatmap?.year === year) return
       const { totalMoments, activeDays, longestStreak } = result
@@ -3841,18 +4036,50 @@ Page({
     try {
       const result = await read
       if (result.year !== year || !Array.isArray(result.days)) throw new Error('年度印记暂不可用')
-      if (this.heatmapReads.get(key) !== read) return
-      if (!this.unloaded && owner === this.currentLikeOwner()) {
-        this.heatmapCache.set(key, result)
-        this.staleHeatmapKeys.delete(key)
-      }
+      if (!canApply()) return
+      this.heatmapCache.set(key, result)
+      this.staleHeatmapKeys.delete(key)
       show(result)
     } catch {
-      if (this.heatmapReads.get(key) !== read || owner !== this.currentLikeOwner()) return
+      if (!canApply()) return
       this.heatmapFailures.add(key)
       if (isCurrent()) this.setData({ heatmapErrorYear: year })
     } finally {
       if (this.heatmapReads.get(key) === read) this.heatmapReads.delete(key)
+    }
+  },
+
+  onOpenZine(e: WechatMiniprogram.BaseEvent) {
+    const { bootState, viewMode, recapYear } = this.data
+    const year = Number(e.currentTarget.dataset.year)
+    if (!this.pageVisible || bootState !== 'ready' || viewMode !== 'recap' || !year ||
+        year !== recapYear || this.zineNavigation || this.likeOwner !== this.currentLikeOwner()) return
+
+    const navigation = this.zineNavigation = Symbol()
+    this.setData({ openingAnnualZine: true })
+    let opened = false
+    const succeed = () => { opened = true }
+    const fail = () => {
+      if (opened || this.zineNavigation !== navigation || this.unloaded) return
+      this.zineNavigation = null
+      this.setData({ openingAnnualZine: false })
+      if (this.pageVisible && this.data.viewMode === 'recap' && this.likeOwner === this.currentLikeOwner()) {
+        wx.showToast({ title: '未能打开年度特刊，请重试', icon: 'none' })
+      }
+    }
+    lightHaptic()
+    try {
+      wx.navigateTo({
+        url: `/subpages/zine/zine?year=${year}`,
+        success: succeed,
+        fail,
+        complete: result => {
+          if (result?.errMsg === 'navigateTo:ok') succeed()
+          else fail()
+        },
+      })
+    } catch {
+      fail()
     }
   },
 
@@ -3867,6 +4094,11 @@ Page({
     const day = yearHeatmap.months[Number(month) - 1]?.cells.find(cell => cell.date === date)
     if (!day?.date || !(day.count || day.anniversaryTitle)) return
     lightHaptic()
+    if (day.anniversaryTitle && date > todayKey()) {
+      if (this.likeOwner !== this.currentLikeOwner() || this.anniversaryOpening) return
+      this.setData({ heatmapDay: { ...day, year: recapYear } })
+      return this.openHeatmapAnniversary(day)
+    }
     this.setData({ heatmapDay: heatmapDay?.date === date ? null : { ...day, year: recapYear } })
   },
 
@@ -3878,11 +4110,34 @@ Page({
     lightHaptic()
     if (heatmapDay.count) return this.onOpenRecap(undefined, { date })
     if (date > todayKey()) {
-      wx.navigateTo({ url: '/subpages/anniversaries/anniversaries' })
-      return
+      return this.openHeatmapAnniversary(heatmapDay)
     }
     this.openRecapDateCompose(date, () => this.data.viewMode === 'recap' &&
       this.data.recapYear === recapYear && this.data.heatmapDay?.date === date, () => () => {})
+  },
+
+  async openHeatmapAnniversary(cell: HeatmapCell) {
+    const scope = getAnniversaryScope()
+    const day = todayKey()
+    const visibility = this.visibilityRevision
+    const coupleId = getSession()?.coupleId
+    if (!scope || !coupleId || this.anniversaryOpening) return
+    const request = this.anniversaryOpening = Symbol()
+    const release = () => { if (this.anniversaryOpening === request) this.anniversaryOpening = undefined }
+    const occurrenceDate = cell.date
+    let url = '/subpages/anniversaries/anniversaries'
+    try {
+      // Heatmap rows carry titles only. The list uses the same stable date/id ordering.
+      const records = await callOurs<Anniversary[]>('listAnniversaries', { coupleId })
+      const days = (Date.parse(occurrenceDate) - Date.parse(day)) / 86400000
+      const id = records.find(row => row.title === cell.anniversaryTitle && row.daysLeft === days)?.id
+      if (id) url += '?focus=' + encodeURIComponent(JSON.stringify({ id, scope, day, occurrenceDate }))
+    } catch { /* The list can still load independently. */ }
+    if (!this.pageVisible || this.anniversaryOpening !== request || this.visibilityRevision !== visibility ||
+        this.data.viewMode !== 'recap' || this.data.heatmapDay?.date !== occurrenceDate ||
+        this.data.heatmapDay.anniversaryTitle !== cell.anniversaryTitle || this.data.recapYear !== this.data.heatmapDay.year ||
+        scope !== getAnniversaryScope() || day !== todayKey()) return release()
+    wx.navigateTo({ url, complete: release })
   },
 
   async onOpenMemoryReel(e: WechatMiniprogram.BaseEvent) {
@@ -3935,7 +4190,8 @@ Page({
       const ready = slides.map(slide => ({ ...slide, src: resolved(slide.src, imageUrls), voiceUrl: resolved(slide.voiceUrl, voiceUrls) }))
         .filter(slide => slide.src && !this.data.deletedMoments[slide.id])
       if (!ready.length) throw new Error('这一章的影像暂不可用')
-      this.setData({ memoryReel: { title, slides: ready } })
+      this.reelBookmark = null
+      this.setData({ reelResumeLabel: '', memoryReel: { title, slides: ready, index: 0, pace: 'slow', ambient: 'off', paused: false }, sheetAttempt: openCuratedSheet(this, () => this.onCloseMemoryReel()) })
     } catch {
       if (isCurrent()) wx.showToast({ title: '影像暂未准备好，稍后再试', icon: 'none' })
     } finally {
@@ -3946,27 +4202,69 @@ Page({
     }
   },
 
-  onCloseMemoryReel() {
+  suspendMemoryReel() {
+    if (this.data.memoryReel) cancelCuratedSheet(this)
     this.reelRequest = undefined
     if (this.data.memoryReel || this.data.reelLoading) this.setData({ memoryReel: null, reelLoading: false })
   },
 
-  onMemoryReelOpen(e: WechatMiniprogram.CustomEvent<{ slide: ReelSlide; index: number }>) {
-    const slide = this.data.memoryReel?.slides[e.detail.index]
-    if (!this.pageVisible || !slide || slide.momentId !== e.detail.slide?.momentId) return
+  onCloseMemoryReel() {
+    this.suspendMemoryReel()
+    this.reelBookmark = null
+    if (this.data.reelResumeLabel) this.setData({ reelResumeLabel: '' })
+  },
+
+  rememberReelFrame({ index, slide: reported, pace, ambient }: ReelAction) {
+    const reel = this.data.memoryReel
+    const slide = reel?.slides[index]
+    if (!this.pageVisible || !reel || !slide || slide.momentId !== reported?.momentId ||
+        this.data.deletedMoments[slide.id] || this.likeOwner !== this.currentLikeOwner()) return
+    this.reelBookmark = { owner: this.likeOwner, view: this.data.viewMode, title: reel.title, slides: reel.slides,
+      index, pace: pace || 'slow', ambient: ambient || 'off' }
+    this.suspendMemoryReel()
+    this.setData({ reelResumeLabel: '继续放映 · ' + (index + 1) + ' / ' + reel.slides.length })
+    return slide
+  },
+
+  onResumeMemoryReel() {
+    this.resumeReel(false)
+  },
+
+  resumeReel(paused: boolean) {
+    const saved = this.reelBookmark
+    if (!saved || !this.pageVisible || this.data.bootState !== 'ready' || this.data.memoryReel ||
+        this.data.recapPostcardOpen || this.reelRequest || this.data.viewMode !== saved.view ||
+        saved.owner !== this.currentLikeOwner() || saved.owner !== this.likeOwner) return
+    const locked = new Set(this.rawMoments.filter(item => item.capsuleLocked).map(item => item.id))
+    const available = (slide: ReelSlide) => !this.data.deletedMoments[slide.id] && !locked.has(slide.id)
+    const slides = saved.slides.filter(available)
+    if (!slides.length) return this.onCloseMemoryReel()
+    const index = Math.min(saved.slides.slice(0, saved.index).filter(available).length, slides.length - 1)
+    this.setData({ memoryReel: { title: saved.title, slides, index, pace: saved.pace, ambient: saved.ambient, paused },
+      sheetAttempt: openCuratedSheet(this, () => this.suspendMemoryReel()) })
+  },
+
+  onReelReady(e: WechatMiniprogram.CustomEvent<{ attempt: number }>) {
+    if (e.detail.attempt !== this.data.sheetAttempt) return
+    onCuratedSheetReady.call(this, e)
+    // The reel starts its clock on mount. Only a postcard return should stop it.
+    if (this.data.memoryReel?.paused) this.selectComponent('#moments-reel')?.setPlayback(false)
+  },
+
+  onMemoryReelOpen(e: WechatMiniprogram.CustomEvent<ReelAction>) {
+    const slide = this.rememberReelFrame(e.detail)
+    if (!slide) return
     const { viewMode, recapYear, recapMonth } = this.data
-    this.onCloseMemoryReel()
     this.openMomentDetail(slide.momentId, viewMode === 'recap' ? { year: recapYear, month: recapMonth } : {})
   },
 
-  onMemoryReelPostcard(e: WechatMiniprogram.CustomEvent<{ slide: ReelSlide; index: number }>) {
-    const reel = this.data.memoryReel
-    const slide = reel?.slides[e.detail.index]
-    if (!this.pageVisible || !reel || !slide || slide.momentId !== e.detail.slide?.momentId) return
-    this.onCloseMemoryReel()
-    this.setData({ recapPostcardOpen: true, reelPostcard: true, recapPostcard: {
-      monthLabel: reel.title, summaryLine: '', metaLine: [slide.location, slide.moodLabel].filter(Boolean).join(' · '),
-      imageUrl: slide.src, caption: slide.excerpt, dateLabel: slide.dateLabel,
+  onMemoryReelPostcard(e: WechatMiniprogram.CustomEvent<ReelAction>) {
+    const slide = this.rememberReelFrame(e.detail)
+    if (!slide || !this.reelBookmark) return
+    this.setData({ sheetAttempt: openCuratedSheet(this, () => this.onCloseRecapPostcard()), recapPostcardOpen: true, reelPostcard: true, recapPostcard: {
+      monthLabel: this.reelBookmark.title, summaryLine: '', metaLine: [slide.location, slide.moodLabel].filter(Boolean).join(' · '),
+      imageUrl: slide.fileID || slide.src, caption: slide.excerpt, dateLabel: slide.dateLabel,
+      location: slide.location, moodLabel: slide.moodLabel,
     } })
   },
 
@@ -3976,27 +4274,39 @@ Page({
         this.data.pendingPlaceScenes[id] || this.data.deletedMoments[id]) return
     const moment = this.rawMoments.find(item => item.id === id)
     const file = moment?.voices?.[0]?.fileID
-    if (!file || moment?.capsuleLocked || moment?.images?.length || moment?.videos?.length || moment?.livePhotos?.length) return
+    if (!file || moment?.capsuleLocked || moment?.images?.length || moment?.videos?.length || moment?.livePhotos?.length ||
+        this.data.vinylLoadingId === id) return
     const wasPlaying = this.data.vinylPlayingId === id
     this.stopVinyl()
     lightHaptic()
     if (wasPlaying) return
     const owner = this.currentLikeOwner()
     const request = this.vinylRequest = Symbol()
+    this.setData({ vinylLoadingId: id })
     const isCurrent = () => this.vinylRequest === request && this.pageVisible && this.data.viewMode === 'timeline' &&
-      owner === this.currentLikeOwner() && !this.data.deletedMoments[id] && revision === this.data.feedActionRevision
+      owner === this.currentLikeOwner() && !this.data.deletedMoments[id] && !this.data.pendingPlaceScenes[id] &&
+      revision === this.data.feedActionRevision
+    const onInterrupted = () => {
+      if (this.vinylRequest === request) this.stopVinyl()
+    }
     const onError = () => {
-      if (this.vinylRequest !== request) return
+      if (!isCurrent()) { onInterrupted(); return }
+      if (file.startsWith('cloud://')) invalidateCachedUrl(file)
       this.stopVinyl()
       wx.showToast({ title: '语音暂时无法播放', icon: 'none' })
     }
     try {
       const src = file.startsWith('cloud://') ? (await resolveCloudUrls([file]))[file] : file
-      if (!isCurrent()) return
+      if (!isCurrent()) { onInterrupted(); return }
       if (!src) { onError(); return }
       const audio = this.vinylAudio = wx.createInnerAudioContext()
-      audio.onPlay(() => { if (isCurrent()) this.setData({ vinylPlayingId: id }) })
-      audio.onEnded(() => { if (this.vinylRequest === request) this.stopVinyl() })
+      audio.onPlay(() => {
+        if (!isCurrent()) { onInterrupted(); return }
+        this.setData({ vinylPlayingId: id, vinylLoadingId: '' })
+      })
+      audio.onPause(onInterrupted)
+      audio.onStop(onInterrupted)
+      audio.onEnded(onInterrupted)
       audio.onError(onError)
       audio.src = src
       audio.play()
@@ -4011,7 +4321,7 @@ Page({
       try { audio.stop() } catch {}
       try { audio.destroy() } catch {}
     }
-    if (this.data.vinylPlayingId) this.setData({ vinylPlayingId: '' })
+    if (this.data.vinylPlayingId || this.data.vinylLoadingId) this.setData({ vinylPlayingId: '', vinylLoadingId: '' })
   },
 
   onOpenRecapPostcard(e: WechatMiniprogram.BaseEvent) {
@@ -4023,7 +4333,7 @@ Page({
     const monthLabel = `${recapYear} 年 ${recapMonth} 月`
     const coverUrl = cover.memory?.coverUrl ?? ''
     lightHaptic()
-    this.setData({ recapPostcardOpen: true, reelPostcard: false, recapPostcard: {
+    this.setData({ sheetAttempt: openCuratedSheet(this, () => this.onCloseRecapPostcard()), recapPostcardOpen: true, reelPostcard: false, recapPostcard: {
       monthLabel,
       summaryLine: cover.total ? `${cover.total} 段回忆` : '',
       metaLine: !this.data.recapStatsFailed && !this.data.recapTotalsChanged && recapStats?.placeCount
@@ -4046,7 +4356,11 @@ Page({
 
   onCloseRecapPostcard() {
     this.onRecapPostcardPreviewCancel()
-    if (this.data.recapPostcardOpen) this.setData({ recapPostcardOpen: false, reelPostcard: false })
+    if (!this.data.recapPostcardOpen) return
+    cancelCuratedSheet(this)
+    const resume = this.data.reelPostcard
+    this.setData({ recapPostcardOpen: false, reelPostcard: false })
+    if (resume) this.resumeReel(true)
   },
 
   onToggleRecapDetails(e: WechatMiniprogram.BaseEvent) {
@@ -4085,6 +4399,7 @@ Page({
     this.profileAuthorFilterOwner = ''
     this.setData({
       ...(viewMode === 'recap' ? { ...this.retireRecapControls(), recapDayPanel: null } : {}),
+      ...RITUAL_FILTER_DEFAULTS,
       viewMode: 'timeline', filterTag: tag, authorFilter, mediaFilter, photoAlbumMode: mediaFilter === 'image',
       locationName: '', locationKey: place?.key ?? '', footprintReturn: null,
       tagFilterRevision: (this.data.tagFilterRevision ?? 0) + 1,
@@ -4279,6 +4594,7 @@ Page({
       this.nextCursor = undefined
       this.continuationNeedsRefresh = false
       this.timelineVersion = undefined
+      this.timelineCachedDate = undefined
       this.setAlbumHeaderData({ rows: [], timelineMonths: [], emptyPlaceChoices: [], feedAlbumPhotos: [], albumWindow: null, pendingPlaceScenes: {}, onThisDay: [], onThisDayHasMore: false, onThisDayLoadingMore: false, onThisDayError: false, onThisDayRetrying: false, empty: true, feedLoaded: false, skip: 0, total: 0, hasMore: false, loadMoreError: '',
         ...(this.data.resultSearchKeyword ? { resultSearchKeyword: '' } : {}),
       })
@@ -4327,7 +4643,7 @@ Page({
           (manualPull || this.timelineDirty === 'revalidate' || Date.now() - this.lastFullRefreshAt < TIMELINE_METADATA_TTL_MS)) {
         const first = await listMomentsPage({
           ...options, ...listMode, cursor: null, limit: targetCount > PAGE_SIZE ? REFRESH_BATCH_SIZE : PAGE_SIZE,
-          expectedTimelineVersion: this.timelineVersion,
+          expectedTimelineVersion: this.timelineVersion, expectedDate: this.timelineCachedDate,
           ...(fresh ? { fresh: true } : {}),
         })
         if (revision !== this.feedRevision) return
@@ -4379,6 +4695,7 @@ Page({
         this.invalidateRecapFromTimeline(recapAlbum, page.timelineVersion)
       }
       this.timelineVersion = page.timelineVersion
+      this.timelineCachedDate = result.cachedDate
       this.rawMomentsOwner = interactionOwner
       this.rawMoments = this.reconcileFeedInteractions(items, likeRevision, sameQuery)
       this.loadedMomentIds = seen
@@ -4394,6 +4711,8 @@ Page({
         else if (options.authorFilter) searchRelaxation = '不限作者'
         else if (options.locationKey || options.locationName) searchRelaxation = '不限地点'
         else if (options.tag) searchRelaxation = '不限标签'
+        else if (options.capsuleOnly) searchRelaxation = '取消只看时光胶囊'
+        else if (options.mood) searchRelaxation = '不限氛围'
         else if (options.keyword) searchRelaxation = '不限关键词'
       }
       const freshSpaceTotal = !hasActiveFilters && !totalUnconfirmed && Number.isInteger(total) && total >= 0 ? total : null
@@ -4508,7 +4827,7 @@ Page({
       })
       if (!isCurrent()) return
       if (page.timelineChanged) continue
-      const { total, totalUnconfirmed, timelineVersion } = page
+      const { total, totalUnconfirmed, timelineVersion, cachedDate } = page
       const seen = new Set<string>()
       const items = unseenMoments(page.items, seen)
       let skip = page.scannedCount ?? page.items.length
@@ -4520,7 +4839,7 @@ Page({
         checkedAnchorPage = items.length >= targetCount
         page = await listMomentsPage({
           ...options, limit: targetCount - items.length > PAGE_SIZE ? REFRESH_BATCH_SIZE : PAGE_SIZE,
-          skip, cursor: page.nextCursor, knownTotal: total, expectedTimelineVersion: timelineVersion,
+          skip, cursor: page.nextCursor, knownTotal: total, expectedTimelineVersion: timelineVersion, expectedDate: cachedDate,
           ...(fresh ? { fresh: true } : {}),
         })
         if (!isCurrent()) return
@@ -4530,7 +4849,7 @@ Page({
         cursorOverlap ||= added.length < page.items.length
         items.push(...added)
       }
-      if (!page.timelineChanged && page.timelineVersion === timelineVersion) return { page, items, seen, total, totalUnconfirmed, skip, cursorOverlap }
+      if (!page.timelineChanged && page.timelineVersion === timelineVersion) return { page, items, seen, total, totalUnconfirmed, skip, cursorOverlap, cachedDate }
     }
     throw new Error('回忆正在更新，请重试')
   },
@@ -4640,7 +4959,7 @@ Page({
         skip: this.data.skip,
         cursor: this.nextCursor,
         knownTotal: this.data.total,
-        expectedTimelineVersion: this.timelineVersion,
+        expectedTimelineVersion: this.timelineVersion, expectedDate: this.timelineCachedDate,
         // A return to the same filters can leave this cursor pending under an earlier feed revision.
         fresh: true,
         ...(this.data.viewMode === 'timeline' && this.data.photoAlbumMode && filters.mediaFilter === 'image' ?
@@ -5063,6 +5382,7 @@ Page({
     this.recapAlbumReturn = dateFilter ? { owner: this.currentLikeOwner(), ...dateFilter, origin: recapMonth, scrollTop: this.pageScrollTop } : null
     this.clearTimelineFilterUndo()
     this.profileAuthorFilterOwner = authorFilter ? this.currentLikeOwner() : ''
+    cancelCuratedSheet(this, true)
     this.setData({
       viewMode: 'timeline', locationKey, locationName: locationKey ? '' : locationName, contextLabel: label,
       ...(this.data.recapPostcardOpen ? { recapPostcardOpen: false } : {}),
@@ -5081,24 +5401,27 @@ Page({
   },
 
   async readCollections(owner: string, force: boolean, reuseCurrentVersion = false) {
-    const cached = this.collectionsCache?.owner === owner ? this.collectionsCache.snapshot : null
-    if (reuseCurrentVersion && cached?.timelineVersion !== undefined && cached.timelineVersion === this.timelineVersion) return cached
-    const expectedVersion = force ? undefined : cached?.timelineVersion
-    const key = JSON.stringify([owner, expectedVersion])
+    const cached = this.collectionsCache?.owner === owner ? this.collectionsCache : null
+    const cachedDate = todayKey()
+    if (reuseCurrentVersion && cached?.cachedDate === cachedDate && cached.snapshot.timelineVersion !== undefined &&
+        cached.snapshot.timelineVersion === this.timelineVersion) return cached.snapshot
+    const expectedVersion = force ? undefined : cached?.snapshot.timelineVersion
+    const expectedDate = expectedVersion === undefined ? undefined : cached?.cachedDate
+    const key = JSON.stringify([owner, expectedVersion, expectedDate, cachedDate])
     const reads = this.collectionsReads
     let read = reads.get(key)
     if (!read) {
-      read = listMomentCollections(expectedVersion).then(result => {
-        let snapshot: MomentCollections
-        if ('tags' in result) snapshot = result
-        else if (cached && result.timelineVersion === expectedVersion) snapshot = cached
-        else throw new Error('合辑有更新，请重试')
-        const current = this.collectionsCache?.owner === owner ? this.collectionsCache.snapshot : null
+      read = listMomentCollections(expectedVersion, expectedDate).then(result => {
+        const entry = 'tags' in result ? { owner, snapshot: result, cachedDate } : cached
+        if (!entry || (!('tags' in result) && result.timelineVersion !== expectedVersion)) throw new Error('合辑有更新，请重试')
+        const { snapshot } = entry
+        const current = this.collectionsCache?.owner === owner ? this.collectionsCache : null
         // A concurrent request may have already received a newer snapshot.
         if (reads === this.collectionsReads && owner === this.currentLikeOwner()) {
-          if (current?.timelineVersion !== undefined && (snapshot.timelineVersion === undefined ||
-              snapshot.timelineVersion < current.timelineVersion)) return current
-          this.collectionsCache = { owner, snapshot }
+          if (current && ((current.cachedDate ?? '') > (entry.cachedDate ?? '') ||
+              (current.snapshot.timelineVersion !== undefined && (snapshot.timelineVersion === undefined ||
+                snapshot.timelineVersion < current.snapshot.timelineVersion)))) return current.snapshot
+          this.collectionsCache = entry
         }
         return snapshot
       }).finally(() => reads.delete(key))
@@ -6462,7 +6785,7 @@ Page({
         this.data.pendingPlaceScenes[viewer.photo.id]) return
     const filters = this.feedFilters()
     this.rememberAlbumReturn(viewer, filters)
-    this.openMomentDetail(viewer.photo.id, filters, undefined, undefined, viewer.photo.live ? undefined : viewer.photo.original)
+    this.openMomentDetail(viewer.photo.id, filters, undefined, undefined, viewer.photo.original)
   },
 
   rememberAlbumReturn(viewer: AlbumViewer, filters: MomentFilters, dayPanel?: AlbumDayPanel, dayEntryId?: string) {
