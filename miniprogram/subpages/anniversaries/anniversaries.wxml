@@ -24,6 +24,7 @@
   <text wx:if="{{saveUnconfirmed}}" class="head__sub">上次保存结果待确认。用原内容重试可确认，修改内容后保存会新增。</text>
   <button wx:if="{{savedDraftCleanup}}" class="btn-action form-button" hover-class="u-press" bindtap="onRetrySavedDraftCleanup">重试清除草稿</button>
   <button wx:else class="btn-action form-button" hover-class="u-press" disabled="{{submitting || deletePending}}" bindtap="onSubmitAdd">{{submitting ? '保存中…' : '保存'}}</button>
+  <button wx:if="{{!savedDraftCleanup && !saveUnconfirmed}}" class="btn-action btn-action--ghost form-button" hover-class="u-press" disabled="{{submitting || deletePending}}" bindtap="onDiscardAddDraft">舍弃草稿</button>
   <text class="head__sub">最近的日子会在首页倒计时，暂时没有微信提醒。</text>
 </template>
 
@@ -87,6 +88,7 @@
       <button wx:if="{{activeMenuItem.occurrenceDate}}" class="card-menu__action" hover-class="u-press" data-action="copy"
         data-id="{{activeMenuItem.id}}" data-revision="{{occurrenceListRevision}}" disabled="{{copyDisabled}}"
         aria-label="复制本次日期 {{activeMenuItem.occurrenceDate}}" bindtap="onCardMenuAction"><ui-icon name="copy" size="30" color="muted" /><text>复制本次日期</text></button>
+      <button wx:if="{{activeMenuItem.daysLeft !== null}}" class="card-menu__action" hover-class="u-press" data-id="{{activeMenuItem.id}}" disabled="{{memoryDisabled}}" bindtap="openAnniversaryCard"><ui-icon name="photo" size="30" color="muted" /><text>存为纪念卡</text></button>
       <button class="card-menu__action" hover-class="u-press" data-action="edit" data-id="{{activeMenuItem.id}}"
         disabled="{{editDisabled}}" bindtap="onCardMenuAction"><ui-icon name="edit" size="30" color="muted" /><text>编辑纪念日</text></button>
       <button class="card-menu__action card-menu__action--danger" hover-class="u-press" data-action="delete" data-id="{{activeMenuItem.id}}"
@@ -154,6 +156,7 @@
     <button wx:else class="romantic-milestone__add" hover-class="u-press" data-date="{{romanticMilestone.date}}"
       disabled="{{showAdd || editingId || submitting || loading || deletePending || savedDraftCleanup || saveUnconfirmed}}"
       bindtap="onAddRomanticMilestone">收入纪念日</button>
+    <button class="anniversary-print" hover-class="u-press" data-milestone-date="{{romanticMilestone.date}}" disabled="{{showAdd || submitting || deletePending || !!editingId}}" bindtap="openAnniversaryCard">存为纪念卡</button>
   </view>
 
   <view class="list" wx:if="{{!empty}}">
@@ -271,6 +274,7 @@
             <text wx:else>{{item.label}}</text>
           </view>
         </view>
+        <button wx:if="{{index === 0 && item.groupKey === 'upcoming'}}" class="anniversary-print" hover-class="u-press" data-id="{{item.id}}" disabled="{{showAdd || submitting || deletePending || !!editingId}}" bindtap="openAnniversaryCard">存为纪念卡</button>
         <button wx:if="{{item.daysLeft !== null && dayMemories.id !== item.id}}" class="item__memory-action" hover-class="u-press"
           data-id="{{item.id}}" data-date="{{item.date}}" disabled="{{submitting || deletePending || !!editingId}}"
           aria-label="查看 {{item.date}} 的回忆" bindtap="onShowDayMemories">
@@ -358,6 +362,11 @@
           data="{{activeMenuItem: item, occurrenceListRevision, historyBusinessDate, memoryDisabled: submitting || deletePending || !!editingId, editDisabled: submitting || savedDraftCleanup || deletePending || !!editingId, copyDisabled: editingId === item.id, deleteUnconfirmed, deleteNeedsRefresh}}" />
       </block>
     </view>
+    <button wx:if="{{index === 0 && item.groupKey === 'upcoming' && giftHints.length}}" class="anniversary-gift-note" hover-class="u-press" bindtap="openGiftNotes" aria-label="查看关于 TA 的小抄">
+      <text class="anniversary-gift-note__label">关于 TA 的小抄</text>
+      <text wx:for="{{giftHints}}" wx:key="*this" class="anniversary-gift-note__hint">{{item}}</text>
+      <ui-icon name="chevron-right" size="24" color="muted" aria-hidden="true" />
+    </button>
     </block>
     <button wx:if="{{!showAdd && !editingId && groupShortcuts.length}}" class="list__return" hover-class="u-press"
       bindtap="onReturnToGroupShortcuts">返回分组导航</button>
@@ -389,4 +398,8 @@
   </view>
   <empty-state wx:elif="{{!loadError && !showAdd}}" class="anniversary-empty" illustration="stamp" title="还没有纪念日"
     subtitle="把在一起、生日和每个值得期待的日子记下来" action-text="添加第一个纪念日" bind:action="onToggleAdd" />
+  <postcard-sheet wx:if="{{anniversaryCard}}" visible="{{true}}" mount-attempt="{{anniversaryCardAttempt}}"
+    mode="moment" title="存为纪念卡" edition-label="纪念日" caption="{{anniversaryCard.title}}" date-label="{{anniversaryCard.date}}"
+    bind:sheetready="onAnniversaryCardReady" bind:close="closeAnniversaryCard"
+    bind:previewstart="onAnniversaryCardPreviewStart" bind:previewcancel="onAnniversaryCardPreviewCancel" />
 </view>

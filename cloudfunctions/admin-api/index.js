@@ -272,7 +272,7 @@ async function getCollectionDocs(collectionName, where, field) {
   while (true) {
     let query = db.collection(collectionName).where(safeWhere)
     if (field) query = query.field(field)
-    const result = await query.skip(skip).limit(USAGE_BATCH_SIZE).get()
+    const result = await query.orderBy('_id', 'asc').skip(skip).limit(USAGE_BATCH_SIZE).get()
     const rows = readQueryRows(result, collectionName)
     documents.push(...rows)
     if (rows.length < USAGE_BATCH_SIZE) break

@@ -658,7 +658,7 @@ test('G2-C: locked capsules hide payload media and the first unseal is persisted
   const open = async patch => {
     const fixture = mount({ staticMoment: { ...item, ...patch }, clock, storage, lightHaptic: () => haptics.push('light') })
     t.after(() => fixture.page.onUnload())
-    await fixture.page.onLoad({ id: item.id })
+    await fixture.page.onLoad({ id: patch.id ?? item.id })
     return fixture
   }
   const locked = await open({ capsuleLocked: true, capsuleDaysLeft: 12 })
@@ -693,7 +693,7 @@ test('G2-C: locked capsules hide payload media and the first unseal is persisted
   fire(ready.page.capsuleTimer, 420)
   await flush()
   assert.equal(ready.page.data.capsuleBurst, true)
-  assert.equal(storage.has('ours_capsule_opened_v1'), false)
+  assert.equal(storage.get('ours_capsule_opened_v1').length, 1)
   assert.deepEqual(haptics, ['light'])
   view = render(ready.page.data)
   assert.match(textContent(view), /时光胶囊 · 已拆封.*拆封正文/)
@@ -710,6 +710,21 @@ test('G2-C: locked capsules hide payload media and the first unseal is persisted
   const reopened = await open({ capsuleUnlocked: true })
   assert.equal(reopened.page.data.capsuleCover, false)
   assert.equal(storage.get('ours_capsule_opened_v1').length, 1)
+
+  for (const [index, exit] of ['onHide', 'onUnload'].entries()) {
+    const id = 'capsule-exit-' + index
+    const opening = await open({ id, capsuleUnlocked: true })
+    await dispatch(opening.page, withClass(render(opening.page.data), 'capsule-letter--ready')[0], 'bindtap')
+    assert.equal(storage.get('ours_capsule_opened_v1').length, index + 1)
+    fire(opening.page.capsuleTimer, 420)
+    const burst = opening.page.capsuleBurstTimer
+    assert.equal(timers.get(burst)?.delay, 640)
+    opening.page[exit]()
+    assert.equal(timers.has(burst), false)
+    assert.equal(storage.get('ours_capsule_opened_v1').length, index + 2)
+    const returnPage = await open({ id, capsuleUnlocked: true })
+    assert.equal(returnPage.page.data.capsuleCover, false)
+  }
 })
 
 async function verify() {

@@ -295,8 +295,9 @@ async function planBackupBatches(cloud, records, collectFileIDs, files) {
     }
   }
   if (!units.length) throw new Error(`无法拆分备份：${full.error}`)
-  const spaceIDs = [records.space.memberA?.avatarUrl, records.space.memberB?.avatarUrl, records.space.cover?.fileID]
-    .filter(id => sizes.has(id))
+  // Each split batch repeats the space metadata together with its media.
+  const spaceIDs = [records.space.memberA?.avatarUrl, records.space.memberB?.avatarUrl, records.space.cover?.fileID,
+    ...(records.space.picks || []).map(item => item.photoFileId)].filter(id => sizes.has(id))
   const candidate = (start, end) => {
     const selected = { ...records }
     for (const list of LISTS) selected[list] = []
@@ -542,7 +543,11 @@ function summarizeWebMigration(records, files) {
   }
   return {
     textOnly, preview,
-    excluded: reasons.filter(([key]) => counts.has(key)).map(([key, label]) => ({ key, label, count: counts.get(key) })),
+    excluded: [
+      ...reasons.filter(([key]) => counts.has(key)).map(([key, label]) => ({ key, label, count: counts.get(key) })),
+      ...[['wishes', '心愿清单'], ['loverNotes', '偏爱手账'], ['picks', '签筒选项']].flatMap(([key, label]) =>
+        records.space?.[key]?.length ? [{ key, label: `${label}（ZIP 归档）`, count: records.space[key].length }] : []),
+    ],
   }
 }
 

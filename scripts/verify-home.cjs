@@ -564,6 +564,7 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
     assert.ok(anniversaryStore)
     load(miniSource('subpages/anniversaries/anniversaries'), {
       './anniversary-store': anniversaryStore,
+      '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/store': store, '../../services/page-boot': boot, '../../app': app,
       '../../services/date': date, '../../services/theme': theme, '../../services/session': session,
       '../../services/moments-list-state': listState,
@@ -684,7 +685,7 @@ async function verifyWishWritesInvalidateHomeCache() {
   await startAnniversaryHome(run)
   const { page, actions, cloudApi } = run
   try {
-    for (const action of ['fulfillWish', 'deleteWish']) {
+    for (const action of ['addWish', 'updateWish', 'fulfillWish', 'deleteWish']) {
       const revision = cloudApi.getHomeWriteRevision()
       page.onHide()
       const write = cloudApi.callOurs(action, { coupleId: run.space(), id: 'wish' })
@@ -3597,9 +3598,9 @@ async function verifyHomePhotoRoundTrip(entry) {
   const startsPreview = entry === 'photo' || entry === 'single' || entry === 'mixed-photo'
   if (startsPreview) {
     const button = mixed ? byClass(card(), 'recent-card__mixed-photo')[0] : byClass(media, 'recent-card__photo')[0]
+    assert.equal(nodes(button).find(node => node.tag === 'wx-ui-icon')?.attr.name, 'photo')
+    assert.match(button.attr.ariaLabel, /打开照片/)
     if (mixed) {
-      assert.equal(nodes(button).find(node => node.tag === 'wx-ui-icon')?.attr.name, 'photo')
-      assert.match(button.attr.ariaLabel, /打开照片/)
       assert.equal(byClass(media, 'recent-card__photo').length, 0)
       assert.equal(byClass(media, 'recent-card__play').length, 1)
       assert.equal(byClass(card(), 'recent-card__open').length, 1)
@@ -3624,7 +3625,7 @@ async function verifyHomePhotoRoundTrip(entry) {
     page.onUnload()
     return
   }
-  if (entry === 'mixed') dispatch(page, media, 'catchtap')
+  if (entry === 'mixed' || entry === 'photo-body') dispatch(page, media, 'catchtap')
   else dispatch(page, card(), 'bindtap')
   dispatch(page, card(), 'bindtap') // a second tap during the same transition
   assert.equal(pending.length, 1)
@@ -10059,6 +10060,7 @@ async function main() {
     ['#round265 首页换账号或空间时清除旧附件类型', verifyHomeDraftAttachmentScope],
     ['#round265 首页同日更换、失效及清除附件时同步类型', verifyHomeDraftAttachmentChanges],
     ['#round248 首页混合回忆独立看照片，按原图定位并返回原卡', () => verifyHomePhotoRoundTrip('mixed-photo')],
+    ['首页纯照片正文轻触进入详情、角标独立预览', () => verifyHomePhotoRoundTrip('photo-body')],
     ['#round245 首页同月同日的跨年补记可按年份区分，只改年份可刷新', verifyRecentFullDates],
     ['#round357 首页同文同封面回忆按地点辨认', verifyRecentLocationBeforeCover],
     ['#round241 首页同日同封面照片可在封面前按正文辨认并打开', verifyRecentCaptionBeforeCover],
@@ -10115,7 +10117,7 @@ async function main() {
     ['#round165 正常首页下拉刷新时测量提交和云调用', () => verifyHomeNormalRefreshSubmissions(false)],
     ['#round165 正常首页刷新失败后保留纪念日进度和关系重试', verifyHomeRefreshSessionFailure],
     ['#S1-B 跨分包快慢路径、失败、超时和切空间回执', verifyHomeCuratedSheetLoading],
-    ['#S1-B 心愿完成和删除使首页短时缓存失效', verifyWishWritesInvalidateHomeCache],
+    ['#S1-B 新增、编辑、完成和删除心愿使首页短时缓存失效', verifyWishWritesInvalidateHomeCache],
     ['时光浮签仅对有效开始日开放，并精确处理闰年与月末', verifyRelationshipTimeSlip],
     ['#D1 今日票根跨日、换空间、零云调用和周年卡交接', verifyPickedTicketAndMilestone],
     ['#D1 多封来信弱网重读、手写纸条原单重送不覆盖输入', verifyDeskRecovery],

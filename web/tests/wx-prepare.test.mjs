@@ -63,6 +63,24 @@ test('imports real moment media counters and skips inconsistent counters without
   await skip(moment({ mediaBytes: jpeg.size }), /媒体大小统计/);
 });
 
+test('imports old edit versions and counts space-only archives without importing their photos', async () => {
+  const editVersions = { content: '0a0b', images: 'ABC123', videoMedia: '0203', livePhotos: 'cafe', voices: '0123' };
+  const result = await prepareWxMemories(input([moment({ editVersions, images: [photo] })], {
+    space: { wishes: [{ id: 'wish' }], loverNotes: [{ id: 'note' }], picks: [{ id: 'pick', photoFileId: cover }, { id: 'empty' }] },
+  }));
+  assert.equal(result.ready.length, 1);
+  assert.deepEqual(result.skipped, []);
+  assert.deepEqual(result.ready[0].memory.media.map(item => item.type), ['image/jpeg']);
+  assert.equal(result.omitted.wishes, 1);
+  assert.equal(result.omitted.loverNotes, 1);
+  assert.equal(result.omitted.picks, 2);
+  for (const bad of [null, [], { images: [photo] }, { images: { hash: 'abc123' } }, { images: photo }, { voices: 'not-hex' }, { unknown: 'abc' }]) {
+    await skip(moment({ editVersions: bad }), /无法安全识别的其他媒体字段/);
+  }
+  const legacy = await prepareWxMemories(input([moment()], { space: { wishes: null, loverNotes: [], picks: null } }));
+  assert.deepEqual([legacy.omitted.wishes, legacy.omitted.loverNotes, legacy.omitted.picks], [0, 0, 0]);
+});
+
 test('rejects ambiguous identity and does not merge independent record kinds', async () => {
   await skip(moment({ coupleId: '' }), /来源空间/);
   await skip(moment({ _id: undefined }), /原始 _id/);

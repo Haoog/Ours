@@ -496,6 +496,24 @@ test('合辑放映只收有效照片，明信片和异步请求随离页清理',
   assert.equal(page.data.reelSlides[0].printSource, 'cloud://original')
   assert.match(wxml, /image-url="{{postcardFrame.printSource[^>]+expect-photo="{{true}}"/)
   assert.equal(page.data.bookmark, null)
+  page.selectComponent = id => {
+    assert.equal(id, '#story-reel')
+    return { bookmarkFrame: () => ({ slide: page.data.reelSlides[0], pace: 'brisk', ambient: 'vinyl', paused: true }) }
+  }
+  page.onHide()
+  assert.equal(page.data.bookmark.id, 'picture')
+  assert.equal(page.data.bookmark.paused, true)
+  assert.equal(page.data.bookmark.ambient, 'vinyl')
+  assert.equal(page.data.reelSlides.length, 0)
+  page.refresh = async () => { page.data.ready = true }
+  page.onShow()
+  await new Promise(setImmediate)
+  release({ src: 'https://media.test/resumed.jpg' })
+  await new Promise(setImmediate)
+  assert.equal(page.data.reelStart.id, 'picture')
+  assert.equal(page.data.reelStart.paused, true)
+  assert.equal(page.data.reelStart.ambient, 'vinyl')
+  page.refresh = refresh
   const late = page.openReel()
   page.onUnload()
   release({ src: 'https://media.test/picture.jpg' })

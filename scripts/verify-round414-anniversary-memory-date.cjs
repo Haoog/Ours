@@ -4,6 +4,7 @@ const path = require('node:path')
 const test = require('node:test')
 const vm = require('node:vm')
 const ts = require('typescript')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 const { render, nodes, text, button, tap, cardMenuAction, memoryEntry } = require('./verify-anniversaries-page.cjs')
 
 const pagePath = path.join(__dirname, '../miniprogram/subpages/anniversaries/anniversaries.ts')
@@ -20,6 +21,7 @@ function mountAnniversaries() {
   const session = { openid: 'fixture-user', coupleId: 'fixture-space', role: 'A' }
   const clipboard = []
   const reads = []
+  const wx = { setClipboardData: ({ data }) => clipboard.push(data) }
   let page
   const services = {
     '../../services/store': {
@@ -53,6 +55,8 @@ function mountAnniversaries() {
     '../../services/date': { todayKey: () => today },
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     '../../utils/haptics': { lightHaptic() {} },
+    '../../utils/curated-sheet': loadCuratedSheet(wx),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
   }
   vm.runInNewContext(source, {
@@ -61,7 +65,7 @@ function mountAnniversaries() {
     require: id => services[id],
     setTimeout: () => 1,
     clearTimeout() {},
-    wx: { setClipboardData: ({ data }) => clipboard.push(data) },
+    wx,
   }, { filename: pagePath })
   page.setData = (patch, done) => { Object.assign(page.data, patch); done?.() }
   const card = id => nodes(render(page.data)).find(node => node.attr?.id === `anniversary-card-${id}`)

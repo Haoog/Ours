@@ -438,6 +438,11 @@ Page({
     editVoiceTotalSeconds: 0,
     attachmentEditRevision: 0,
     voiceCandidate: null as VoiceDraft | null,
+    voiceMountState: 'loading' as 'loading' | 'ready' | 'failed',
+    liveMountState: 'loading' as 'loading' | 'ready' | 'failed',
+    mediaMountRevision: 0,
+    voiceMountRevision: 0,
+    liveMountRevision: 0,
     voicePreviewSource: '',
     voicePreviewIndex: -1,
     voicePreviewElapsed: 0,
@@ -483,7 +488,7 @@ Page({
     tagExplicit: null as boolean | null,
     contextShortcutsOpen: false,
     moodOptions, ...moodView(), moodOpen: false,
-    capsuleEnabled: false, editingLockedCapsule: false, unlockDate: '', unlockDateLabel: '', unlockCountdown: '',
+    capsuleEnabled: false, capsuleFoldClosing: false, editingLockedCapsule: false, unlockDate: '', unlockDateLabel: '', unlockCountdown: '',
     ...capsuleDateBounds(), wishTitle: '',
     momentDate: todayKey(),
     dateShortcuts: [] as ReturnType<typeof composeDateShortcuts>,
@@ -558,6 +563,9 @@ Page({
   lateRecordingSave: null as ReturnType<typeof captureLateComposeVoice> | null,
   unwatchLateVoice: null as (() => void) | null,
   pageHidden: false,
+  capsuleFoldTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  mediaMountTimers: undefined as Partial<Record<'voice' | 'live', ReturnType<typeof setTimeout>>> | undefined,
+  mediaMountListener: undefined as WechatMiniprogram.OnLazyLoadErrorCallback | undefined,
   hideCount: 0,
   publishReceiptNavigation: null as { ownsReceipt: () => boolean } | null,
   foregroundDateRefresh: null as Promise<void> | null,
@@ -1046,6 +1054,7 @@ Page({
     if (!this.unloaded && !this.data.draftAccountChanged) {
       this.resumeRecordSettings = null
       this.recordPermissionAttempt++
+      this.clearMediaMountWatch()
       this.setData({ draftAccountChanged: true, textareaFocused: false, resumeContentCursor: null, recordPending: false, posting: false })
     }
     return true
@@ -1150,6 +1159,7 @@ Page({
     if (returning) this.setData({ draftRecoveryVersion: this.data.draftRecoveryVersion + 1, imageOrderVersion: ++imageOrderVersion })
     if (returning || (this.exitingCompose && !this.exitingCompose.getCurrent())) this.clearComposeExit()
     if (this.checkDraftAccountChanged() || this.data.draftAccountChanged) return
+    this.syncMediaMount()
     // 地图可能先露出表单，再交付选中的地点。
     const picker = this.locationPickerPending
     const locationPicking = !!(picker?.native && picker.ownsResult())
@@ -1178,6 +1188,8 @@ Page({
 
   onHide() {
     this.pageHidden = true
+    this.clearCapsuleFold()
+    this.clearMediaMountWatch()
     this.clearBusinessDayRefresh()
     this.livePhotoPrompt = null
     this.attachmentRemovalPrompt = null
@@ -1219,6 +1231,8 @@ Page({
   },
 
   onUnload() {
+    if (this.capsuleFoldTimer !== undefined) clearTimeout(this.capsuleFoldTimer)
+    this.clearMediaMountWatch()
     this.finishRemoval()
     this.clearBusinessDayRefresh()
     this.photoPreview = null
@@ -1347,6 +1361,7 @@ Page({
           momentDateError: this.dateError(momentDate),
           canPost: this.data.editingLockedCapsule || this.computeCanPost(content, images, livePhotos, video, voice),
         })
+        this.syncMediaMount()
         if (fields.length) wx.showToast({ title: '已恢复上次草稿', icon: 'none' })
         return conflicts.length > 0
       }
@@ -1399,6 +1414,7 @@ Page({
       momentDateError: this.dateError(draft.momentDate),
       canPost: this.computeCanPost(draft.content, draft.images, draft.livePhotos, draft.video, draft.voice),
     })
+    this.syncMediaMount()
     this.watchLateVoice(draft.voice)
     wx.showToast({ title: missingMedia ? '部分草稿媒体已失效' : '已恢复上次草稿', icon: 'none' })
   },
@@ -1414,6 +1430,7 @@ Page({
       if (draft?.voiceCandidate) {
         this.stopVoicePreview()
         this.setData({ voiceCandidate: draft.voiceCandidate })
+        this.syncMediaMount()
         return
       }
       const voice = draft?.voice
@@ -1658,6 +1675,7 @@ Page({
                 this.stopVoicePreview()
               }
               this.setData({ voiceCandidate: available.voiceCandidate ?? null })
+              this.syncMediaMount()
             }
             const { images, livePhotos, video, videoCover, videoCoverMissing, voice } = available
             const attachmentExpired = images.length !== saved.images.length || livePhotos.length !== saved.livePhotos.length ||
@@ -1762,6 +1780,7 @@ Page({
     }
     if (this.data.voice) {
       this.setData({ voiceCandidate: voice })
+      this.syncMediaMount()
       this.saveDraft()
       return
     }
@@ -2060,7 +2079,91 @@ Page({
     ))
   },
 
+  clearMediaMountWatch() {
+    const { voice, live } = this.mediaMountTimers ?? {}
+    if (voice !== undefined) clearTimeout(voice)
+    if (live !== undefined) clearTimeout(live)
+    this.mediaMountTimers = undefined
+    if (this.mediaMountListener) wx.offLazyLoadError?.(this.mediaMountListener)
+    this.mediaMountListener = undefined
+  },
+
+  needsMediaMount(kind: 'voice' | 'live') {
+    const { recording, recordSystemInterrupted, voice, voiceCandidate, editVoices, livePhotos, editingLockedCapsule } = this.data
+    if (editingLockedCapsule) return false
+    return kind === 'voice' ? Boolean((recording && !recordSystemInterrupted) || voice || voiceCandidate || editVoices.length) : livePhotos.length > 0
+  },
+
+  syncMediaMount() {
+    if (this.unloaded || this.pageHidden || this.data.draftAccountChanged) return
+    const revision = this.data.mediaMountRevision
+    const timers = this.mediaMountTimers ??= {}
+    const fail = (kind: 'voice' | 'live') => {
+      const field = kind === 'voice' ? 'voiceMountState' : 'liveMountState'
+      if (this.pageHidden || this.unloaded || this.data.draftAccountChanged || revision !== this.data.mediaMountRevision ||
+          this.data[field] !== 'loading' || !this.needsMediaMount(kind)) return
+      this.setData({ [field]: 'failed' })
+    }
+    for (const kind of ['voice', 'live'] as const) {
+      const field = kind === 'voice' ? 'voiceMountState' : 'liveMountState'
+      const active = this.needsMediaMount(kind) && this.data[field] === 'loading'
+      const previous = timers[kind]
+      if (!active && previous !== undefined) {
+        clearTimeout(previous)
+        delete timers[kind]
+      }
+      if (active && previous === undefined) {
+        const timer = setTimeout(() => {
+          if (this.mediaMountTimers !== timers || timers[kind] !== timer) return
+          delete timers[kind]
+          fail(kind)
+          this.syncMediaMount()
+        }, 8000)
+        timers[kind] = timer
+        ;(timer as { unref?: () => void })?.unref?.()
+      }
+    }
+    if (!Object.keys(timers).length) return this.clearMediaMountWatch()
+    if (this.mediaMountListener || typeof wx.onLazyLoadError !== 'function' || typeof wx.offLazyLoadError !== 'function') return
+    const matches = (value: unknown) => typeof value === 'string' && /^\/?(?:pages\/)?moment-detail(?:\/|$)/.test(value)
+    const listener: WechatMiniprogram.OnLazyLoadErrorCallback = event => {
+      if (this.mediaMountListener !== listener || event.type !== 'subpackage' || ![event.subpackage].flat().some(item =>
+        typeof item === 'string' ? matches(item) : matches(item?.name) || matches(item?.root))) return
+      fail('voice')
+      fail('live')
+      this.syncMediaMount()
+    }
+    this.mediaMountListener = listener
+    wx.onLazyLoadError(listener)
+  },
+
+  onMediaMountReady(e: WechatMiniprogram.CustomEvent) {
+    const { kind, revision } = e.currentTarget.dataset
+    if (this.unloaded || this.data.draftAccountChanged || (kind !== 'voice' && kind !== 'live')) return
+    const field = kind === 'voice' ? 'voiceMountState' : 'liveMountState'
+    const currentRevision = kind === 'voice' ? this.data.voiceMountRevision : this.data.liveMountRevision
+    if (revision !== currentRevision || this.data[field] !== 'loading') return
+    this.setData({ [field]: 'ready' })
+    if (!this.pageHidden) this.syncMediaMount()
+  },
+
+  onRetryMediaMount(e: WechatMiniprogram.BaseEvent) {
+    if (this.unloaded || this.pageHidden || this.data.draftAccountChanged || this.data.posting || this.data.draftExitNavigating) return
+    const { revision } = e.currentTarget.dataset
+    const { voiceMountState, liveMountState, mediaMountRevision } = this.data
+    if (revision !== mediaMountRevision || (voiceMountState !== 'failed' && liveMountState !== 'failed')) return
+    this.clearMediaMountWatch()
+    const nextRevision = mediaMountRevision + 1
+    this.setData({
+      ...(voiceMountState === 'failed' ? { voiceMountState: 'loading', voiceMountRevision: nextRevision } : {}),
+      ...(liveMountState === 'failed' ? { liveMountState: 'loading', liveMountRevision: nextRevision } : {}),
+      mediaMountRevision: nextRevision,
+    })
+    this.syncMediaMount()
+  },
+
   updateMediaRemaining() {
+    this.syncMediaMount()
     const mediaRemaining = this.mediaSlots()
     if (mediaRemaining !== this.data.mediaRemaining) this.setData({ mediaRemaining })
   },
@@ -2894,7 +2997,7 @@ Page({
       this.stopVoicePreview()
     }
     if (this.voicePreviewSession && !this.checkVoicePreview(this.voiceAttempt)) return
-    if (this.voiceAudio && !this.data.voiceLoading) {
+    if (this.voiceAudio && this.data.voicePlaying && !this.data.voiceLoading) {
       try { this.voiceAudio.seek(seconds) } catch { return this.voicePreviewFailed(this.voiceAttempt) }
     } else {
       this.voicePreviewPath = voice.path
@@ -3188,6 +3291,7 @@ Page({
         if (!shouldStop) lightHaptic?.()
         // 保留结束录音入口，原生停止抛错时可手动重试。
         this.setData({ recording: true, recordPending: shouldStop, recordSec: 0 })
+        this.syncMediaMount()
         if (!shouldStop) {
           this.recordTimer = setInterval(() => {
             this.setData({ recordSec: Math.floor((Date.now() - this.recordStartedAt) / 1000) })
@@ -3392,14 +3496,22 @@ Page({
     this.scheduleDraftSave()
   },
 
+  clearCapsuleFold() {
+    if (this.capsuleFoldTimer !== undefined) clearTimeout(this.capsuleFoldTimer)
+    this.capsuleFoldTimer = undefined
+    if (this.data.capsuleFoldClosing) this.setData({ capsuleFoldClosing: false })
+  },
+
   onToggleCapsule() {
     if (this.data.wishTitle || !this.canPickTag() || (this.editId && !this.data.editingLockedCapsule)) return
     const capsuleEnabled = !this.data.capsuleEnabled
+    this.clearCapsuleFold()
     if (!capsuleEnabled) this.rememberedUnlock = this.data.unlockDate
     const unlockDate = capsuleEnabled && validCapsuleDate(this.rememberedUnlock) ? this.rememberedUnlock : ''
-    this.setData({ capsuleEnabled, ...capsuleDateBounds(), unlockDate,
+    this.setData({ capsuleEnabled, capsuleFoldClosing: !capsuleEnabled, ...capsuleDateBounds(), unlockDate,
       unlockDateLabel: capsuleDateLabel(unlockDate), unlockCountdown: capsuleCountdown(unlockDate) })
     if (capsuleEnabled) this.refreshCapsuleChoices()
+    else this.capsuleFoldTimer = setTimeout(() => this.clearCapsuleFold(), 220)
     this.scheduleDraftSave()
   },
 

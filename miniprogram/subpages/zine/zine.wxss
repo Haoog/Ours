@@ -114,11 +114,12 @@ page { height: 100%; overflow: hidden; background: transparent; }
 .moods { border-top: 1px solid var(--z-rule); padding-top: 20rpx; }
 .places .folio__aside, .moods .folio__aside { margin-top: 13rpx; }
 .stamps { display: flex; gap: 14rpx; margin-top: 17rpx; }
-.stamp { flex: 1 1 0; min-width: 0; box-sizing: border-box; text-align: center; color: var(--c-accent-deep); }
-.stamp--place { padding: 16rpx 9rpx; border: 3rpx double var(--c-accent); border-radius: 46% / 28%; transform: rotate(-3deg); }
+button.stamp { flex: 1 1 0; width: auto; min-width: 44px; min-height: 44px; margin: 0; border: 0; border-radius: 0; background: transparent; box-sizing: border-box; text-align: center; color: var(--c-accent-deep); }
+button.stamp::after { border: 0; }
+button.stamp--place { padding: 16rpx 9rpx; border: 3rpx double var(--c-accent); border-radius: 46% / 28%; transform: rotate(-3deg); }
 .stamp--place:nth-child(2) { transform: rotate(3deg); }
 .stamp--place:nth-child(3) { transform: rotate(-1deg); }
-.stamp--mood { padding: 12rpx 7rpx; background: var(--c-accent-soft); border-top: 1px solid var(--z-rule); border-bottom: 1px solid var(--z-rule); }
+button.stamp--mood { padding: 12rpx 7rpx; background: var(--c-accent-soft); border-top: 1px solid var(--z-rule); border-bottom: 1px solid var(--z-rule); }
 .stamp__name { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font: 600 25rpx/1.25 var(--z-serif); }
 .stamp__count { margin-top: 6rpx; color: var(--c-muted); font-size: 21rpx; }
 

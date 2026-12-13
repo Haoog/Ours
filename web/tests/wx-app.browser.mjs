@@ -183,9 +183,13 @@ try {
     moment_comments: [{ _id: 'comment', coupleId: 'space-synthetic', content: '不会导入的评论' }],
   };
   const page = { fileID: 'cloud://synthetic.bucket/covers/space-synthetic/first.jpg', path: 'media/00005.jpg', size: imageBytes.length };
-  const withPage = { ...records, space: { ...records.space, cover: { fileID: page.fileID, source: 'album' } } };
-  const files = await makeVolumes(withPage, [...manifest, page], [[manifest[0], manifest[3]], [manifest[1], manifest[2], page]],
-    new Map([...contents, [page.fileID, imageBytes]]), 'complete');
+  const pickPhoto = { fileID: 'cloud://synthetic.bucket/moments/space-synthetic/picks/ticket.png', path: 'media/00006.png', size: imageBytes.length };
+  const completeRecords = { ...records, space: { ...records.space, cover: { fileID: page.fileID, source: 'album' },
+    wishes: [{ id: 'wish' }], loverNotes: [{ id: 'lover-note' }], picks: [{ id: 'pick', photoFileId: pickPhoto.fileID }] },
+    moments: [{ ...records.moments[0], editVersions: { images: 'a1b2c3', voices: '0369' } }, ...records.moments.slice(1)] };
+  const files = await makeVolumes(completeRecords, [...manifest, page, pickPhoto],
+    [[manifest[0], manifest[3]], [manifest[1], manifest[2], page, pickPhoto]],
+    new Map([...contents, [page.fileID, imageBytes], [pickPhoto.fileID, imageBytes]]), 'complete');
   const originalVolumes = await Promise.all(files.map(file => readFile(file)));
   const missingRequiredMedia = new Map(contents);
   missingRequiredMedia.delete(photo);
@@ -223,6 +227,8 @@ try {
   assert.match(await text('#wx-preview-warnings'), /不能证明媒体内容真实或未被篡改/);
   assert.match(await text('#wx-preview-warnings'), /跳过 2 条语音轨/);
   assert.match(await text('#wx-preview-warnings'), /共编合辑 1 个/);
+  assert.match(await text('#wx-preview-warnings'), /心愿清单 1 条、偏爱手账 1 条、签筒选项 1 条/);
+  assert.match(await text('#wx-preview-warnings'), /网页不会导入这些记录或签筒照片/);
   assert.match(await text('#wx-preview-warnings'), /跳过空间扉页封面/);
   assert.match(await text('#wx-skipped-list'), /语音/);
   assert.match(await text('#wx-skipped-list'), /9 个/);

@@ -1,4 +1,5 @@
 import { getAppInstance } from '../../app'
+import { isOpeningMomentsContext, openMomentsContext } from '../../services/moments-list-state'
 import { captureCoupleWriteSession, getVerifiedReadySession, syncSession } from '../../services/session'
 import { getThemeColor, getThemeId, getThemeStyle, syncTheme, type ThemeId } from '../../services/theme'
 import type { AnnualZine } from '../../services/types'
@@ -310,16 +311,17 @@ async function makePng(art: ZineArt, theme: ThemeId, isCurrent: () => boolean) {
     if (!photo || photo.id !== slot.id || photo.failed) throw new HighlightsUnavailableError()
     return photo
   })
-  // Decode and paint in pairs so at most two full-resolution bitmaps reside in memory at once.
-  let backdropDrawn = false
+  // Check the first pair before painting, then release each pair before decoding the next one.
+  const decodePair = (offset: number) => Promise.all(selected.slice(offset, offset + 2).map(item => loadPhoto(canvas, item)))
+  let images = selected.length ? await decodePair(0) : []
+  if (!isCurrent()) return
+  if (images.some(photo => !photo)) throw new HighlightsUnavailableError()
+  drawZineBackdrop(context, theme)
   for (let i = 0; i < selected.length; i += 2) {
-    const batch = selected.slice(i, i + 2)
-    const images = await Promise.all(batch.map(item => loadPhoto(canvas, item)))
-    if (!isCurrent()) return
-    if (images.some(photo => !photo)) throw new HighlightsUnavailableError()
-    if (!backdropDrawn) {
-      drawZineBackdrop(context, theme)
-      backdropDrawn = true
+    if (i > 0) {
+      images = await decodePair(i)
+      if (!isCurrent()) return
+      if (images.some(photo => !photo)) throw new HighlightsUnavailableError()
     }
     images.forEach((photo, j) => drawZineSlotPhoto(context, photo, art.slots[i + j].rect))
     images.length = 0
@@ -539,6 +541,29 @@ Page({
       wx.showToast({ title: errorMessage, icon: 'none' })
     }
     try { wx.navigateTo({ ...options, fail }) } catch { fail() }
+  },
+  onPlaceStamp(event: WechatMiniprogram.BaseEvent) {
+    const name = event.currentTarget.dataset.name
+    if (this.hidden || !this.owner?.getCurrent() || !this.data.art?.places.some(item => item.name === name)) return
+    this.navigate({ url: `/subpages/map/map?search=${encodeURIComponent(name)}` }, '暂时打不开足迹，请重试')
+  },
+  onMoodStamp(event: WechatMiniprogram.BaseEvent) {
+    const owner = this.owner
+    const mood = this.data.art?.moods.find(item => item.key === event.currentTarget.dataset.mood)
+    if (this.hidden || this.navigation || isOpeningMomentsContext() || !owner?.getCurrent() || !mood) return
+    const navigation = Symbol()
+    this.navigation = navigation
+    const year = this.year
+    // switchTab can unload this page before the timeline consumes the handoff.
+    const isCurrent = () => !!owner.getCurrent()
+    openMomentsContext({ locationKey: '', label: `${mood.label}回忆`, mood: mood.key,
+      ...(year === 'all' ? {} : { dateFilter: { year } }), isCurrent }, {
+      fail: () => {
+        if (this.navigation !== navigation) return
+        this.navigation = null
+        if (!this.hidden && isCurrent()) wx.showToast({ title: '暂时打不开回忆，请重试', icon: 'none' })
+      },
+    })
   },
   onCompose() { this.navigate({ url: '/pages/compose/compose' }, '暂时打不开编辑页，请重试') },
   onHighlight(event: WechatMiniprogram.BaseEvent) {

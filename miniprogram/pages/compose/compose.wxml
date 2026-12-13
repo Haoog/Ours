@@ -62,7 +62,7 @@
       <text>已赴约</text><text class="compose-saved__stamp-date">{{savedPublishDate}}</text>
     </view>
     <view wx:else class="compose-saved__seal {{savedAsCapsule ? 'compose-saved__seal--wax' : ''}}" aria-hidden="{{true}}">
-      <ui-icon name="{{savedAsCapsule ? 'envelope' : 'check'}}" size="42" color="{{savedAsCapsule ? '#FFE3C7' : '#A65B45'}}" />
+      <ui-icon name="{{savedAsCapsule ? 'envelope' : 'check'}}" size="42" color="{{savedAsCapsule ? '#FFE3C7' : 'accent'}}" />
     </view>
     <view class="compose-saved__title serif">{{returnFailed ? '回忆已保存，返回失败' : wishReceipt && !wishSyncFailed ? '终于一起做到了' : (savedAsCapsule ? '信笺已火漆封存' : '回忆已保存')}}</view>
     <block wx:if="{{wishReceipt && wishSyncFailed}}">
@@ -217,9 +217,9 @@
       <block wx:if="{{(!editing || editingLockedCapsule) && !pendingResult && !existingMomentId && !publishDeleted}}">
         <text wx:if="{{wishTitle}}" class="compose-capsule__note compose-capsule__note--wish">赴约记录将立即展示，暂不同时封存为胶囊。</text>
         <view wx:else class="compose-capsule__fold {{capsuleEnabled ? 'compose-capsule__fold--open' : ''}}">
-          <view wx:if="{{capsuleEnabled}}" class="compose-capsule__inside">
+          <view wx:if="{{capsuleEnabled || capsuleFoldClosing}}" class="compose-capsule__inside" aria-hidden="{{!capsuleEnabled}}">
             <picker mode="date" start="{{tomorrowKey}}" end="{{maxCapsuleDate}}" value="{{unlockDate || tomorrowKey}}"
-              disabled="{{posting || draftExitNavigating}}" bindchange="onPickCapsuleDate">
+              disabled="{{!capsuleEnabled || posting || draftExitNavigating}}" bindchange="onPickCapsuleDate">
               <view class="compose-capsule__date">
                 <ui-icon name="calendar" size="28" color="accent" />
                 <text>{{unlockDateLabel || '选一个拆封日'}}<text class="compose-capsule__countdown">{{unlockCountdown}}</text></text>
@@ -227,7 +227,7 @@
             </picker>
             <view class="capsule-choices">
               <button wx:for="{{capsuleChoices}}" wx:key="date" class="capsule-choice" hover-class="u-press" aria-pressed="{{item.date === unlockDate}}"
-                disabled="{{posting || draftExitNavigating}}" bindtap="onQuickCapsuleDate" data-date="{{item.date}}">
+                disabled="{{!capsuleEnabled || posting || draftExitNavigating}}" bindtap="onQuickCapsuleDate" data-date="{{item.date}}">
                 <text>{{item.label}}</text><text class="capsule-choice__date">{{item.date}}</text>
               </button>
             </view>
@@ -345,14 +345,24 @@
       <ui-icon name="mic" size="30" color="accent" /><text>{{recordPending ? (recording ? '正在结束录音' : '正在准备录音') : recording ? '结束录音 · ' + recordSec + ' 秒' : voice ? '重录语音' : '录语音'}}</text>
     </button>
   </view>
-  <voice-wave wx:if="{{recording && !recordSystemInterrupted}}" class="recording-wave" recording="{{true}}" elapsed="{{recordSec}}" duration="{{600}}"
+  <voice-wave wx:if="{{recording && !recordSystemInterrupted && voiceMountState !== 'failed'}}" class="recording-wave {{voiceMountState !== 'ready' ? 'compose-media--pending' : ''}}"
+    data-kind="voice" data-revision="{{voiceMountRevision}}" bind:mediaready="onMediaMountReady" recording="{{true}}" elapsed="{{recordSec}}" duration="{{600}}"
     label="正在录音…" disabled="{{draftExitNavigating || recordPending}}" bind:toggle="onToggleRecord" />
   <text class="media-hint" wx:if="{{!pendingResult && !existingMomentId && !publishDeleted && mediaRemaining <= 2}}">{{mediaQuotaChecking ? '正在检查媒体名额…' : (mediaRemaining ? '还可添加 ' + mediaRemaining + ' 个媒体文件' : '媒体数量已达上限')}}</text>
+
+  <view wx:if="{{((voice || voiceCandidate || editVoices.length || (recording && !recordSystemInterrupted)) && voiceMountState !== 'ready') || (livePhotos.length && liveMountState !== 'ready')}}" class="compose-media-notice">
+    <text aria-role="status">{{((voice || voiceCandidate || editVoices.length || (recording && !recordSystemInterrupted)) && voiceMountState === 'failed') || (livePhotos.length && liveMountState === 'failed') ? '部分媒体预览暂时不可用，可以继续编辑。' : '正在加载媒体预览…'}}</text>
+    <button wx:if="{{((voice || voiceCandidate || editVoices.length || (recording && !recordSystemInterrupted)) && voiceMountState === 'failed') || (livePhotos.length && liveMountState === 'failed')}}"
+      class="compose-media-notice__retry" hover-class="u-press" disabled="{{posting || draftExitNavigating}}"
+      data-revision="{{mediaMountRevision}}" bindtap="onRetryMediaMount">重试预览</button>
+  </view>
 
   <view id="compose-draft-live" class="live-list" wx:if="{{livePhotos.length > 0}}">
     <view class="live-list__item card-soft" wx:for="{{livePhotos}}" wx:key="id">
       <view class="live-list__frame">
-        <live-photo class="compose-live-player" data-index="{{index}}" bind:playbackstart="onLivePlaybackStart"
+        <image wx:if="{{liveMountState !== 'ready'}}" class="compose-live-fallback" src="{{item.cover}}" mode="aspectFill" aria-label="实况照片封面" />
+        <live-photo wx:if="{{liveMountState !== 'failed'}}" class="compose-live-player {{liveMountState !== 'ready' ? 'compose-media--pending' : ''}}" data-index="{{index}}" bind:playbackstart="onLivePlaybackStart"
+          data-kind="live" data-revision="{{liveMountRevision}}" bind:mediaready="onMediaMountReady"
           cover="{{item.cover}}" video="{{item.video}}" duration="{{item.duration}}" />
       </view>
       <button wx:if="{{editing}}" class="attachment-action" hover-class="u-press" disabled="{{posting || draftExitNavigating}}"
@@ -383,14 +393,15 @@
   <view id="compose-draft-voice" class="voice-list" wx:if="{{editing && editVoices.length}}">
     <view wx:for="{{editVoices}}" wx:key="fileID" class="voice-box card-soft">
       <view class="voice-preview">
-        <voice-wave external-control="{{true}}" bind:seek="onSeekVoicePreview" disabled="{{posting || draftExitNavigating}}"
+        <voice-wave wx:if="{{voiceMountState !== 'failed'}}" class="{{voiceMountState !== 'ready' ? 'compose-media--pending' : ''}}"
+          data-kind="voice" data-revision="{{voiceMountRevision}}" bind:mediaready="onMediaMountReady" external-control="{{true}}" bind:seek="onSeekVoicePreview" disabled="{{posting || draftExitNavigating}}"
           data-voice-index="{{index}}" data-attachment-id="{{item.fileID}}" data-attachment-revision="{{attachmentEditRevision}}" label="{{'录音 ' + (index + 1)}}" duration="{{item.duration}}"
           loading="{{voicePreviewIndex === index && voiceLoading}}" playing="{{voicePreviewIndex === index && voicePlaying}}"
           elapsed="{{voicePreviewIndex === index ? voicePreviewElapsed : 0}}" />
-        <button class="voice-preview__control" hover-class="u-press" disabled="{{posting || draftExitNavigating}}"
+        <button class="voice-preview__control {{voiceMountState !== 'ready' ? 'voice-preview__control--fallback' : ''}}" hover-class="u-press" disabled="{{posting || draftExitNavigating}}"
           aria-label="{{(voicePreviewIndex === index && voiceLoading ? '取消加载' : voicePreviewIndex === index && voicePlaying ? '暂停' : '试听') + '第 ' + (index + 1) + ' 段录音，' + item.duration + ' 秒'}}"
           data-voice-index="{{index}}" data-attachment-id="{{item.fileID}}" data-attachment-revision="{{attachmentEditRevision}}"
-          bindtap="onToggleVoicePreview" />
+          bindtap="onToggleVoicePreview"><text wx:if="{{voiceMountState !== 'ready'}}">{{voicePreviewIndex === index && voiceLoading ? '取消加载' : voicePreviewIndex === index && voicePlaying ? '暂停' : '试听录音'}} · {{item.duration}} 秒</text></button>
       </view>
       <button class="attachment-action" hover-class="u-press" disabled="{{posting || draftExitNavigating}}"
         data-index="{{index}}" data-attachment-id="{{item.fileID}}" data-attachment-revision="{{attachmentEditRevision}}"
@@ -399,13 +410,14 @@
   </view>
   <view id="compose-draft-voice" class="voice-box card-soft" wx:elif="{{voice && !editing}}">
     <view class="voice-preview">
-      <voice-wave external-control="{{true}}" bind:seek="onSeekVoicePreview" disabled="{{posting || draftExitNavigating}}"
+      <voice-wave wx:if="{{voiceMountState !== 'failed'}}" class="{{voiceMountState !== 'ready' ? 'compose-media--pending' : ''}}"
+          data-kind="voice" data-revision="{{voiceMountRevision}}" bind:mediaready="onMediaMountReady" external-control="{{true}}" bind:seek="onSeekVoicePreview" disabled="{{posting || draftExitNavigating}}"
         data-source="original" data-path="{{voice.path}}" label="{{voiceCandidate ? '原录音' : '语音'}}" duration="{{voice.duration}}"
         loading="{{voicePreviewSource === 'original' && voiceLoading}}" playing="{{voicePreviewSource === 'original' && voicePlaying}}"
         elapsed="{{voicePreviewSource === 'original' ? voicePreviewElapsed : 0}}" />
-      <button class="voice-preview__control" hover-class="u-press" data-path="{{voice.path}}"
+      <button class="voice-preview__control {{voiceMountState !== 'ready' ? 'voice-preview__control--fallback' : ''}}" hover-class="u-press" disabled="{{posting || draftExitNavigating}}" data-source="original" data-path="{{voice.path}}"
         aria-label="{{voicePreviewSource === 'original' && voiceLoading ? '加载中…' : voicePreviewSource === 'original' && voicePlaying ? '暂停' : voiceCandidate ? '试听原录音' : '试听'}}"
-        bindtap="onToggleVoicePreview" />
+        bindtap="onToggleVoicePreview"><text wx:if="{{voiceMountState !== 'ready'}}">{{voicePreviewSource === 'original' && voiceLoading ? '取消加载' : voicePreviewSource === 'original' && voicePlaying ? '暂停' : voiceCandidate ? '试听原录音' : '试听录音'}} · {{voice.duration}} 秒</text></button>
     </view>
     <view wx:if="{{!editing && !pendingResult && !existingMomentId && !voiceCandidate && !recording && !recordPending && !draftPreviewOpen}}"
       class="voice-box__remove attachment-action" hover-class="u-press" data-path="{{voice.path}}" data-preview="{{draftPreviewRevision}}"
@@ -414,13 +426,14 @@
 
   <view class="voice-box card-soft" wx:if="{{voiceCandidate}}">
     <view class="voice-preview">
-      <voice-wave external-control="{{true}}" bind:seek="onSeekVoicePreview" disabled="{{posting || draftExitNavigating}}"
+      <voice-wave wx:if="{{voiceMountState !== 'failed'}}" class="{{voiceMountState !== 'ready' ? 'compose-media--pending' : ''}}"
+          data-kind="voice" data-revision="{{voiceMountRevision}}" bind:mediaready="onMediaMountReady" external-control="{{true}}" bind:seek="onSeekVoicePreview" disabled="{{posting || draftExitNavigating}}"
         data-source="candidate" data-path="{{voiceCandidate.path}}" label="新录音" duration="{{voiceCandidate.duration}}"
         loading="{{voicePreviewSource === 'candidate' && voiceLoading}}" playing="{{voicePreviewSource === 'candidate' && voicePlaying}}"
         elapsed="{{voicePreviewSource === 'candidate' ? voicePreviewElapsed : 0}}" />
-      <button class="voice-preview__control" hover-class="u-press" data-source="candidate" data-path="{{voiceCandidate.path}}"
+      <button class="voice-preview__control {{voiceMountState !== 'ready' ? 'voice-preview__control--fallback' : ''}}" hover-class="u-press" disabled="{{posting || draftExitNavigating}}" data-source="candidate" data-path="{{voiceCandidate.path}}"
         aria-label="{{voicePreviewSource === 'candidate' && voiceLoading ? '加载中…' : voicePreviewSource === 'candidate' && voicePlaying ? '暂停' : '试听新录音'}}"
-        bindtap="onToggleVoicePreview" />
+        bindtap="onToggleVoicePreview"><text wx:if="{{voiceMountState !== 'ready'}}">{{voicePreviewSource === 'candidate' && voiceLoading ? '取消加载' : voicePreviewSource === 'candidate' && voicePlaying ? '暂停' : '试听新录音'}} · {{voiceCandidate.duration}} 秒</text></button>
     </view>
     <view class="actions">
       <view class="btn-action" aria-role="button" bindtap="onConfirmVoiceCandidate">{{voice ? '替换原录音' : '保留新录音'}}</view>

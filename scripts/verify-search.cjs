@@ -963,9 +963,14 @@ async function main() {
     const previousList = pageStore.listMomentsPage
     pageStore.listMomentsPage = store.listMomentsPage
     session = ready
-    let page = newPage()
-    page.pageVisible = true
-    page.setData({ bootState: 'ready' })
+    const readyPage = (data = {}) => {
+      const page = newPage()
+      page.pageVisible = true
+      page.setData({ bootState: 'ready', ...data })
+      page.syncTimelineDay(date.todayKey())
+      return page
+    }
+    let page = readyPage()
     const find = predicate => findNode(render(page.data), node => predicate(node.attr ?? {}))
     const picker = () => find(attr => attr.bindchange === 'onPickPlaceMonth')
     const button = (handler, matches = () => true) => find(attr => attr.bindtap === handler && matches(attr))
@@ -1030,9 +1035,7 @@ async function main() {
       }
       const submit = async (data, filters) => {
         page.onUnload()
-        page = newPage()
-        page.pageVisible = true
-        page.setData({ bootState: 'ready', ...data })
+        page = readyPage(data)
         enter(' 桥边 ')
         dispatch(find(attr => attr.bindconfirm === 'onSearchConfirm'), 'bindconfirm')
         await complete(await take('桥边', undefined, filters))
@@ -1192,9 +1195,7 @@ async function main() {
 
       for (const [mediaFilter, caption] of [['video', '媒体 · 视频'], ['live', '媒体 · 实况'], ['image', '只看照片']]) {
         page.onUnload()
-        page = newPage()
-        page.pageVisible = true
-        page.setData({ bootState: 'ready', authorFilter: 'partner', mediaFilter, dateYear: 2026, dateMonth: 7 })
+        page = readyPage({ authorFilter: 'partner', mediaFilter, dateYear: 2026, dateMonth: 7 })
         const selection = { authorFilter: 'partner', mediaFilter }
         search('桥边')
         const initial = await take('桥边', 7, selection)
@@ -1211,9 +1212,7 @@ async function main() {
       }
 
       page.onUnload()
-      page = newPage()
-      page.pageVisible = true
-      page.setData({ bootState: 'ready' })
+      page = readyPage()
       enter('仅有草稿')
       void page.refresh()
       const unfiltered = await take(undefined, undefined)
@@ -1406,6 +1405,7 @@ async function main() {
       page.onOpenRecap()
       await finish(undefined, 8, [])
       assert.equal(picker(), undefined)
+      assert.equal(find(attr => attr.bindchange === 'onPickPlaceYear')?.attr.end, date.todayKey())
       assert.equal(step(-1), undefined)
       assert.equal(clearMonth()?.attr.bindtap, 'onClearContext')
       assert.ok(button('onReturnToRecapAlbum'))
@@ -2966,15 +2966,17 @@ async function main() {
     } else if (action === 'hide') {
       paged.onHide()
     } else {
-      const photoTab = findNode(pagedView(), node => node.attr?.['data-mode'] === 'photos')
-      assert.equal(photoTab.attr.ariaSelected, true, 'the photo segment owns the saved search anchor')
+      const timelineTab = findNode(pagedView(), node => node.attr?.['data-mode'] === 'timeline')
+      assert.equal(timelineTab.attr.ariaSelected, true, 'the photo wall remains within the timeline')
+      const photoWall = findNode(pagedView(), node => node.attr?.bindtap === 'onTogglePhotoWall')
+      assert.equal(photoWall.attr.ariaPressed, true)
       tapPaged('onSwitchView', attr => attr['data-mode'] === 'collections')
       assert.equal(measurements.length, 2, 'switching to collections captures its own anchor')
       measurements.pop()()
       collections.resolve({ tags: [], places: [] })
       await tick()
       restoreTimers = []
-      tapPaged('onSwitchView', attr => attr['data-mode'] === photoTab.attr['data-mode'])
+      tapPaged('onSwitchView', attr => attr['data-mode'] === timelineTab.attr['data-mode'])
       assert.equal(restoreTimers.length, 1, 'returning from collections schedules its own restore')
       restoreTimers.shift()()
       restoreTimers = undefined
@@ -3685,7 +3687,8 @@ async function main() {
     successfulReset: { visible: true, taps: 1, reads: 1 },
   })
 
-  // Round 184: drive the rendered controls, not the page's filter or anchor helpers.
+  // December and January both need to be available for the cross-year controls below.
+  now = Date.parse('2027-01-15T12:00:00+08:00')
   const round184Place = { locationKey: '32,121', label: '合成码头' }
   const round184Month = { year: 2026, month: 12 }
   const round184Scope = { tag: 'travel', locationKey: round184Place.locationKey, ...round184Month }

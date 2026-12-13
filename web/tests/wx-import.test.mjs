@@ -76,6 +76,36 @@ function volume({ records = emptyRecords(), manifest = [], part = 0, parts = 1, 
     ...extraEntries,
   ], zipOptions);
 }
+test('pick photos are verified archive media, with missing bytes optional unless shared with a memory', async () => {
+  const records = emptyRecords();
+  const pick = 'cloud://test.bucket/moments/space/picks/chosen.jpg';
+  const content = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  const item = entry(pick, 0, content);
+  records.space.picks = [{ id: 'p', photoFileId: pick }, { id: 'empty', photoFileId: '' }];
+  records.space.wishes = [{ id: 'wish' }];
+  records.space.loverNotes = [{ id: 'note' }];
+  records.moments.push({ _id: 'm', coupleId: 'space', content: '一条回忆', momentDate: '2026-01-01' });
+  const media = [{ path: item.path, content }];
+  const complete = await parseWxBackup(blobs([volume({ records, manifest: [item], media })]));
+  assert.deepEqual(Buffer.from(await complete.mediaByFileID.get(pick).arrayBuffer()), content);
+  assert.equal(complete.checks.allKnownMediaReferencesPresent, true);
+  assert.match(complete.warnings.join(' '), /心愿清单 1 条、偏爱手账 1 条、签筒选项 2 条/);
+  const prepared = await prepareWxMemories(complete);
+  assert.equal(prepared.ready.length, 1);
+  assert.deepEqual(prepared.ready[0].memory.media, []);
+
+  const missing = [{ fileID: pick, path: item.path, reason: 'link_unavailable' }];
+  const partial = await parseWxBackup(blobs([volume({ records, manifest: [item], missing })]));
+  assert.equal(partial.checks.allKnownMediaReferencesPresent, false);
+  assert.match(partial.warnings.join(' '), /1 张签筒照片未打包/);
+  assert.equal((await prepareWxMemories(partial)).ready.length, 1);
+  records.moments[0].images = [pick];
+  await rejects([volume({ records, manifest: [item], missing })], 'PARTS', /媒体缺失/);
+  records.moments[0].images = [];
+  records.space.picks[0].photoFileId = pick.replace('/space/', '/other/');
+  await rejects([volume({ records })], 'MEDIA', /来源空间不一致/);
+});
+
 async function rejects(volumeList, code, message) {
   await assert.rejects(parseWxBackup(blobs(volumeList)), error => {
     assert.ok(error instanceof WxImportError);

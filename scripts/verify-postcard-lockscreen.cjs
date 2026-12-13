@@ -334,6 +334,25 @@ test('提供的照片全坏则拦截预览与保存，文字回忆和无头像�
   }
 })
 
+test('预期照片缺失时三种预览保留画框，确认改存后才收起占位', async () => {
+  for (const layout of ['classic', 'editorial', 'lockscreen']) for (const imageUrl of ['', 'missing.jpg']) {
+    const confirmations = []
+    const f = fixture({ imageUrl, expectPhoto: true, caption: '长久留在纸上的一句话' }, { confirmations })
+    f.instance.onLayoutChange(target(layout))
+    await f.instance.onSave()
+    assert.equal(f.instance.data.blocked, true)
+    assert.equal(f.exports.length, 0)
+    assert.ok(f.canvas.ops.some(op => op.type === 'fill'), layout)
+    assert.ok(f.canvas.ops.some(op => op.type === 'text' && op.value === '照片未加载成功'), layout)
+    f.instance.onTextOnly()
+    confirmations.at(-1)({ confirm: true })
+    await f.instance.onSave()
+    assert.equal(f.instance.data.blocked, false)
+    assert.equal(f.exports.length, 1)
+    assert.ok(!f.exports[0].ops.some(op => op.type === 'text' && op.value === '照片未加载成功'))
+  }
+})
+
 test('双人卡三种版式按实际头像缺失程度提示，首字版可直接预览和保存', async () => {
   for (const layout of ['classic', 'editorial', 'lockscreen']) for (const all of [false, true]) {
     const f = fixture({ mode: 'couple', youName: '小雨', themName: '阿禾',

@@ -51,7 +51,7 @@ const HOME_WRITE_ACTIONS = new Set([
   'updateProfile', 'updateStartDate', 'seedDemoData',
   'addMoment', 'updateMoment', 'updateMomentFields', 'compareAndUpdateMomentFields', 'compareAndRemoveMomentAttachments', 'deleteMoment',
   'addAnniversary', 'addAnniversaryOnce', 'updateAnniversary', 'updateAnniversaryOnce', 'deleteAnniversary',
-  'fulfillWish', 'deleteWish', 'addPick', 'updatePick', 'deletePick',
+  'addWish', 'updateWish', 'fulfillWish', 'deleteWish', 'addPick', 'updatePick', 'deletePick',
 ])
 let homeWriteRevision = 0
 let pendingHomeWrites = 0

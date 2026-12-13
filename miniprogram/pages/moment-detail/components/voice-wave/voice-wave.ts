@@ -45,6 +45,7 @@ Component({
     },
   },
   lifetimes: {
+    ready() { this.triggerEvent('mediaready') },
     detached() { detachedWaves.add(this); drags.delete(this) },
   },
   pageLifetimes: {

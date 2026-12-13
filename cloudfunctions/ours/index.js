@@ -597,10 +597,15 @@ function cloudFileInPath(fileID, prefix) {
 }
 
 const LARGE_COUPLE_FIELDS = [
-  'curatedBooks', 'wishes', 'wishVersion', 'loverNotes', 'loverNoteVersion', 'picks', 'pickVersion',
+  'curatedBooks', 'wishes', 'wishVersion', 'loverNotes', 'loverNoteVersion', 'loverNoteReceipts', 'picks', 'pickVersion',
   'mediaCleanup', 'backupJobs', 'backupCaptures',
   'anniversaryEditReceipts', 'mapContentEdits', 'spaceGate',
 ]
+
+function backupPickPhotoInSpace(fileID, coupleId) {
+  const env = currentCloudEnv()
+  return cloudFileInPath(fileID, `moments/${coupleId}/`) && (!env || fileID.startsWith(`cloud://${env}.`))
+}
 
 function projectCouple(query, include = []) {
   const requested = include.includes('wishes') ? [...include, 'wishVersion'] : include
@@ -779,7 +784,7 @@ function usageFromRecords(moments, rants) {
   }
 }
 
-async function rebuildUsage(coupleId, { excludeMomentId, excludePickId, preferRecordedBytes = false,
+async function rebuildUsage(coupleId, { excludeMomentId, excludeRantId, excludePickId, preferRecordedBytes = false,
   returnNullOnMediaError = false, allowUnknownStorage = false } = {}) {
   const [records, couple] = await Promise.all([
     getAllByWhere('moments', { coupleId }),
@@ -790,6 +795,7 @@ async function rebuildUsage(coupleId, { excludeMomentId, excludePickId, preferRe
   let rants = []
   try {
     rants = await getAllByWhere('rants', { coupleId })
+    if (excludeRantId !== undefined) rants = rants.filter(rant => rant._id !== excludeRantId)
   } catch (error) {
     const code = String(error?.errCode ?? error?.code ?? '')
     const missingByCode = ['-502005', 'TCB_DB_COLLECTION_NOT_EXISTS', 'DATABASE_COLLECTION_NOT_EXIST'].includes(code)
@@ -3885,6 +3891,14 @@ async function deleteMoment(openid, payload, lease, { couple, record }) {
             ...book, ids: book.ids.filter(id => id !== momentId), version: book.version + 1,
           } : book)),
         } : {}),
+        ...(couple.wishes?.some(wish => wish.momentId === momentId) ? {
+          wishes: _.set(couple.wishes.map(wish => {
+            if (wish.momentId !== momentId) return wish
+            const { momentId: removed, ...unlinked } = wish
+            return unlinked
+          })),
+          wishVersion: (couple.wishVersion || 0) + 1,
+        } : {}),
         usage: remainingUsage ?? {
           momentCount: Math.max(0, usage.momentCount - (moment.kind === 'system' ? 0 : 1)),
           mediaItems: Math.max(0, usage.mediaItems - integerOr(moment.mediaItems, countMomentMedia(moment), 0)),
@@ -4417,7 +4431,9 @@ async function readBackupRecords(coupleId, range) {
 }
 
 async function captureBackup(openid, coupleId, key, lease, range) {
-  const { couple } = await requireMember(openid, coupleId, ['curatedBooks', 'backupJobs', 'backupCaptures'])
+  // The three space-wide lists are included only in an unrestricted export.
+  const { couple } = await requireMember(openid, coupleId, ['curatedBooks', 'backupJobs', 'backupCaptures',
+    ...(range ? [] : ['wishes', 'loverNotes', 'picks'])])
   const now = Date.now()
   const saved = couple.backupJobs?.[key]
   if (saved?.expiresAt > now) return { receipt: saved.receipt }
@@ -4528,7 +4544,7 @@ async function startBackup(openid, payload = {}) {
     const inMediaPath = id => cloudFileInPath(id, 'moments/' + coupleId + '/')
     const inAvatarPath = id => cloudFileInPath(id, 'avatars/' + coupleId + '/')
     const foreignCloudFile = (id, belongs) => typeof id === 'string' && id.startsWith('cloud://') && !belongs(id)
-    const backupRecord = ({ imagePreviews, ...record }) => {
+    const backupRecord = ({ imagePreviews, editVersions, ...record }) => {
       for (const [key, references] of [['images', []], ['videos', []], ['voices', ['fileID']], ['livePhotos', ['cover', 'video']]]) {
         if (!Array.isArray(record[key])) continue
         record[key] = record[key].filter(item => references.length
@@ -4545,8 +4561,21 @@ async function startBackup(openid, payload = {}) {
     const collectBackupFileIDs = record => collectStoredMedia(record).filter(inMediaPath)
     const includedMoments = new Set(records.moments.map(row => row._id))
     const cover = couple.cover && backupCoverForMoments(publicCover(couple.cover, coupleId), includedMoments)
+    const businessFields = (items, keys) => (Array.isArray(items) ? items : []).filter(item => item && typeof item === 'object')
+      .map(item => Object.fromEntries(keys.filter(key => Object.hasOwn(item, key)).map(key => [key, item[key]])))
+    const spaceArchive = range ? {} : {
+      wishes: businessFields(couple.wishes, ['id', 'title', 'category', 'note', 'fulfilled', 'fulfilledAt', 'fulfilledDate',
+        'fulfilledByRole', 'momentId', 'createdAt', 'createdByRole', 'updatedAt']),
+      loverNotes: businessFields(couple.loverNotes, ['id', 'aboutRole', 'category', 'label', 'value', 'pinned',
+        'updatedBy', 'createdAt', 'updatedAt']),
+      picks: businessFields(couple.picks, ['id', 'category', 'title', 'address', 'latitude', 'longitude', 'note',
+        'photoFileId', 'pickedCount', 'lastPickedAt', 'createdBy', 'createdAt', 'updatedAt']).map(item => ({
+        ...item, photoFileId: backupPickPhotoInSpace(item.photoFileId, coupleId) ? item.photoFileId : '',
+      })),
+    }
     const fileIDs = [...new Set([
       ...records.moments.flatMap(collectBackupFileIDs), ...records.rants.flatMap(collectBackupFileIDs),
+      ...(spaceArchive.picks || []).map(item => item.photoFileId).filter(Boolean),
       ...[couple.memberA?.avatarUrl, couple.memberB?.avatarUrl].filter(inAvatarPath),
       ...(cover ? [cover.fileID] : []),
     ])]
@@ -4558,7 +4587,7 @@ async function startBackup(openid, payload = {}) {
     const archiveRecords = {
       exportedAt: createdAt,
       space: { startDate: couple.startDate, memberA: backupMember(couple.memberA), memberB: backupMember(couple.memberB),
-        ...(cover ? { cover } : {}), ...(curatedBooks.length ? { curatedBooks } : {}) },
+        ...(cover ? { cover } : {}), ...(curatedBooks.length ? { curatedBooks } : {}), ...spaceArchive },
       ...records,
     }
     let snapshot
@@ -4732,7 +4761,9 @@ function assertBackupMediaOwnership(snapshot, coupleId, partFiles = []) {
   const owned = file => ['moments', 'avatars', 'covers'].some(directory => directory === 'covers'
     ? file?.fileID === coverID && sameEnvCoverFileInSpace(coverID, coupleId)
     : cloudFileInPath(file?.fileID, `${directory}/${coupleId}/`))
-  if ((coverID && !sameEnvCoverFileInSpace(coverID, coupleId)) || [...(snapshot.files || []), ...partFiles].some(file => !owned(file))) {
+  const unsafePick = snapshot.records?.space?.picks?.some(item => item.photoFileId && !backupPickPhotoInSpace(item.photoFileId, coupleId))
+  if (unsafePick || (coverID && !sameEnvCoverFileInSpace(coverID, coupleId)) ||
+      [...(snapshot.files || []), ...partFiles].some(file => !owned(file))) {
     throw new Error('备份包含非本空间的媒体，请重新生成备份')
   }
 }
@@ -4921,8 +4952,9 @@ async function deleteRant(openid, payload, lease, { couple: memberCouple, record
   const { coupleId, rantId } = payload
   const fileIDs = collectMomentFileIDs(record)
   const mediaBytes = Number.isFinite(record.mediaBytes)
-    ? record.mediaBytes : await measureCloudFileBytes(fileIDs)
-  const reconciledUsage = await usageForWrite(coupleId, memberCouple)
+    ? record.mediaBytes : await measureCloudFileBytes(fileIDs).catch(() => null)
+  const remainingUsage = mediaBytes === null || !hasValidUsage(memberCouple)
+    ? await rebuildUsage(coupleId, { excludeRantId: rantId }) : null
   await db.runTransaction(async transaction => {
     const rant = await optionalDoc(transaction.collection('rants'), rantId)
     if (!rant) return
@@ -4932,13 +4964,11 @@ async function deleteRant(openid, payload, lease, { couple: memberCouple, record
     if (!couple) throw new Error('空间不存在')
     assertAccessActive(couple)
     if (!roleOf(openid, couple)) throw new Error('无权访问该空间')
-    const usage = hasValidUsage(couple)
-      ? usageOf(couple)
-      : reconciledUsage
     assertExclusiveLease(couple, lease)
+    const usage = remainingUsage || usageOf(couple)
     await transaction.collection('rants').doc(rantId).remove()
     const data = {
-        usage: {
+        usage: remainingUsage ?? {
           ...usage,
           mediaItems: Math.max(0, usage.mediaItems - integerOr(rant.mediaItems, (rant.images || []).length, 0)),
           storageBytes: Math.max(0, usage.storageBytes - mediaBytes),
@@ -5567,6 +5597,7 @@ async function updateMoment(openid, payload = {}, compare = false, lease, remove
   if (saved?.[needsMedia]) {
     const { key, after, retainedBytes, rebuild } = saved
     if (rebuild) {
+      if (!lease?.token) throw new Error('空间操作窗口已结束，请重试')
       // Promote the caller's ticket before reading other records. A shared
       // ticket alone cannot protect the reconstructed totals from other writes.
       await db.runTransaction(async transaction => {
@@ -5585,7 +5616,9 @@ async function updateMoment(openid, payload = {}, compare = false, lease, remove
     }
     const [sizes, otherUsage] = await Promise.all([
       measureCloudFileSizes(after),
-      rebuild ? rebuildUsage(coupleId, { excludeMomentId: momentId, preferRecordedBytes: true }) : null,
+      rebuild ? rebuildUsage(coupleId, {
+        excludeMomentId: key === 'cover-detach-rebuild' ? undefined : momentId, preferRecordedBytes: true,
+      }) : null,
     ])
     measuredMedia = { key, afterBytes: after.reduce((sum, id) => sum + sizes.get(id), retainedBytes), otherUsage }
     saved = await apply(reviewed)
@@ -6195,7 +6228,7 @@ exports.main = async (event = {}) => {
         break
       case 'updateMoment':
       case 'updateMomentFields':
-        data = await updateMoment(openid, payload)
+        data = await updateMoment(openid, payload, false, lease)
         break
       case 'compareAndUpdateMomentFields':
         data = await updateMoment(openid, payload, true, lease)

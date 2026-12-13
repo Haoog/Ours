@@ -247,6 +247,7 @@ button.quick-card {
   background: var(--c-surface);
   text-align: left;
 }
+button.quick-card--curated { grid-column: 1 / -1; }
 .quick-card__icon {
   display: grid;
   place-items: center;

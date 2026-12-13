@@ -90,7 +90,7 @@
       <view class="preview" style="{{darkStyle}}">
         <view class="row preview-label">
           <text class="serif">首页刊头</text>
-          <button class="control dark-toggle" hover-class="u-press" bindtap="onDark" disabled="{{!!busy}}" aria-pressed="{{!!darkStyle}}">{{darkStyle ? '返回当前主题' : '预览暗房效果'}}</button>
+          <button class="control dark-toggle" hover-class="u-press" bindtap="onDark" disabled="{{!!busy}}" aria-pressed="{{!!darkStyle}}">{{darkStyle ? '返回当前主题' : darkPreviewLabel}}</button>
         </view>
         <view class="masthead {{target === 'profile' ? 'inactive' : ''}}">
           <view class="front" data-slot="home">

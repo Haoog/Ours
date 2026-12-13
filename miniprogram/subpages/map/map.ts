@@ -515,7 +515,9 @@ Page({
 
   requestedPlaceId: '',
 
-  onLoad(options?: { month?: string; originMonth?: string; place?: string }) {
+  requestedPlaceSearch: '',
+
+  onLoad(options?: { month?: string; originMonth?: string; place?: string; search?: string }) {
     syncTheme(this)
     const requestedMonth = options?.month || ''
     this.requestedPlaceId = options?.place || ''
@@ -529,9 +531,12 @@ Page({
       this.setData({ monthKey, latestMonthKey, showMonthFallback: monthKey !== requestedMonth,
         returnMonthLabel: mapMonthReturnLabel(this.initialMonthKey, monthKey) })
     }
+    let search = options?.search || ''
+    try { search = decodeURIComponent(search) } catch { /* Search also accepts an already decoded location name. */ }
+    this.requestedPlaceSearch = search.trim().slice(0, 100)
     // Keep the handoff available if the first return fails and this page is unloaded.
     if ((returnSelection?.month || '') === this.data.monthKey &&
-        (!this.requestedPlaceId || this.requestedPlaceId === returnSelection?.placeId)) this.restoredSelection = returnSelection
+        !this.requestedPlaceSearch && (!this.requestedPlaceId || this.requestedPlaceId === returnSelection?.placeId)) this.restoredSelection = returnSelection
   },
 
   onPageScroll({ scrollTop }: WechatMiniprogram.Page.IPageScrollOption) {
@@ -900,9 +905,12 @@ Page({
       const selection = this.restoredSelection
       const restored = selection === returnSelection && selection?.scope === scope && selection.isCurrent() ? selection : null
       const restoredSearch = this.displayedScope === scope ? undefined : restored?.search
-      const searchQuery = restoredSearch?.query ?? this.data.placeSearchQuery
+      const requestedSearch = this.requestedPlaceSearch
+      this.requestedPlaceSearch = ''
+      const searchQuery = requestedSearch || (restoredSearch?.query ?? this.data.placeSearchQuery)
       const searchAddressOnly = restoredSearch?.addressOnly ?? this.data.placeSearchAddressOnly
-      const requestedPlace = this.requestedPlaceId
+      const exactMatches = requestedSearch ? places.filter(place => place.name === requestedSearch) : []
+      const requestedPlace = this.requestedPlaceId || (exactMatches.length === 1 ? exactMatches[0].id : '')
       this.requestedPlaceId = ''
       const selectedPlaceId = this.data.selectedPlaceId || restored?.placeId || requestedPlace
       const matchedIndex = places.findIndex(place => place.id === selectedPlaceId)
@@ -971,7 +979,7 @@ Page({
         places: toViewPlaces(places), placeChipSort,
         rankedPlaceChips: places.length <= MAP_PLACE_FULL_THRESHOLD ? rankedPlaceChips : [],
         ...this.placeChipsWindow(places, placeChipSort, revealSelection ? chipIndex : 0),
-        ...this.refreshPlaceSearch(places, cities, empty ? '' : searchQuery, !empty && searchAddressOnly, restoredSearch?.collapsed),
+        ...this.refreshPlaceSearch(places, cities, empty ? '' : searchQuery, !empty && searchAddressOnly, requestedSearch ? false : restoredSearch?.collapsed),
         ...(empty ? { placeSearchOpen: false, placeSearchCollapsedRevision: -1 } : {}),
         journeyEnabled,
         journeyPolyline: journeyEnabled && mapOverview ? buildJourneyPolyline(places, this.data.themeId) : [],
@@ -1126,7 +1134,7 @@ Page({
         })
       } else if (this.data.mapOverview || this.data.selectedChipId !== selectedChipId || Object.keys(chipWindow).length) {
         this.setData({ ...chipWindow, mapOverview: false, journeyPolyline: [], selectedChipId, mapOverviewRevision: this.data.mapOverviewRevision + 1 })
-      }
+      } else this.setData({ mapOverviewRevision: this.data.mapOverviewRevision + 1 })
       if (this.data.storyState === 'failed') this.onRetryStory()
       else if (this.data.coverFailed) this.onRetryCover()
       return
@@ -1492,11 +1500,12 @@ Page({
 
   onOpenPlaceLocation(event: WechatMiniprogram.BaseEvent) {
     const { selectedPlace, restoringPlace, loading } = this.data
-    const { mapRevision } = event.currentTarget.dataset
+    const { source, mapRevision } = event.currentTarget.dataset
+    const fromRevisit = source === 'revisit' || (source === undefined && (mapRevision === undefined || mapRevision === ''))
     const scope = getMapScope()
-    const isCurrentAction = () => this.isCurrentPlaceAction(event) && (mapRevision === undefined
+    const isCurrentAction = () => this.isCurrentPlaceAction(event) && (fromRevisit
       ? this.data.revisitOpen
-      : !this.data.revisitOpen && !this.data.mapOverview && Number(mapRevision) === this.data.mapOverviewRevision)
+      : (source === undefined || source === 'overview') && !this.data.revisitOpen && !this.data.mapOverview && Number(mapRevision) === this.data.mapOverviewRevision)
     if (!this.visible || !scope || scope !== this.displayedScope || !isCurrentAction() ||
       !selectedPlace || (restoringPlace && loading) ||
       this.locationNavigation?.getCurrent() || this.storyNavigation?.getCurrent() || isOpeningMomentsContext()) return

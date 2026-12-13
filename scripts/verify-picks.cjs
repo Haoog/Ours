@@ -115,6 +115,15 @@ function fixture({ items = [], wishes = [], extraWx = {}, handoff } = {}) {
   load(`${picks}picks.ts`, {
     './picks-store': store,
     '../../utils/picked-ticket': load('utils/picked-ticket.ts', {}, { wx }),
+    '../../utils/partner-note-hints': load('utils/partner-note-hints.ts', {
+      '../services/session': { getVerifiedReadySession: () => session, captureCoupleWriteSession: () => owner },
+      '../services/cloud-api': { callOurs: async (action, payload) => {
+        assert.equal(action, 'listLoverNotes')
+        assert.equal(payload.coupleId, owner.coupleId)
+        return state.readNotes ? state.readNotes() : { items: [], version: 0 }
+      } },
+      './truncate-text': load('utils/truncate-text.ts', {}),
+    }),
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
     '../../services/session': { captureCoupleWriteSession: () => owner, getVerifiedReadySession: () => session },
     '../../services/date': { todayKey: () => '2026-12-11' },
@@ -147,6 +156,33 @@ function fixture({ items = [], wishes = [], extraWx = {}, handoff } = {}) {
   const tree = () => nodes(render(page.data))
   return { page, log, state, storage, intervals, timers, nextTick, finishDraw, tree, wx, session, owner }
 }
+
+test('餐签便签只显示对方口味，迟回、模式切换和失败都不阻断摇签', async () => {
+  const { page, state, tree, storage } = fixture({ items: [item('one', { title: '晚餐' })] })
+  const makeNote = (label, fields = {}) => ({ label, value: '', aboutRole: 'B', category: 'taste', updatedAt: 10, ...fields })
+  let resolveNotes
+  state.readNotes = () => new Promise(resolve => { resolveNotes = resolve })
+  storage.set('ours_picked_ticket_v1', '{broken')
+  await page.onShow()
+  assert.equal(page.canDraw(), true)
+  page.switchMode(event({ id: 'movie' }))
+  resolveNotes({ items: [makeNote('不能露脸的旧回执')] })
+  await new Promise(setImmediate)
+  assert.deepEqual([...page.data.tasteHints], [])
+  state.readNotes = async () => ({ items: [makeNote('自己的记录', { aboutRole: 'A' }), makeNote('戒圈', { category: 'size', pinned: true }),
+    makeNote('少辣'), makeNote('三分糖', { pinned: true }), makeNote('去冰'), makeNote('第五条', { updatedAt: 0 })] })
+  page.switchMode(event({ id: 'food' }))
+  await new Promise(setImmediate)
+  assert.deepEqual([...page.data.tasteHints], ['三分糖', '少辣', '去冰'])
+  assert.ok(tree().some(node => node.attr?.bindtap === 'openTasteNotes'))
+  state.readNotes = async () => { throw new Error('offline') }
+  page.onHide()
+  await page.onShow()
+  await new Promise(setImmediate)
+  assert.deepEqual([...page.data.tasteHints], [])
+  assert.equal(page.canDraw(), true)
+  page.onUnload()
+})
 
 for (const [title, address, photo] of [
   [true, false, false], [false, true, false], [false, false, true], [true, true, false],

@@ -48,6 +48,11 @@ button.head__icon { width: 44px !important; flex: none; }
 .refresh-status__detail { font-size: 24rpx; color: var(--c-muted); }
 .refresh-status__retry { margin: 4rpx 0 0; height: 64rpx; padding: 0 24rpx; font-size: 24rpx; }
 .refresh-status__retry::after { border: 0; }
+button.anniversary-print { width: auto; min-height: 44px; margin: 0; padding: 0 16rpx; border: 1rpx solid var(--c-divider); border-radius: var(--r-pill); color: var(--c-accent-deep); background: var(--c-surface-soft); font-size: 23rpx; }
+button.anniversary-gift-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 6rpx 14rpx; width: 100%; min-height: 44px; margin: 0; padding: 10rpx 18rpx; border: 1rpx dashed var(--c-divider); border-radius: 12rpx; color: var(--c-muted); background: var(--c-paper); text-align: left; font-size: 23rpx; line-height: 1.45; }
+button.anniversary-print::after, button.anniversary-gift-note::after { border: 0; }
+.anniversary-gift-note__label { color: var(--c-accent-deep); font-weight: 600; }
+.anniversary-gift-note__hint { max-width: 100%; overflow-wrap: anywhere; }
 .romantic-milestone {
   display: flex;
   flex-direction: column;

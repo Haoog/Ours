@@ -43,8 +43,9 @@ async function write<T>(action: 'addLoverNote' | 'updateLoverNote' | 'deleteLove
   const owner = requireOwner()
   const isCurrent = () => !!owner.getCurrent() && !!getVerifiedReadySession()
   try {
-    // 新增沿用草稿 ID，更新和删除带版本号，网络重试不会覆盖较新的记录。
-    const result = await callOurs<T>(action, { ...input, coupleId: owner.coupleId }, { canRetry: isCurrent })
+    // 在调用前生成一次，网络层重试沿用同一请求编号与记录版本。
+    const request = action === 'addLoverNote' ? input : { ...input, requestId: `lover-${Date.now()}-${Math.random().toString(36).slice(2)}` }
+    const result = await callOurs<T>(action, { ...request, coupleId: owner.coupleId }, { canRetry: isCurrent })
     if (!isCurrent()) throw new StaleSessionError('请重新进入手账')
     return result
   } catch (error) {

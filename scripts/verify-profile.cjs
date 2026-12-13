@@ -314,6 +314,10 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
       else fadeTimers.delete(timer)
     },
     wx: {
+      getStorageSync(key) {
+        if (!storageReadable) throw new Error('无法读取存储')
+        return globalData[key]
+      },
       showModal(options) {
         if (nextModalError) {
           const error = nextModalError
@@ -355,6 +359,7 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
       }
     },
     advanceTime: ms => { now += ms },
+    setNow: value => { now = value },
     sessionForces, avatarBatches,
     reuseSession: value => { reuseFreshSession = value },
     get calendarTimer() { return calendarTimer },
@@ -2017,6 +2022,53 @@ function assertProfileTheme(run, id, label, background) {
   assert.equal(run.page.data.themeLabel, label)
 }
 
+async function verifyBackupFreshness({ render, find, inClass }) {
+  const run = harness('', true, dateService.todayKey, dateService.daysBetween)
+  const { page, globalData } = run
+  run.cachedUrls.set(memberA.avatarUrl, '/signed-a.png')
+  const pair = { ...paired, usage: { momentCount: 12 } }
+  run.switchSession(sessionFor(pair))
+  const key = 'OURS_LAST_BACKUP_META_V1'
+  const now = Date.parse('2026-12-13T00:00:00+08:00')
+  run.setNow(now)
+  const hint = () => {
+    const row = find(render(page.data), node => node.attr?.bindtap === 'onTapBackup')
+    return find(row, node => inClass(node, 'settings-hint')).children[0]
+  }
+  const empty = '把照片、声音和日记存回本机'
+  try {
+    await page.onShow()
+    assert.equal(hint(), empty)
+    page.onHide()
+    globalData[key] = JSON.stringify({ space: { exportedAt: now - 1000, momentCount: 9 } })
+    await page.onShow()
+    assert.equal(hint(), '上次备份于 1 天前 · 新增 3 条回忆')
+    globalData[key] = { space: { exportedAt: now - 1000 }, another: { exportedAt: now - 2000 } }
+    run.advanceTime(86_400_000)
+    page.updateCalendar()
+    assert.equal(hint(), '上次备份于 2 天前')
+    globalData[key] = { space: { exportedAt: now + 1000, momentCount: 15 } }
+    page.updateCalendar()
+    assert.equal(hint(), '上次备份于 1 天前')
+    globalData[key] = { space: { exportedAt: now + 86_400_000 - 1000 } }
+    page.updateCalendar()
+    assert.match(hint(), /上次备份于 1 天前/)
+    globalData[key] = { space: { exportedAt: now + 86_400_000, momentCount: 12 } }
+    page.updateCalendar()
+    assert.equal(hint(), '今天已备份')
+    for (const invalid of ['{bad json', { space: { exportedAt: '0' } }, { another: { exportedAt: now } }, { space: { exportedAt: now + 172_800_000 } }]) {
+      globalData[key] = invalid
+      page.updateCalendar()
+      assert.equal(hint(), empty)
+    }
+    const loading = render({ ...page.data, hasProfile: false, profileLoading: true })
+    const skeleton = find(loading, node => inClass(node, 'profile-loading'))
+    assert.ok(skeleton)
+    assert.equal(find(skeleton, node => inClass(node, 'hero__top')), undefined)
+    assert.equal(find(skeleton.children.find(node => node.attr?.ariaHidden), node => node.attr?.ariaRole === 'status'), undefined)
+  } finally { page.onUnload() }
+}
+
 async function verifySettingsJump({ render, find, inClass }) {
   for (const role of ['A', 'B']) {
     const run = harness('peach')
@@ -3379,7 +3431,8 @@ async function verifyProfileCovers({ render, find, inClass }) {
       assert.equal(node('hero__title').children[0], '我们的时光')
       assert.equal(image(row()), undefined)
       assert.equal(byClass(row(), 'settings-value').children[0], '去设置')
-      assert.equal(row().children.at(-1).children[0], '›')
+      const arrow = row().children.at(-1)
+      assert.deepEqual([arrow.tag, arrow.attr.name, arrow.attr.ariaHidden], ['wx-ui-icon', 'chevron-right', true])
     }, pair(cover))
   }
 
@@ -3414,7 +3467,7 @@ async function verifyProfileCovers({ render, find, inClass }) {
     const grid = layout.children.findIndex(child => inClass(child, 'quick-card-row'))
     const hero = layout.children.findIndex(child => byClass(child, 'couple-hero'))
     assert.ok(hero >= 0 && hero < grid)
-    assert.equal(layout.children[grid].children.length, 6)
+    assert.equal(layout.children[grid].children.length, 7)
     const eyebrow = layout.children[grid + 1], theme = layout.children[grid + 2]
     assert.ok(inClass(eyebrow, 'profile-settings-eyebrow') && inClass(theme, 'theme-setting'))
     assert.equal(eyebrow.children[0], '外观与空间')
@@ -3712,6 +3765,7 @@ async function verifyQuickLinksAfterProfile({ render, find, inClass }) {
   assert.match(titleStyle, /overflow:\s*hidden;/)
   assert.match(titleStyle, /text-overflow:\s*ellipsis;/)
   const links = [
+    { label: '一起编的合辑', subtitle: '重温我们选进合辑的回忆', handler: 'onTapCurated', url: '/subpages/curated/curated', failure: '未能打开合辑，请重试' },
     { label: '纪念日', subtitle: '重要日子与倒计时', handler: 'onTapAnniversaries', url: '/subpages/anniversaries/anniversaries', failure: '未能打开纪念日，请重试' },
     { label: '我们的足迹', subtitle: '一起走过的城与地', handler: 'onTapMap', url: '/subpages/map/map', failure: '未能打开足迹，请重试' },
     { label: '未赴之约', subtitle: '一起想做的小事与赴约印记', handler: 'onTapWishes', url: '/subpages/wishes/wishes', failure: '未能打开心愿清单，请重试' },
@@ -4942,6 +4996,8 @@ async function main() {
   await verifyPostcardNativeFallback()
   await verifyLocalAvatarPreviewFallback(profileView)
   await verifySettingsJump(profileView)
+  await verifyBackupFreshness(profileView)
+  console.log('我们页备份副标题校验通过（跨日、增量、其他空间与坏数据）')
   await verifyThemeControl(profileView)
   await verifyUnconfirmedDateEntry(profileView)
   console.log('实际 WXML 日期选择、待确认提示和手动刷新入口通过')

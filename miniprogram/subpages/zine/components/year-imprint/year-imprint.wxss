@@ -1,15 +1,4 @@
-:host {
-  display: block;
-  --imprint-paper: #fbf1e3;
-  --imprint-paper-edge: #e5d2bb;
-  --imprint-gold: #876027;
-  --imprint-star: #996515;
-  --imprint-0: #ede1d3;
-  --imprint-1: #e8c5ac;
-  --imprint-2: #db996e;
-  --imprint-3: #bd704c;
-  --imprint-4: #984d37;
-}
+:host { display: block; }
 .year-imprint {
   margin: 32rpx 0 0;
   padding: 24rpx 22rpx 20rpx;
@@ -51,15 +40,15 @@ button.year-imprint__action::after { border: 0; }
 .year-imprint__cell, .year-imprint__swatch { position: relative; width: 18rpx; height: 18rpx; border-radius: 4rpx; flex: none; }
 .year-imprint__cell { width: 12px; height: 12px; box-sizing: border-box; }
 .year-imprint__cell--selected { box-shadow: 0 0 0 2px var(--c-paper), 0 0 0 4px var(--c-text); }
-.year-imprint__star { position: absolute; top: -7px; right: -7px; color: var(--imprint-star); font-size: 12px; line-height: 1; text-shadow: 0 0 1px var(--c-paper), 0 0 2px var(--c-paper); }
-.imprint-level-0 { background: var(--imprint-0); }
-.imprint-level-1 { background: var(--imprint-1); }
-.imprint-level-2 { background: var(--imprint-2); }
-.imprint-level-3 { background: var(--imprint-3); }
-.imprint-level-4 { background: var(--imprint-4); }
+.year-imprint__star { position: absolute; top: -7px; right: -7px; color: var(--imprint-star, #996515); font-size: 12px; line-height: 1; text-shadow: 0 0 1px var(--c-paper), 0 0 2px var(--c-paper); }
+.imprint-level-0 { background: var(--imprint-0, #ede1d3); }
+.imprint-level-1 { background: var(--imprint-1, #e8c5ac); }
+.imprint-level-2 { background: var(--imprint-2, #db996e); }
+.imprint-level-3 { background: var(--imprint-3, #bd704c); }
+.imprint-level-4 { background: var(--imprint-4, #984d37); }
 .year-imprint__legend { display: flex; flex-wrap: wrap; align-items: center; gap: 7rpx; margin-top: 8rpx; font-size: 20rpx; color: var(--c-muted); }
-.year-imprint__legend-star { color: var(--imprint-star); padding-left: 12rpx; }
-.year-imprint__day { display: flex; flex-direction: column; align-items: flex-start; gap: 4rpx; margin: 6rpx 0 16rpx; padding: 16rpx 18rpx 8rpx; background: var(--c-surface); border: 1rpx solid var(--imprint-paper-edge); border-radius: 14rpx; animation: year-imprint-open 180ms ease-out both; }
+.year-imprint__legend-star { color: var(--imprint-star, #996515); padding-left: 12rpx; }
+.year-imprint__day { display: flex; flex-direction: column; align-items: flex-start; gap: 4rpx; margin: 6rpx 0 16rpx; padding: 16rpx 18rpx 8rpx; background: var(--c-surface); border: 1rpx solid var(--imprint-paper-edge, #e5d2bb); border-radius: 14rpx; animation: year-imprint-open 180ms ease-out both; }
 .year-imprint__day-title { font-size: 27rpx; font-weight: 600; }
 .year-imprint__day-summary, .year-imprint__status { color: var(--c-muted); font-size: 23rpx; }
 .year-imprint__status { display: flex; align-items: center; gap: 16rpx; min-height: 64rpx; }

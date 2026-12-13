@@ -207,6 +207,7 @@ function verifyHomeAndProfileControls() {
     ['wx-button', 'onEditNickname', '修改我的昵称，当前昵称小甲'],
     ['wx-button', 'onTapAuthorMemories', '查看小甲写的回忆'],
     ['wx-button', 'onTapInvite', '邀请 TA 加入这个空间'],
+    ['wx-button', 'onTapCurated', '一起编的合辑，重温我们选进合辑的回忆'],
     ['wx-button', 'onTapAnniversaries', '纪念日，重要日子与倒计时'],
     ['wx-button', 'onTapMap', '我们的足迹，一起走过的城与地'],
     ['wx-button', 'onTapWishes', '未赴之约，一起想做的小事与赴约印记'],
@@ -249,7 +250,7 @@ function verifyHomeAndProfileControls() {
   assert.match(profileStyle, /button\.quick-card\s*\{[^}]*min-height:\s*max\(44px,\s*128rpx\);/)
   const [quickGrid] = classes(summary, 'quick-card-row')
   assert.deepEqual(Array.from(classes(quickGrid, 'quick-card'), ({ tag, attr }) => [tag, attr.bindtap]), [
-    ['wx-button', 'onTapAnniversaries'], ['wx-button', 'onTapMap'], ['wx-button', 'onTapWishes'],
+    ['wx-button', 'onTapCurated'], ['wx-button', 'onTapAnniversaries'], ['wx-button', 'onTapMap'], ['wx-button', 'onTapWishes'],
     ['wx-button', 'onTapLoverNotes'], ['wx-button', 'onTapPicks'], ['wx-button', 'onTapZine'],
   ])
   assert.match(profileStyle, /\.settings-copy\s*\{[^}]*min-width:\s*0;/)
@@ -493,12 +494,17 @@ assert.equal(attrs(timeline, 'view-tabs').ariaRole, 'tablist')
 const tabs = root => classes(classes(root, 'view-tabs')[0], 'seg-sticker')
 assert.deepEqual(Array.from(tabs(timeline), ({ attr }) => [attr.bindtap, attr.ariaRole, attr.ariaSelected]),
   [['onSwitchView', 'tab', true], ['onSwitchView', 'tab', false], ['onSwitchView', 'tab', false], ['onSwitchView', 'tab', false]])
-const photoTabs = tabs(renderMoments({ ...moments, mediaFilter: 'image', photoAlbumMode: true }))
-assert.deepEqual(Array.from(photoTabs, ({ attr }) => [attr['data-mode'], attr.ariaSelected]),
-  [['timeline', false], ['photos', true], ['collections', false], ['recap', false]])
-const [mapButton] = classes(timeline, 'moments-tool--map')
-assert.deepEqual([mapButton.tag, mapButton.attr.bindtap, mapButton.attr['data-mode'], mapButton.attr.ariaLabel],
-  ['wx-button', 'onSwitchView', 'map', '查看足迹'])
+const photoWall = renderMoments({ ...moments, photoAlbumMode: true })
+assert.deepEqual(Array.from(tabs(photoWall), ({ attr }) => [attr['data-mode'], attr.ariaSelected]),
+  [['timeline', true], ['map', false], ['collections', false], ['recap', false]])
+const [photoButton] = classes(photoWall, 'moments-tool--selected')
+assert.deepEqual([photoButton.tag, photoButton.attr.bindtap, photoButton.attr.ariaPressed, photoButton.attr.ariaLabel],
+  ['wx-button', 'onTogglePhotoWall', true, '照片墙'])
+for (const viewMode of ['map', 'collections', 'recap']) {
+  const view = renderMoments({ ...moments, viewMode, photoAlbumMode: true })
+  assert.equal(tabs(view).find(tab => tab.attr.ariaSelected).attr['data-mode'], viewMode)
+  assert.equal(classes(view, 'moments-tools').length, 0)
+}
 assert.match(fs.readFileSync(pageFile('moments', 'wxss'), 'utf8'),
   /\.moments-tools button\.moments-tool[^{}]*\{[^}]*\bwidth:\s*44px;[^}]*\bheight:\s*44px;/)
 assert.equal(attrs(timeline, 'filters').ariaRole, 'radiogroup')
@@ -777,7 +783,7 @@ emptyComponent.methods.onActionTap.call({ triggerEvent: event => emptyEvents.pus
 assert.deepEqual(emptyEvents, ['action'])
 const momentsNav = nodes(timeline).find(node => node.tag === 'wx-nav-bar')
 assert.equal(classes(momentsNav, 'view-tabs').length, 1)
-assert.deepEqual(Array.from(tabs(momentsNav), ({ attr }) => attr.ariaLabel), ['时间轴', '照片', '合辑', '回顾'])
+assert.deepEqual(Array.from(tabs(momentsNav), ({ attr }) => attr.ariaLabel), ['时间轴', '足迹', '合辑', '回顾'])
 assert.match(fs.readFileSync(pageFile('moments', 'wxss'), 'utf8'), /\.view-tabs \.seg-sticker\s*\{[^}]*min-height:\s*44px;/)
 
 const zineVisits = []
@@ -876,14 +882,14 @@ assert.deepEqual(pages, [
 ])
 assert.deepEqual(subpackages.find(pkg => pkg.name === 'setup'), { root: 'pages/setup', name: 'setup', pages: ['setup'] })
 assert.deepEqual(preloadRule, {
-  'pages/home/home': { network: 'all', packages: ['moment-detail', 'compose'] },
-  'pages/moments/moments': { network: 'all', packages: ['moment-detail', 'compose', 'curated', 'map', 'zine'] },
-  'pages/profile/profile': { network: 'all', packages: ['anniversaries', 'map', 'bind', 'wishes', 'lover-notes', 'picks', 'zine', 'curated'] },
+  'pages/home/home': { network: 'wifi', packages: ['moment-detail', 'compose'] },
+  'pages/moments/moments': { network: 'wifi', packages: ['moment-detail', 'compose', 'map'] },
+  'pages/profile/profile': { network: 'wifi', packages: ['anniversaries', 'curated'] },
 })
 for (const { packages } of Object.values(preloadRule)) {
   for (const name of ['setup', 'pages/setup', 'backup', 'subpages/backup', 'cos-trial']) assert.ok(!packages.includes(name), `禁止预载 ${name}`)
 }
-console.log('Home, setup and profile native actions, legacy character boundaries, main package pages and all-network preload rules verified')
+console.log('Home, setup and profile native actions, legacy character boundaries, main package pages and Wi-Fi preload rules verified')
 
 async function verifyWishes() {
   const draw = renderPage('wishes', 'subpages')

@@ -41,8 +41,7 @@ button.reel-resume {
   background: var(--c-accent);
   content: '';
 }
-.view-tabs--map .view-tabs__indicator { opacity: 0; }
-.view-tabs--photos .view-tabs__indicator { transform: translateX(100%); }
+.view-tabs--map .view-tabs__indicator { transform: translateX(100%); }
 .view-tabs--collections .view-tabs__indicator { transform: translateX(200%); }
 .view-tabs--recap .view-tabs__indicator { transform: translateX(300%); }
 .view-tabs .seg-sticker {
@@ -2027,15 +2026,8 @@ button.recap-preview-more,
   border-radius: 50%;
   background: transparent;
 }
-.moments-tools--secondary { justify-content: flex-end; }
-.moments-tools--secondary button.moments-tool--map {
-  flex-basis: auto;
-  width: auto;
-  gap: 6rpx;
-  padding: 0 8rpx;
-  border-radius: 999rpx;
-  color: var(--c-muted);
-  font-size: 23rpx;
+.moments-tools button.moments-tool--selected {
+  background: rgba(var(--c-accent-rgb), .12);
 }
 .moments-tool__dot {
   position: absolute;
@@ -2050,23 +2042,6 @@ button.recap-preview-more,
 .search-bar.search-bar--closed { padding: 0; }
 .search-bar__field[hidden] { display: none; }
 .search-bar__field { gap: 12rpx; border: 0; box-shadow: var(--moments-paper-shadow); }
-.moments-photo-wall { display: flex; padding: 0 var(--space-edge) 10rpx; }
-.moments-photo-wall button.moments-photo-wall__switch {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: auto;
-  min-height: 44px;
-  margin: 0;
-  padding: 0 20rpx;
-  border: 0;
-  border-radius: var(--r-pill);
-  background: var(--c-surface-soft);
-  color: var(--c-accent-deep);
-  font-size: 24rpx;
-  font-weight: 500;
-  line-height: 1;
-}
 .moments-context { box-sizing: border-box; width: 100%; }
 .moments-context__row {
   display: inline-flex;
@@ -2798,7 +2773,13 @@ button.recap-preview-more,
   border-radius: 18rpx;
 }
 button.voice-vinyl-card__play {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
+  width: auto;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
   margin: 0;
   border: 0;
@@ -2840,6 +2821,7 @@ button.voice-vinyl-card__play {
 .voice-vinyl-card__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12rpx; }
 button.voice-vinyl-card__action {
   display: inline-flex;
+  width: auto;
   align-items: center;
   gap: 6rpx;
   min-height: 44px;

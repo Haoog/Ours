@@ -2861,14 +2861,13 @@ Page({
         this.capsuleBurstTimer = setTimeout(() => {
           if (!isCurrent()) return
           this.setData({ capsuleBurst: false })
-          if (replay) return
-          openedCapsules.add(capsuleKey)
-          try {
-            wx.setStorageSync(CAPSULE_OPENED_STORAGE, [...new Set([...readOpenedCapsules(), capsuleKey])])
-          } catch { /* 本次会话仍记住拆封。 */ }
         }, 640)
       })
       if (replay) return
+      openedCapsules.add(capsuleKey)
+      try {
+        wx.setStorageSync(CAPSULE_OPENED_STORAGE, [...new Set([...readOpenedCapsules(), capsuleKey])])
+      } catch { /* 本次会话仍记住拆封。 */ }
       const { commentState, likeState, loadRevision } = this
       if (!canInteract || !commentState || !likeState || !this.isActiveCommentState(commentState)) return
       const changes = new Map<string, CommentVO | null>()

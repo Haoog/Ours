@@ -1,5 +1,5 @@
 import { invalidateMomentsFeedPrefetch } from './moments-feed-cache'
-import type { MomentFilters, MomentLocation, MomentTag } from './types'
+import type { MomentFilters, MomentLocation, MomentMood, MomentTag } from './types'
 
 export type FootprintVisit = {
   location: MomentLocation
@@ -179,7 +179,8 @@ export type MomentsContext = {
   mode?: 'recap' | 'search'
   authorFilter?: Exclude<MomentFilters['authorFilter'], '' | undefined>
   recapMonth?: { year: number; month: number; savedMomentId?: string }
-  dateFilter?: { year: number; month: number }
+  dateFilter?: { year: number; month?: number }
+  mood?: MomentMood
   keyword?: string
   footprintReturn?: { month: string; originMonth?: string; placeId: string }
   tagBrowse?: { tag: MomentTag; sourceId: string }

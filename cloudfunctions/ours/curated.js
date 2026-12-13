@@ -96,7 +96,14 @@ function curatedService({ db, requireMember, optionalDoc, assertSpaceWriteMember
       (!['add', 'remove', 'up', 'down'].includes(op) || typeof momentId !== 'string' || !momentId.trim() || momentId.length > 160)) {
       throw new Error('合辑操作无效')
     }
-    let review
+    const titleEdit = op === 'rename' ? JSON.stringify([openid, version, op, title]) : null
+    if (op === 'create' || op === 'rename') {
+      const { couple } = await requireMember(openid, coupleId, ['curatedBooks', 'spaceGate'])
+      assertSpaceWriteMember(openid, couple)
+      const previous = couple.curatedBooks?.find(item => item.id === bookId)
+      if (previous && previous.title === title && (op === 'create' || previous.lastEdit === titleEdit)) return bookId
+      await assertTextSafe(openid, title, '合辑名称')
+    }
     return db.runTransaction(async tx => {
       const spaces = tx.collection('couples')
       const couple = await optionalDoc(spaces, coupleId)
@@ -115,11 +122,10 @@ function curatedService({ db, requireMember, optionalDoc, assertSpaceWriteMember
         books.splice(books.indexOf(book), 1)
       } else if (op === 'rename') {
         if (!book) throw new Error('合辑不存在')
-        const editKey = JSON.stringify([openid, version, op, title])
-        if (book.title === title && book.lastEdit === editKey) return book.id
+        if (book.title === title && book.lastEdit === titleEdit) return book.id
         if (version !== book.version) throw new Error('合辑已有更新，请刷新后再试')
         book.title = title
-        book.lastEdit = editKey
+        book.lastEdit = titleEdit
         book.version++
         book.updatedAt = Date.now()
       } else {
@@ -149,10 +155,6 @@ function curatedService({ db, requireMember, optionalDoc, assertSpaceWriteMember
         book.lastEdit = editKey
         book.version++
         book.updatedAt = Date.now()
-      }
-      if (op === 'create' || op === 'rename') {
-        review ??= assertTextSafe(openid, title, '合辑名称')
-        await review
       }
       assertReadSucceeded(await spaces.doc(coupleId).update({ data: { curatedBooks: books } }), 'couples')
       return bookId

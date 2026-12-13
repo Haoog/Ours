@@ -228,7 +228,7 @@ function drawLockscreen(ctx: Context, art: Artwork, preview: PostcardPreview, cr
     text(art.count, 1156, countSize, 'text', 550)
     text(art.heading, 1300, 34, 'accent-deep', 540, 2)
     text(art.since, 1405, 26, 'muted', 520)
-  } else if (!cover && !preview.photoPending) {
+  } else if (preview.textOnly || !preview.expectsCover) {
     const copy = art.caption || (art.mediaHint ? '这一刻的声音，留在纸上' : '把这一刻留在纸上')
     if (art.mediaHint) {
       ctx.fillStyle = color('accent-deep')
@@ -249,7 +249,7 @@ function drawLockscreen(ctx: Context, art: Artwork, preview: PostcardPreview, cr
   } else {
     frame(89, 632, 722, 640)
     if (!mount(cover, aperture.x, aperture.y, aperture.width, aperture.height, 0)) {
-      text(preview.photoPending ? '正在冲洗相纸…' : art.mediaHint || '—', 952, 32, 'muted', 620)
+      text(preview.photoPending ? '正在冲洗相纸…' : '照片未加载成功', 952, 32, 'muted', 620)
     }
     text(art.caption, 1373, 40, 'text', 676, 2)
     text([art.location, art.mood].filter(Boolean).join(' · '), art.caption ? 1484 : 1386, 28, 'muted', 676)
@@ -285,7 +285,7 @@ function drawCard(ctx: Context, art: Artwork, preview: PostcardPreview, layout: 
       return true
     } catch { return false }
   }
-  const hasPhotoFrame = !!cover || preview.photoPending
+  const hasPhotoFrame = !preview.textOnly && preview.expectsCover
   const editorial = !art.passport && layout === 'editorial'
   const ruleAlpha = themeId === 'darkroom' ? 0.24 : 0.18
   const footerRule = 460.5
@@ -338,7 +338,7 @@ function drawCard(ctx: Context, art: Artwork, preview: PostcardPreview, layout: 
     ctx.fillStyle = color('surface-soft')
     roundedPath(ctx, x, y, w, h, radius)
     ctx.fill()
-    text(cover ? '照片未加载成功' : '正在冲洗相纸…', y + h / 2 - 9.8, 14, 'muted', 1, w)
+    text(preview.photoPending ? '正在冲洗相纸…' : '照片未加载成功', y + h / 2 - 9.8, 14, 'muted', 1, w)
   }
 
   function rule(left: number, right: number, y: number) {
@@ -651,6 +651,7 @@ const exportsInProgress = new WeakMap<object, object>()
 interface PostcardPreview {
   canvas?: Canvas
   photos: (Photo | undefined)[]
+  expectsCover: boolean
   photoPending: boolean
   photoFailed: boolean
   requestedPhotos: number
@@ -772,7 +773,7 @@ Component({
       if (!supportsLockscreen(mode) && this.data.layout === 'lockscreen') this.setData({ layout: 'classic' })
       const requestedPhotos = inputs.filter(Boolean).length
       const preview: PostcardPreview = {
-        photos: [], photoPending: !!inputs[0], photoFailed: false,
+        photos: [], expectsCover: !!inputs[0] || this.properties.expectPhoto, photoPending: !!inputs[0], photoFailed: false,
         requestedPhotos, pending: requestedPhotos, blocked: false, textOnly: false,
         ready: Promise.resolve(), aborted: false, cancelMedia: new Set(),
       }

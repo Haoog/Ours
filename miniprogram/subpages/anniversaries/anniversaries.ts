@@ -16,6 +16,8 @@ import { getAppInstance } from '../../app'
 import { Anniversary, AnniversaryFields, Moment } from '../../services/types'
 import { daysBetween, todayKey } from '../../services/date'
 import { lightHaptic } from '../../utils/haptics'
+import { cancelCuratedSheet, onCuratedSheetReady, openCuratedSheet } from '../../utils/curated-sheet'
+import { readPartnerNoteHints } from '../../utils/partner-note-hints'
 import { getThemeStyle, syncTheme } from '../../services/theme'
 import { prepareAnniversaryDateDraft } from '../../services/moments-list-state'
 
@@ -155,7 +157,7 @@ function relationshipDayDate(startDate: string, day: number): string {
   return new Date(Date.parse(`${startDate}T00:00:00Z`) + (day - 1) * DAY_MS).toISOString().slice(0, 10)
 }
 
-function nextRomanticMilestone(startDate: string | undefined, today: string, records: Pick<Anniversary, 'date'>[]): RomanticMilestone | null {
+function nextRomanticMilestone(startDate: string | undefined, today: string, records: Pick<Anniversary, 'date' | 'title'>[]): RomanticMilestone | null {
   if (!startDate || !isAnniversaryDate(startDate)) return null
   const elapsed = daysBetween(startDate, today)
   const day = ROMANTIC_MILESTONES.find(value => value >= elapsed) ?? Math.ceil(elapsed / 500) * 500
@@ -166,7 +168,9 @@ function nextRomanticMilestone(startDate: string | undefined, today: string, rec
   const label = daysLeft === 0
     ? `今天是${title} ✦`
     : `距离${title}还有 ${daysLeft} 天 · ${date.replace(/-/g, '.')}`
-  return { day, date, daysLeft, title, label, saved: records.some(record => record.date === date) }
+  const milestoneName = new RegExp(`(?:在一起|相伴|相爱|携手)(?:的)?(?:第|满)?${day}天`)
+  const saved = records.some(record => record.date === date && milestoneName.test((record.title || '').replace(/\s+/g, '')))
+  return { day, date, daysLeft, title, label, saved }
 }
 
 type HistoryPreview = Pick<Moment, 'id' | 'momentDate' | 'content'> & {
@@ -232,7 +236,7 @@ function historyMemoryEntries(items: HistoryPreview[], date: string, role: unkno
       authorLabel: dayMemoryAuthorLabel(role, item.authorRole),
       mediaLabel,
       title,
-      coverUrl: item.previewImages?.[0] || item.coverUrl || '',
+      coverUrl: [item.previewImages?.[0], item.coverUrl].find(url => /^https?:\/\//i.test(url || '')) || '',
     }
   })
 }
@@ -385,6 +389,9 @@ Page({
     occurrenceListRevision: 0,
     nameComposeStartDate: '',
     romanticMilestone: null as RomanticMilestone | null,
+    giftHints: [] as string[],
+    anniversaryCard: null as { title: string; date: string } | null,
+    anniversaryCardAttempt: 0,
     list: [] as AnnVO[],
     ...emptyLookup,
     lookupOpen: false,
@@ -472,6 +479,8 @@ Page({
 
   onUnload() {
     this.unloaded = true
+    this.closeAnniversaryCard()
+    this.clearGiftHints()
     if (this.focusTimer !== undefined) clearTimeout(this.focusTimer)
     this.composeNavigation?.cancel()
     this.composeNavigation = null
@@ -491,6 +500,8 @@ Page({
 
   async onShow() {
     this.pageHidden = false
+    this.loverNotesNavigation = null
+    this.cardPreviewing = false
     this.composeNavigation?.cancel()
     this.composeNavigation = null
     // 保留隐藏后的成功回调，返回本页时再解除导航保护。
@@ -705,6 +716,9 @@ Page({
 
   onHide() {
     this.pageHidden = true
+    this.loverNotesNavigation = null
+    this.clearGiftHints()
+    if (!this.cardPreviewing) this.closeAnniversaryCard()
     if (this.focusTimer !== undefined) clearTimeout(this.focusTimer)
     if (this.data.focusedCard) this.setData({ focusedCard: '' })
     this.onCloseCardMenu()
@@ -802,6 +816,9 @@ Page({
     this.editCurrentSession = null
     this.addedAnniversary = null
     this.dayMemoryNavigation = null
+    this.milestoneDraft = null
+    this.clearGiftHints()
+    this.closeAnniversaryCard()
     this.closeDayMemories()
     this.scope = scope
     this.addDraft = null
@@ -872,7 +889,7 @@ Page({
     this.setData({ ...savedEditCleanup, editPending: '', editStorageRetry: false })
   },
 
-  currentRomanticMilestone(records: Pick<Anniversary, 'date'>[], today = todayKey()) {
+  currentRomanticMilestone(records: Pick<Anniversary, 'date' | 'title'>[], today = todayKey()) {
     return this.scope ? nextRomanticMilestone(getCouple?.()?.startDate, today, records) : null
   },
 
@@ -937,6 +954,61 @@ Page({
       editingMissing,
       ...(editingMissing ? { titleDraft: this.data.titleDraft } : {}),
     })
+    this.refreshGiftHints(list[0])
+  },
+
+  giftTarget: '',
+  giftRead: null as symbol | null,
+  loverNotesNavigation: null as symbol | null,
+  cardPreviewing: false,
+  milestoneDraft: null as { title: string; date: string } | null,
+  clearGiftHints() {
+    this.giftTarget = ''
+    this.giftRead = null
+    if (this.data.giftHints.length) this.setData({ giftHints: [] })
+  },
+  refreshGiftHints(next?: AnnVO) {
+    const scope = this.scope
+    const days = next?.daysLeft
+    if (!scope || !next || days == null || days < 0 || days > 14 || this.pageHidden || this.unloaded) return this.clearGiftHints()
+    const target = JSON.stringify([scope, next.id, next.occurrenceDate])
+    if (this.giftTarget === target) return
+    this.clearGiftHints()
+    this.giftTarget = target
+    const request = Symbol()
+    this.giftRead = request
+    const isCurrent = () => !this.pageHidden && !this.unloaded && this.giftRead === request && scope === getAnniversaryScope()
+    void readPartnerNoteHints('gift', isCurrent).then(giftHints => {
+      if (giftHints.length && isCurrent()) this.setData({ giftHints })
+    })
+  },
+  openGiftNotes() {
+    if (this.pageHidden || this.unloaded || this.loverNotesNavigation || this.scope !== getAnniversaryScope() || !this.data.giftHints.length) return
+    const navigation = Symbol()
+    this.loverNotesNavigation = navigation
+    const unlock = () => { if (this.loverNotesNavigation === navigation) this.loverNotesNavigation = null }
+    try { wx.navigateTo({ url: '/subpages/lover-notes/lover-notes', fail: unlock, complete: unlock }) }
+    catch { unlock() }
+  },
+  openAnniversaryCard(event: WechatMiniprogram.BaseEvent) {
+    if (this.unloaded || this.pageHidden || !this.scope || this.scope !== getAnniversaryScope() ||
+        this.data.anniversaryCard || this.data.editingId || this.data.showAdd || this.data.submitting || this.hasActiveDelete()) return
+    const { id, milestoneDate } = event.currentTarget.dataset
+    const milestone = this.currentRomanticMilestone(this.data.list)
+    const item = milestoneDate ? (milestone?.date === milestoneDate ? milestone : null) : this.data.list.find(record => record.id === id)
+    const date = item && (('occurrenceDate' in item && item.occurrenceDate) || item.date)
+    if (!item || !date || !isAnniversaryDate(date)) return
+    this.onCloseCardMenu()
+    const anniversaryCardAttempt = openCuratedSheet(this, () => this.closeAnniversaryCard())
+    this.setData({ anniversaryCard: { title: item.title, date }, anniversaryCardAttempt })
+  },
+  onAnniversaryCardReady: onCuratedSheetReady,
+  onAnniversaryCardPreviewStart() { this.cardPreviewing = !!this.data.anniversaryCard },
+  onAnniversaryCardPreviewCancel() { this.cardPreviewing = false },
+  closeAnniversaryCard() {
+    cancelCuratedSheet(this)
+    this.cardPreviewing = false
+    if (this.data.anniversaryCard) this.setData({ anniversaryCard: null, anniversaryCardAttempt: 0 })
   },
 
   focusEntryCard(focus: AnniversaryEntryFocus, version: number) {
@@ -1538,6 +1610,7 @@ Page({
       return
     }
     lightHaptic()
+    this.milestoneDraft = { title: milestone.title, date: milestone.date }
     this.setData({
       showAdd: true, milestoneDrawerOpen: true, titleDraft: milestone.title,
       dateDraft: milestone.date, addDateFixed: true, yearlyDraft: false, saveError: '',
@@ -1546,6 +1619,14 @@ Page({
 
   onCloseMilestoneDrawer() {
     if (this.data.milestoneDrawerOpen) this.toggleAddForm()
+  },
+
+  onDiscardAddDraft() {
+    if (this.unloaded || !this.data.showAdd || this.data.submitting || this.data.editingId ||
+        this.data.savedDraftCleanup || this.data.saveUnconfirmed || this.pendingAdd || this.hasActiveDelete() ||
+        this.scope !== getAnniversaryScope()) return
+    this.milestoneDraft = null
+    this.setData(closedForm)
   },
 
   onOpenAddFromList() {
@@ -1566,9 +1647,14 @@ Page({
       this.programmaticScrollTop = null
       wx.pageScrollTo({ selector: '#anniversary-add-form', duration: 0 })
     } : undefined
-    if (!this.data.showAdd) lightHaptic()
+    const draft = this.milestoneDraft
+    const { showAdd, milestoneDrawerOpen, titleDraft, dateDraft, yearlyDraft } = this.data
+    if (showAdd && milestoneDrawerOpen && draft && titleDraft === draft.title && dateDraft === draft.date && !yearlyDraft &&
+        !this.pendingAdd && !this.data.saveUnconfirmed) return this.onDiscardAddDraft()
+    this.milestoneDraft = null
+    if (!showAdd) lightHaptic()
     this.setData({
-      showAdd: !this.data.showAdd,
+      showAdd: !showAdd,
       milestoneDrawerOpen: false,
       titleDraft: this.data.titleDraft,
       dateDraft: this.data.addDateFixed ? this.data.dateDraft : todayKey(),

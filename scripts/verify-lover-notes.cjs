@@ -17,9 +17,16 @@ const render = context.$gwx(`./${pageId}.wxml`)
 const nodes = node => node && typeof node === 'object' ? [node, ...(node.children || []).flatMap(nodes)] : []
 const text = node => typeof node === 'string' ? node : (node.children || []).map(text).join('')
 const ids = page => Array.from(page.data.cards, item => item.id)
+function assertMutation(payload, expected) {
+  const { requestId, ...fields } = payload
+  assert.equal(typeof requestId, 'string')
+  assert.ok(requestId.length > 0 && requestId.length <= 64)
+  assert.deepEqual(fields, expected)
+  return requestId
+}
 const note = (id, fields = {}) => ({ id, aboutRole: 'B', category: 'taste', label: id, value: '三分糖', pinned: false, updatedBy: 'A', createdAt: 1, updatedAt: 1, ...fields })
 
-function fixture({ initial = [], role = 'A', bound = true, theme = 'peach', sameName = false } = {}) {
+function fixture({ initial = [], role = 'A', bound = true, theme = 'peach', sameName = false, nativeCloud } = {}) {
   let session = {
     status: 'ready', openid: `reader-${role}`, role, coupleId: 'space',
     couple: { id: 'space', memberA: { nickname: '小琴' }, memberB: bound ? { nickname: sameName ? '小琴' : '阿浩' } : null },
@@ -53,7 +60,7 @@ function fixture({ initial = [], role = 'A', bound = true, theme = 'peach', same
       async callOurs(action, payload, options) {
         calls.push({ action, payload: structuredClone(payload), options })
         assert.equal(payload.coupleId, session?.coupleId)
-        const { noteId, version: expected, coupleId, ...fields } = payload
+        const { noteId, version: expected, coupleId, requestId, ...fields } = payload
         if (action === 'listLoverNotes') {
           if (readError) { const error = readError; readError = undefined; throw error }
           return { items: structuredClone(items), version }
@@ -71,6 +78,7 @@ function fixture({ initial = [], role = 'A', bound = true, theme = 'peach', same
           }
           case 'updateLoverNote':
           case 'deleteLoverNote':
+            assert.equal(typeof requestId, 'string')
             if (expected !== version) throw new Error('偏爱手账版本冲突，请刷新后再试')
             assert.ok(current)
             if (action === 'deleteLoverNote') {
@@ -83,6 +91,10 @@ function fixture({ initial = [], role = 'A', bound = true, theme = 'peach', same
         }
       },
     },
+  }
+  if (nativeCloud) {
+    wx.cloud = { callFunction: nativeCloud }
+    delete stubs['services/cloud-api']
   }
   const modules = new Map()
   function load(id) {
@@ -230,6 +242,36 @@ test('原生表单给键盘预留间距，中文候选输入只在超限或禁�
   }
 })
 
+test('真实客户端网络层丢回执后，同一操作重试只写入一次', async () => {
+  const { loverNotesService } = require('../cloudfunctions/ours/lover-notes.js')
+  const couple = { loverNotes: [note('first')], loverNoteVersion: 1 }
+  let writes = 0
+  const spaces = { doc: () => ({ update({ data }) { writes++; Object.assign(couple, data); return { stats: { updated: 1 } } } }) }
+  const service = loverNotesService({ db: { command: { set: value => value },
+    runTransaction: work => work({ collection: () => spaces }),
+  }, requireMember: async () => ({ couple }), optionalDoc: async () => couple,
+  assertSpaceWriteMember: () => 'A', assertTextSafe: async () => {}, assertReadSucceeded: () => {} })
+  const transport = []
+  const results = new Map()
+  const { store } = fixture({ nativeCloud: async ({ data: { action, payload } }) => {
+    transport.push({ action, payload: structuredClone(payload) })
+    const data = await service.write('reader-A', payload, action)
+    if (!results.has(action)) {
+      results.set(action, structuredClone(data))
+      throw new Error('模拟写入后回执丢失')
+    }
+    assert.deepEqual(data, results.get(action))
+    return { result: { ok: true, data } }
+  } })
+  const updated = await store.updateLoverNote({ noteId: 'first', version: 1, value: '去冰' })
+  const deleted = await store.deleteLoverNote('first', 2)
+  assert.deepEqual([updated.item.id, updated.item.value, updated.version, deleted.version, writes], ['first', '去冰', 2, 3, 2])
+  assert.deepEqual(transport[0], transport[1])
+  assert.deepEqual(transport[2], transport[3])
+  assert.notEqual(transport[0].payload.requestId, transport[2].payload.requestId)
+  assert.deepEqual(couple.loverNotes, [])
+})
+
 test('打开卡片可置顶、编辑、复制和确认删除，写入传递当前版本', async () => {
   const run = fixture({ initial: [note('first'), note('second', { updatedAt: 10 })] })
   await run.page.onShow()
@@ -240,7 +282,7 @@ test('打开卡片可置顶、编辑、复制和确认删除，写入传递当�
   assert.equal(run.page.data.menuId, '')
   run.dispatch('openMenu', { by: { id: 'first' } })
   await run.dispatch('togglePin')
-  assert.deepEqual(run.calls[1].payload, { noteId: 'first', version: 1, pinned: true, coupleId: 'space' })
+  assertMutation(run.calls[1].payload, { noteId: 'first', version: 1, pinned: true, coupleId: 'space' })
   assert.deepEqual(ids(run.page), ['first', 'second'])
   run.dispatch('openMenu', { by: { id: 'first' } })
   run.dispatch('editNote')
@@ -248,7 +290,7 @@ test('打开卡片可置顶、编辑、复制和确认删除，写入传递当�
   run.dispatch('formCategory', { by: { id: 'habit' } })
   run.input('valueInput', '晚饭后散步')
   await run.dispatch('saveNote')
-  assert.deepEqual(run.calls[3].payload, { noteId: 'first', version: 2, aboutRole: 'A', category: 'habit', value: '晚饭后散步', coupleId: 'space' })
+  assertMutation(run.calls[3].payload, { noteId: 'first', version: 2, aboutRole: 'A', category: 'habit', value: '晚饭后散步', coupleId: 'space' })
   assert.deepEqual(ids(run.page), ['first'])
   run.dispatch('openMenu', { by: { id: 'first' } })
   run.dispatch('confirmDelete')
@@ -257,7 +299,7 @@ test('打开卡片可置顶、编辑、复制和确认删除，写入传递当�
   run.dispatch('confirmDelete')
   run.modals[1].success({ confirm: true })
   await turn()
-  assert.deepEqual(run.calls[5].payload, { noteId: 'first', version: 3, coupleId: 'space' })
+  assertMutation(run.calls[5].payload, { noteId: 'first', version: 3, coupleId: 'space' })
   assert.deepEqual(ids(run.page), [])
   assert.deepEqual(run.actions(), ['listLoverNotes', 'updateLoverNote', 'listLoverNotes', 'updateLoverNote', 'listLoverNotes', 'deleteLoverNote', 'listLoverNotes'])
 })
@@ -289,7 +331,7 @@ test('冲突读回最新版本并保留草稿，明确确认后只写用户改�
   run.dispatch('chooseConflictField', { by: { key: 'value', choice: 'mine' } })
   assert.equal(run.tree().find(node => node.attr?.bindtap === 'saveNote').attr.disabled, false)
   await run.dispatch('saveNote')
-  assert.deepEqual(run.calls[4].payload, { noteId: 'milk', version: 2, value: '我的草稿', coupleId: 'space' })
+  assertMutation(run.calls[4].payload, { noteId: 'milk', version: 2, value: '我的草稿', coupleId: 'space' })
   assert.equal(run.page.data.cards[0].label, '新标题')
   assert.equal(run.page.data.cards[0].pinned, true)
   assert.equal(run.page.data.cards[0].value, '我的草稿')
@@ -308,7 +350,7 @@ test('双方改了不同字段时合并最新值并保留本地修改，不要�
   assert.equal(run.page.data.form.category, 'habit')
   assert.equal(run.page.data.form.value, '我的改动')
   await run.dispatch('saveNote')
-  assert.deepEqual(run.calls[3].payload, { noteId: 'milk', version: 2, value: '我的改动', coupleId: 'space' })
+  assertMutation(run.calls[3].payload, { noteId: 'milk', version: 2, value: '我的改动', coupleId: 'space' })
 })
 
 test('并发删除过的条目不会用旧草稿重新创建或二次删除', async () => {
@@ -395,7 +437,7 @@ for (const [field, change, expected] of [
     assert.ok(run.tree().some(node => text(node).trim() === '原条目已保存，请确认以最新版本更新修改'))
     await run.dispatch('saveNote')
     assert.equal(run.calls[3].action, 'updateLoverNote')
-    assert.deepEqual(run.calls[3].payload, { noteId: first.noteId, version: 3, coupleId: 'space', [field]: expected })
+    assertMutation(run.calls[3].payload, { noteId: first.noteId, version: 3, coupleId: 'space', [field]: expected })
     assert.deepEqual(ids(run.page), [first.noteId])
     assert.equal(run.page.data.cards[0][field], expected)
   })
@@ -426,7 +468,7 @@ test('原生模板结构、按钮最小触控区和五套主题的文本对比�
   run.changeTheme('darkroom')
   await run.page.onShow()
   assert.match(run.page.data.themeStyle, /--c-bg:#171514/)
-  assert.equal(run.page.data.addIconColor, '#221F1D')
+  assert.equal(run.tree().find(node => node.attr?.name === 'plus').attr.color, '#FFFFFF')
   assert.deepEqual(run.actions(), ['listLoverNotes'])
   assert.equal(run.theme.THEME_OPTIONS.length, 5)
   for (const { id } of run.theme.THEME_OPTIONS) {

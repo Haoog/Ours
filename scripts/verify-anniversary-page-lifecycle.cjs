@@ -4,6 +4,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const test = require('node:test')
 const vm = require('node:vm')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 const ts = require('typescript')
 
 const pagePath = path.join(__dirname, '../miniprogram/subpages/anniversaries/anniversaries')
@@ -212,7 +213,8 @@ function fixture({ initialRows = rows, cachedRows = null, start = '2026-11-20T15
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
     '../../services/date': { todayKey },
     '../../services/types': {},
-    '../../utils/haptics': { lightHaptic() {} },
+    '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     '../../services/moments-list-state': {},
   }

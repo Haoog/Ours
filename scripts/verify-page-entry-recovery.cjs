@@ -1591,8 +1591,12 @@ const cases = {
     const { pages, subpackages, preloadRule } = JSON.parse(fs.readFileSync(path.join(root, 'app.json'), 'utf8'))
     assert.deepEqual(pages, ['pages/home/home', 'pages/moments/moments', 'pages/profile/profile'])
     assert.deepEqual(subpackages.filter(pkg => pkg.root === 'pages/setup'), [{ root: 'pages/setup', name: 'setup', pages: ['setup'] }])
-    assert.deepEqual(preloadRule['pages/home/home'].packages, ['moment-detail', 'compose'])
-    for (const { packages } of Object.values(preloadRule)) assert.ok(!packages.includes('setup'))
+    assert.deepEqual(preloadRule, {
+      'pages/home/home': { network: 'wifi', packages: ['moment-detail', 'compose'] },
+      'pages/moments/moments': { network: 'wifi', packages: ['moment-detail', 'compose', 'map'] },
+      'pages/profile/profile': { network: 'wifi', packages: ['anniversaries', 'curated'] },
+    })
+    assert.equal(subpackages.find(pkg => pkg.root === 'cos-trial')?.independent, true)
   },
 
   async 'moments-and-detail-retry-setup-subpackage'() {

@@ -1,6 +1,6 @@
 import { getAppInstance } from '../../app'
 import { captureCoupleWriteSession, getVerifiedReadySession, syncSession } from '../../services/session'
-import { getThemeColor, getThemeStyle, syncTheme } from '../../services/theme'
+import { getThemeStyle, syncTheme } from '../../services/theme'
 import type { LoverNoteCategory, LoverNoteItem, LoverNoteListResponse } from '../../services/types'
 import { lightHaptic as tapLight, mediumHaptic as tapMedium } from '../../utils/haptics'
 import { addLoverNote, deleteLoverNote, listLoverNotes, LoverNotesConflictError, peekLoverNotes, updateLoverNote, type LoverNoteFields } from './lover-notes-store'
@@ -37,7 +37,7 @@ const charCount = (value: string) => Array.from(value).length
 
 Page({
   data: {
-    themeStyle: getThemeStyle(), addIconColor: getThemeColor('--c-surface'), categories, inspirations,
+    themeStyle: getThemeStyle(), categories, inspirations,
     copiedId: '', keyword: '', subjectWord: '', restored: false,
     subjects: [] as Member[], aboutRole: '' as Role | '', category: 'all', query: '',
     tabs: filters.map(item => ({ ...item, count: 0 })), cards: [] as Card[], subjectTotal: 0,
@@ -65,8 +65,6 @@ Page({
   onShow() {
     this.visible = true
     syncTheme(this)
-    const addIconColor = getThemeColor('--c-surface')
-    if (addIconColor !== this.data.addIconColor) this.setData({ addIconColor })
     if (!this.data.busy) return this.refresh()
   },
   onHide() {

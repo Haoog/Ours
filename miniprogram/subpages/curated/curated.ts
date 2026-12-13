@@ -104,13 +104,25 @@ Page({
     wx.setNavigationBarTitle({ title: '收录到合辑' })
   },
   navigating: null as (() => boolean) | null,
+  resumeAfterHide: false,
   onShow() {
     this.navigating = null
     this.postcardPreviewing = ''
     syncTheme(this)
-    void this.refresh()
+    const resume = this.resumeAfterHide
+    this.resumeAfterHide = false
+    const refresh = this.refresh()
+    const epoch = this.epoch
+    if (resume) void refresh.then(() => {
+      if (this.current(epoch) && this.data.ready && !this.data.error) return this.resumeReel()
+    })
   },
   onHide() {
+    if (this.data.reelSlides.length && this.current(this.epoch)) {
+      const reel = this.selectComponent?.('#story-reel') as { bookmarkFrame?(): ReelEvent['detail'] } | null | undefined
+      const detail = reel?.bookmarkFrame?.()
+      if (detail) this.resumeAfterHide = !!this.rememberFrame({ detail })
+    }
     this.epoch++
     if (this.postcardPreviewing) this.postcardPreviewing = 'hidden'
     else this.closeMedia()
@@ -373,7 +385,7 @@ Page({
       this.setData({ filmLoading: false, filmDraft: null, filmError: error })
     }
   },
-  rememberFrame(event: ReelEvent) {
+  rememberFrame(event: Pick<ReelEvent, 'detail'>) {
     const { reelSlides } = this.data
     const index = reelSlides.findIndex(frame => frame.id === event.detail.slide.id)
     if (index < 0) return

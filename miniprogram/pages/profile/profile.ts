@@ -108,6 +108,28 @@ function getSpaceStats(couple: NonNullable<ReturnType<typeof getCouple>>) {
   return colophon ? { momentCount, colophon } : null
 }
 
+const DEFAULT_BACKUP_HINT = '把照片、声音和日记存回本机'
+const LAST_BACKUP_META_KEY = 'OURS_LAST_BACKUP_META_V1'
+
+function backupHint(coupleId: string, momentCount: number | null, now = new Date(Date.now())) {
+  if (!coupleId) return DEFAULT_BACKUP_HINT
+  try {
+    const stored = wx.getStorageSync(LAST_BACKUP_META_KEY)
+    const entries = typeof stored === 'string' ? JSON.parse(stored) : stored
+    if (!entries || !Object.prototype.hasOwnProperty.call(entries, coupleId)) return DEFAULT_BACKUP_HINT
+    const { exportedAt, momentCount: backedUpCount } = entries[coupleId] ?? {}
+    if (typeof exportedAt !== 'number' || exportedAt <= 0 || exportedAt > now.getTime() ||
+        !Number.isFinite(new Date(exportedAt).getTime())) return DEFAULT_BACKUP_HINT
+    const days = daysBetween(todayKey(new Date(exportedAt)), todayKey(now)) - 1
+    const freshness = days === 0 ? '今天已备份' : `上次备份于 ${days} 天前`
+    return momentCount !== null && Number.isSafeInteger(backedUpCount) && backedUpCount >= 0 && momentCount > backedUpCount
+      ? `${freshness} · 新增 ${momentCount - backedUpCount} 条回忆`
+      : freshness
+  } catch {
+    return DEFAULT_BACKUP_HINT
+  }
+}
+
 function coverPair() {
   const s = getSession()
   return s?.coupleCoverSupported === true && s.couple?.memberB ? s.couple : null
@@ -118,6 +140,7 @@ const emptyProfile = {
   cover: null as null | { src: string; style: string; token: number; retry: boolean; ready: boolean },
   coverOutgoing: null as null | { src: string; style: string; token: number },
   spaceStats: null as ReturnType<typeof getSpaceStats>,
+  backupHint: DEFAULT_BACKUP_HINT,
   milestoneTitle: '',
   hasProfile: false,
   youName: '你',
@@ -530,9 +553,12 @@ Page({
     clearTimeout(this.midnightTimer)
     if (!this.visible) return
     this.clearOtherAccountProfile(getProfileScope())
-    const now = new Date()
+    const now = new Date(Date.now())
     const dateEnd = todayKey(now)
     this.syncPickedTicket(dateEnd)
+    const coupleId = this.displayedScope && this.displayedScope === getProfileScope() ? getSession()?.coupleId : undefined
+    const nextBackupHint = backupHint(coupleId ?? '', this.data.spaceStats?.momentCount ?? null, now)
+    if (nextBackupHint !== this.data.backupHint) this.setData({ backupHint: nextBackupHint })
     const { startDate, bound } = this.data
     const days = startDate ? daysBetween(startDate, dateEnd) : 0
     const togetherAnniversaryText = getTogetherAnniversaryText(startDate, dateEnd, bound)
@@ -860,6 +886,7 @@ Page({
     void this.syncCover(false, deferCoverSign)
     this.syncPickedTicket(todayKey())
     this.syncWishProgress()
+    const spaceStats = getSpaceStats(couple)
     this.setData({
       hasProfile: true,
       profileLoading: false,
@@ -871,7 +898,8 @@ Page({
       startDateLabel: couple.startDate?.replace(/-/g, '.') || '',
       togetherAnniversaryText: getTogetherAnniversaryText(couple.startDate, this.data.dateEnd, !!couple.memberB),
       spaceCreatedDate,
-      spaceStats: getSpaceStats(couple),
+      spaceStats,
+      backupHint: backupHint(couple.id, spaceStats?.momentCount ?? null),
       days: daysBetween(couple.startDate),
       role: id.role,
       bound: !!couple.memberB,
@@ -1440,6 +1468,10 @@ Page({
 
   onTapZine() {
     this.openPage('/subpages/zine/zine', '未能打开年度特刊，请重试', true, true)
+  },
+
+  onTapCurated() {
+    this.openPage('/subpages/curated/curated', '未能打开合辑，请重试', true, true)
   },
 
   onTapBackup() {

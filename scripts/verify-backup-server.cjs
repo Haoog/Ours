@@ -1428,12 +1428,23 @@ async function verifyReceipts() {
   const frame = { x: 0.5, y: 0.25, fit: 'fill', scale: 1 }
   const coverContent = Buffer.from([0xff, 0xd8, 0xff, 0xd9])
   const originalContent = syntheticPng(7)
+  const pickID = 'cloud://test.bucket/moments/space/picks/ticket.png'
+  const pickContent = syntheticPng(23)
+  const archivedWish = { id: 'w', title: '去旅行', fulfilled: true, fulfilledDate: '2024-01-02', momentId: 'next-moment' }
+  const archivedNote = { id: 'n', label: '偏爱', value: '橙子', aboutRole: 'B' }
+  const archivedPick = { id: 'p', category: 'place', title: '公园', photoFileId: pickID, pickedCount: 2 }
+  couple.wishes = [{ ...archivedWish, coverUrl: 'https://signed.invalid/wish', internal: 'secret' }]
+  couple.loverNotes = [{ ...archivedNote, internal: 'secret' }]
+  couple.loverNoteReceipts = [{ key: 'private', result: { item: archivedNote } }]
+  couple.picks = [{ ...archivedPick, photoBytes: pickContent.length, photoUrl: 'https://signed.invalid/pick' },
+    { id: 'foreign', photoFileId: foreign }, { id: 'wrong-bucket', photoFileId: pickID.replace('test.bucket', 'other.bucket') }]
   couple.cover = { schemaVersion: 1, fileID: coverID, bytes: coverContent.length, width: 16, height: 16,
     home: frame, profile: frame, source: 'moment', sourceMomentId: 'owned-moment', sourceImageFileID: owned,
     sourceDate: '2024-01-01', sourceExcerpt: '仅限来源日期' }
   couple.mediaCleanup = {}
   couple.backupJobs = {}
-  momentRows = [{ _id: 'owned-moment', coupleId: 'space', kind: 'post', momentDate: '2024-01-01', images: [owned] },
+  momentRows = [{ _id: 'owned-moment', coupleId: 'space', kind: 'post', momentDate: '2024-01-01', images: [owned],
+    editVersions: { images: 'abc123', content: 'cafe' } },
     { _id: 'next-moment', coupleId: 'space', kind: 'post', momentDate: '2024-01-02', content: '下一天' }]
   commentRows = []; likeRows = []
   const oldSigning = sdk.getTempFileURL
@@ -1443,7 +1454,8 @@ async function verifyReceipts() {
       fileID, status: 0, tempFileURL: `https://example.test/${encodeURIComponent(fileID)}`,
     })) })
     global.fetch = async (url, options) => {
-      const content = decodeURIComponent(new URL(url).pathname.slice(1)) === coverID ? coverContent : originalContent
+      const fileID = decodeURIComponent(new URL(url).pathname.slice(1))
+      const content = fileID === coverID ? coverContent : fileID === pickID ? pickContent : originalContent
       return new Response(options.method === 'HEAD' ? null : content, { headers: { 'content-length': String(content.length) } })
     }
     const full = await invoke(first, 'startBackup', { ...v6Request('cover-full') })
@@ -1452,24 +1464,39 @@ async function verifyReceipts() {
     assert.equal(root.version, 6)
     const child = snapshots.get(root.batches[0].fileID)
     const pins = snapshots.get(full.data.snapshotFileID.replace(/snapshot\.json$/, 'pins.json'))
-    assert.deepEqual(pins.fileIDs, [owned, coverID])
+    assert.deepEqual(pins.fileIDs, [owned, pickID, coverID])
     assert.deepEqual(child.records.space.cover, couple.cover)
-    assert.deepEqual(child.files.map(file => file.fileID), [owned, coverID])
+    assert.deepEqual(child.records.space.wishes, [archivedWish])
+    assert.deepEqual(child.records.space.loverNotes, [archivedNote])
+    assert.deepEqual(child.records.space.picks, [archivedPick, { id: 'foreign', photoFileId: '' }, { id: 'wrong-bucket', photoFileId: '' }])
+    assert.doesNotMatch(JSON.stringify(child.records), /editVersions|loverNoteReceipts|photoBytes|signed\.invalid|secret/)
+    assert.deepEqual(child.files.map(file => file.fileID), [owned, pickID, coverID])
+    assert.deepEqual(root.batches[0].migration.excluded.map(({ key, count }) => [key, count]), [['wishes', 1], ['loverNotes', 1], ['picks', 3]])
     const range = { from: '2024-01-02', to: '2024-01-02' }
     const narrow = await invoke(first, 'startBackup', { requestId: 'cover-without-source', dateRange: range })
     assert.equal(narrow.ok, true, narrow.error)
     const limited = snapshots.get(narrow.data.snapshotFileID)
     assert.deepEqual(limited.files.map(file => file.fileID), [coverID])
     assert.equal(limited.records.space.cover.fileID, coverID)
+    for (const field of ['wishes', 'loverNotes', 'picks']) assert.equal(Object.hasOwn(limited.records.space, field), false)
+    const limitedV6 = await invoke(first, 'startBackup', { requestId: 'space-archive-without-range', splitBatches: true, dateRange: range })
+    assert.equal(limitedV6.ok, true, limitedV6.error)
+    const limitedRoot = snapshots.get(limitedV6.data.snapshotFileID)
+    const limitedBatch = snapshots.get(limitedRoot.batches[0].fileID)
+    for (const field of ['wishes', 'loverNotes', 'picks']) assert.equal(Object.hasOwn(limitedBatch.records.space, field), false)
+    assert(!limitedRoot.batches[0].migration.excluded.some(item => ['wishes', 'loverNotes', 'picks'].includes(item.key)))
+    assert.deepEqual(snapshots.get(limitedV6.data.snapshotFileID.replace(/snapshot\.json$/, 'pins.json')).fileIDs, [coverID])
     assert.doesNotMatch(JSON.stringify(limited.records), /sourceMomentId|sourceImageFileID|sourceDate|sourceExcerpt|仅限来源日期|owned-moment/)
     const big = Array.from({ length: 6 }, (_, index) => ({ _id: index ? `other-${index}` : 'owned-moment',
       images: [index ? `cloud://test.bucket/moments/space/images/${index}.jpg` : owned] }))
-    const fileList = [...big.flatMap(row => row.images), coverID].map((id, i) => ({ ...mediaEntry(id, i),
-      size: id === coverID ? coverContent.length : 200 * 1024 * 1024 }))
+    const fileList = [...big.flatMap(row => row.images), coverID, pickID].map((id, i) => ({ ...mediaEntry(id, i),
+      size: id === coverID ? coverContent.length : id === pickID ? pickContent.length : 200 * 1024 * 1024 }))
     const batches = await planBackupBatches(sdk, { ...child.records, moments: big }, row => row.images, fileList)
     assert(batches.length > 1)
     for (const batch of batches) {
       assert.equal(batch.files.filter(file => file.fileID === coverID).length, 1)
+      assert.equal(batch.files.filter(file => file.fileID === pickID).length, 1)
+      assert.deepEqual(batch.records.space.picks, child.records.space.picks)
       const included = batch.records.moments.some(row => row._id === 'owned-moment')
       for (const field of ['sourceMomentId', 'sourceImageFileID', 'sourceDate', 'sourceExcerpt']) {
         assert.equal(Object.hasOwn(batch.records.space.cover, field), included)
@@ -1478,13 +1505,17 @@ async function verifyReceipts() {
     console.log('PASS: cover metadata stays in scope, every split batch includes the derivative and V6 pins it')
 
     // Isolate the V6 pins from the V4 snapshot and then change the active page.
-    for (const [key, task] of Object.entries(couple.mediaCleanup)) if (task.snapshotFileID === narrow.data.snapshotFileID) delete couple.mediaCleanup[key]
+    for (const [key, task] of Object.entries(couple.mediaCleanup)) {
+      if ([narrow.data.snapshotFileID, limitedV6.data.snapshotFileID].includes(task.snapshotFileID)) delete couple.mediaCleanup[key]
+    }
     couple.cover = null
-    couple.mediaCleanup.retired = { fileIDs: [coverID], readyAt: now }
+    couple.picks = []
+    couple.mediaCleanup.retired = { fileIDs: [coverID, pickID], readyAt: now }
     downloadLog.length = 0
     assert.equal((await invoke(second, 'runMediaCleanup')).data.deferred, 1)
     assertDownloads(full.data.snapshotFileID.replace(/snapshot\.json$/, 'pins.json'))
     assert(!deleted.includes(coverID))
+    assert(!deleted.includes(pickID))
     const part = { snapshotFileID: full.data.snapshotFileID, batch: 1, part: 0 }
     const listedCover = child.files.find(row => row.fileID === coverID)
     listedCover.fileID = coverID.replace('test.bucket', 'test.foreign')
@@ -1496,6 +1527,8 @@ async function verifyReceipts() {
     assert.deepEqual(Buffer.from(await parsed.mediaByFileID.get(coverID).arrayBuffer()), coverContent)
     const prepared = await prepareWxMemories(parsed)
     assert.equal(prepared.omitted.spaceCover, 1)
+    assert.deepEqual([prepared.omitted.wishes, prepared.omitted.loverNotes, prepared.omitted.picks], [1, 1, 3])
+    assert.deepEqual(Buffer.from(await parsed.mediaByFileID.get(pickID).arrayBuffer()), pickContent)
     assert.equal(prepared.ready.length, 2)
     assert.equal(prepared.ready[0].memory.media.length + prepared.ready[1].memory.media.length, 1)
     assert.deepEqual(Buffer.from(await prepared.ready.flatMap(row => row.memory.media)[0].blob.arrayBuffer()), originalContent)
@@ -1510,7 +1543,8 @@ async function verifyReceipts() {
     momentRows = []
     assert.equal((await invoke(second, 'runMediaCleanup')).ok, true)
     assert(deleted.includes(coverID))
-    console.log('PASS: cover survives replacement through ZIP export, original bytes import, foreign bucket is rejected and expired pins release')
+    assert(deleted.includes(pickID))
+    console.log('PASS: complete space archive, pick photo ZIP bytes and V6 pins survive replacement, date ranges omit space extensions, and Web imports only memories')
   } finally {
     sdk.getTempFileURL = oldSigning
     global.fetch = oldFetch

@@ -111,14 +111,14 @@
       <block wx:if="{{art.city}}"><view class="places__city">{{art.city}}</view><view class="folio__quiet">在那里写下 {{art.cityCount}} 篇回忆</view></block>
       <view wx:else class="folio__aside">翻遍这一期，还没有一座城留下名字。</view>
       <view wx:if="{{art.places.length}}" class="stamps" aria-label="常去的地点">
-        <view class="stamp stamp--place" wx:for="{{art.places}}" wx:key="name"><view class="stamp__name">{{item.name}}</view><view class="stamp__count">{{item.count}} 篇</view></view>
+        <button class="stamp stamp--place" wx:for="{{art.places}}" wx:key="name" data-name="{{item.name}}" bindtap="onPlaceStamp" hover-class="u-press" aria-label="查看 {{item.name}} 的足迹"><view class="stamp__name">{{item.name}}</view><view class="stamp__count">{{item.count}} 篇</view></button>
       </view>
       <view wx:else class="folio__quiet places__no-place">还没有留下具名的地点。</view>
     </view>
     <view class="moods">
       <view class="folio__subhead">心情标本</view>
       <view wx:if="{{art.moods.length}}" class="stamps">
-        <view class="stamp stamp--mood" wx:for="{{art.moods}}" wx:key="key"><ui-icon name="{{item.icon}}" size="38" color="accent" aria-hidden="true" /><view class="stamp__name">{{item.label}}</view><view class="stamp__count">{{item.count}} 次</view></view>
+        <button class="stamp stamp--mood" wx:for="{{art.moods}}" wx:key="key" data-mood="{{item.key}}" bindtap="onMoodStamp" hover-class="u-press" aria-label="查看 {{item.label}} 回忆"><ui-icon name="{{item.icon}}" size="38" color="accent" aria-hidden="true" /><view class="stamp__name">{{item.label}}</view><view class="stamp__count">{{item.count}} 次</view></button>
       </view>
       <view wx:else class="folio__aside">这期的心情，留给以后读到的人。</view>
     </view>

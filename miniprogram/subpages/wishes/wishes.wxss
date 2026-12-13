@@ -60,7 +60,7 @@ button.wish-pick-link { margin-top: 12rpx; padding: 0 22rpx; background: var(--c
 .wish-ticket__title { font-size: 34rpx; line-height: 1.32; }
 .wish-ticket__category { display: inline-block; margin-left: 12rpx; padding: 3rpx 10rpx; border-radius: 8rpx; background: var(--c-surface-soft); font-size: 21rpx; }
 .wish-ticket__note { display: block; margin-top: 8rpx; font-size: 25rpx; line-height: 1.55; white-space: pre-wrap; }
-.wish-ticket__cover { flex: none; width: 100rpx; height: 100rpx; border-radius: 8rpx; background: var(--c-surface-soft); }
+.wish-ticket__cover { display: flex; align-items: center; justify-content: center; flex: none; width: 100rpx; height: 100rpx; border-radius: 8rpx; background: var(--c-surface-soft); }
 .wish-ticket__actions { display: flex; justify-content: space-between; gap: 10rpx; margin-top: 16rpx; border-top: 1rpx dashed var(--c-divider); }
 button.wish-button--action { color: var(--c-accent-deep); }
 button.wish-button--more { width: 44px; min-height: 44px; padding: 0; font-size: 38rpx; }
@@ -103,6 +103,8 @@ button.wish-check { flex: none; width: 44px; padding: 0; margin: -8rpx -10rpx 0;
 }
 .wish-form, .wish-menu { display: grid; gap: 14rpx; padding: 10rpx 0 18rpx; color: var(--c-text); font-size: 26rpx; }
 .wish-menu button, .wish-form .wish-button--primary { width: 100%; }
+.wish-menu button.wish-button { border: 1rpx solid var(--c-divider); background: var(--c-surface-soft); }
+.wish-menu button.wish-button--danger { color: var(--c-them); }
 .wish-input { box-sizing: border-box; width: 100%; min-height: 44px; padding: 14rpx; border: 1rpx solid var(--c-divider); border-radius: 18rpx; background: var(--c-surface-soft); color: var(--c-text); }
 .wish-input--note { height: 150rpx; }
 .wish-placeholder { color: var(--c-muted); }

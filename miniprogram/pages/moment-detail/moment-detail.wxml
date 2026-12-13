@@ -444,7 +444,7 @@
           elapsed="{{index === item.voiceIndex ? item.voiceElapsedSeconds : 0}}"
           duration="{{index === item.voiceIndex ? item.voiceDuration : (voice.duration || 0)}}"
           notice="{{index !== item.voiceIndex || !item.voiceNotice || item.voiceLoading ? '' : item.voiceNotice === 'failed' ? '播放失败，点此重试' : item.voiceNotice === 'stopped' ? '已停止，点此重播' : '已中断，点此重播'}}" />
-        <button class="voice-play__control" hover-class="u-press"
+        <button class="voice-play__control" hover-class="u-press" disabled="{{loading || neighborNavigationStatus === 'loading'}}"
           aria-label="{{(index === item.voiceIndex && item.voiceLoading ? '取消加载' : index === item.voiceIndex && item.voicePlaying ? '暂停' : '播放') + '第 ' + (index + 1) + ' 段语音，' + (index === item.voiceIndex ? item.voiceDuration : (voice.duration || 0)) + ' 秒' + (index === item.voiceIndex && item.voiceElapsedSeconds ? '，已播放 ' + item.voiceElapsedSeconds + ' 秒' : '')}}"
           data-voice-index="{{index}}" data-voice-revision="{{voiceControlRevision}}" bindtap="onTapVoice" />
       </view>
@@ -455,7 +455,7 @@
         data-voice-revision="{{voiceControlRevision}}" bind:seek="onSeekVoice" bind:toggle="onTapVoice"
         elapsed="{{item.voiceElapsedSeconds}}" duration="{{item.voiceDuration}}"
         notice="{{item.voiceLoading || !item.voiceNotice ? '' : item.voiceNotice === 'failed' ? '语音播放失败，点此重试' : item.voiceNotice === 'stopped' ? '播放已停止，点此重播' : '播放已中断，点此重播'}}" />
-      <button class="voice-play__control" hover-class="u-press" aria-role="button"
+      <button class="voice-play__control" hover-class="u-press" disabled="{{loading || neighborNavigationStatus === 'loading'}}" aria-role="button"
         aria-label="{{item.voiceLoading ? '语音加载中，取消加载' : (item.voicePlaying ? '暂停语音' : item.voiceNotice === 'failed' ? '语音播放失败，重试播放' : item.voiceNotice === 'stopped' ? '播放已停止，重播语音' : item.voiceNotice === 'interrupted' ? '播放已中断，重播语音' : '播放语音') + '，' + item.voiceDuration + ' 秒' + (item.voiceElapsedSeconds ? '，已播放 ' + item.voiceElapsedSeconds + ' 秒' : '')}}"
         data-voice-revision="{{voiceControlRevision}}" bindtap="onTapVoice" />
     </view>

@@ -2,6 +2,7 @@ import { MAX_MEDIA, validDate } from './backup.js';
 
 const RECORD_LISTS = ['moments', 'anniversaries', 'moment_comments', 'moment_likes', 'checkins', 'notes', 'rants'];
 const HANDLED_MEDIA = new Set(['images', 'imagePreviews', 'videos', 'videoCover', 'livePhotos', 'voices', 'mediaItems', 'mediaBytes']);
+const EDIT_VERSION_FIELDS = new Set(['content', 'tag', 'location', 'momentDate', 'mood', 'unlockDate', 'images', 'videoMedia', 'livePhotos', 'voices']);
 const MEDIA_FIELD = /(?:image|photo|picture|video|voice|audio|media|attachment|cover|thumbnail|poster|avatar|file(?:id|url|path|name|list|ref))/i;
 const mediaField = key => MEDIA_FIELD.test(key) || /(?:^|[_-])files?$/i.test(key) || /File(?:s)?$/.test(key);
 const CONTROL = /[\u0000-\u001f\u007f]/;
@@ -34,6 +35,12 @@ function unknownMedia(record) {
   }
   return Object.entries(record).some(([key, value]) => {
     if (key === 'content' || HANDLED_MEDIA.has(key)) return false;
+    // Older archives included the server's per-field concurrency revisions.
+    if (key === 'editVersions') {
+      return !value || Object.getPrototypeOf(value) !== Object.prototype ||
+        Object.entries(value).some(([field, revision]) => !EDIT_VERSION_FIELDS.has(field) ||
+          typeof revision !== 'string' || !/^[a-f0-9]+$/i.test(revision));
+    }
     // Cloud index flags may duplicate media references already validated below.
     if (key === 'hasImage' && value === true && (record.images?.length || record.livePhotos?.length)) return false;
     if (key === 'hasVideo' && (value === false || (value === true && record.videos?.length))) return false;
@@ -184,6 +191,9 @@ export async function prepareWxMemories(parsed) {
     anniversaries: records.anniversaries.length, comments: records.moment_comments.length, likes: records.moment_likes.length,
     checkins: records.checkins.length, notes: records.notes.length, rants: records.rants.length,
     curatedBooks: Array.isArray(records.space?.curatedBooks) ? records.space.curatedBooks.length : 0,
+    wishes: Array.isArray(records.space?.wishes) ? records.space.wishes.length : 0,
+    loverNotes: Array.isArray(records.space?.loverNotes) ? records.space.loverNotes.length : 0,
+    picks: Array.isArray(records.space?.picks) ? records.space.picks.length : 0,
     ...(records.space?.cover?.fileID ? { spaceCover: 1 } : {}),
     voices: omittedVoices, livePhotoTracks: omittedLivePhotoTracks,
   };

@@ -1,6 +1,6 @@
 import { daysBetween, getRelationshipMembers } from '../../services/store'
 import { captureCoupleWriteSession, getSession } from '../../services/session'
-import { getThemeColor, getThemeStyle, subscribeThemeChange, syncTheme } from '../../services/theme'
+import { getThemeColor, getThemeId, getThemeStyle, subscribeThemeChange, syncTheme } from '../../services/theme'
 import type { Couple, CoupleCover, CoverFrame } from '../../services/types'
 import { invalidateCachedUrl, peekCachedUrl, resolveCloudUrls } from '../../utils/cloud-url-cache'
 import { computeCoverImageLayout, defaultCoverFrame, invalidateCoupleCoverUrl, normalizeCoverFrame,
@@ -51,7 +51,7 @@ function coverStyle(cover: CoupleCover) {
 
 Page({
   data: {
-    themeStyle: getThemeStyle(), darkStyle: '', accent: getThemeColor('--c-accent'),
+    themeStyle: getThemeStyle(), darkStyle: '', darkPreviewLabel: getThemeId() === 'darkroom' ? '预览暖纸效果' : '预览暗房效果', accent: getThemeColor('--c-accent'),
     screen: 'overview' as Screen, ready: false, loading: true, busy: '', error: '', navigating: false,
     hasCover: false, coverSrc: '', coverStyle: '', coverFailed: false, ticket: '', firstTicket: false,
     days: 0, people: [] as Avatar[], tiles: [] as Tile[], more: false, prevWindow: false, missed: false,
@@ -99,7 +99,10 @@ Page({
     const refresh = () => {
       if (!this.visible) return
       syncTheme(this)
-      this.setData({ accent: getThemeColor('--c-accent') })
+      const darkroom = getThemeId() === 'darkroom'
+      this.setData({ accent: getThemeColor('--c-accent'),
+        darkPreviewLabel: darkroom ? '预览暖纸效果' : '预览暗房效果',
+        darkStyle: this.data.darkStyle ? getThemeStyle(darkroom ? 'lavender' : 'darkroom') : '' })
     }
     refresh()
     this.unbind = subscribeThemeChange(refresh)
@@ -616,7 +619,7 @@ Page({
     this.drag = undefined
   },
   onDark() {
-    if (this.available()) this.setData({ darkStyle: this.data.darkStyle ? '' : getThemeStyle('darkroom') })
+    if (this.available()) this.setData({ darkStyle: this.data.darkStyle ? '' : getThemeStyle(getThemeId() === 'darkroom' ? 'lavender' : 'darkroom') })
   },
 
   onSave() {

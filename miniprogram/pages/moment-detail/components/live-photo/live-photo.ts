@@ -76,6 +76,7 @@ Component({
 
   lifetimes: {
     created() { playbackStates.set(this, { id: 0, hidden: false }) },
+    ready() { this.triggerEvent('mediaready') },
     detached() {
       if (this.data.playing) {
         try {

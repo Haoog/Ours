@@ -209,7 +209,7 @@ function scenario({ offline = false, saved, edit = false, cloud, disk, measure =
     return page
   }
   const page = createPage()
-  return { page, createPage, storage, files, toasts, navigations, picks, modals, timers, writes, submissions, draftWrites, controls, metrics,
+  return { page, createPage, wx, storage, files, toasts, navigations, picks, modals, timers, writes, submissions, draftWrites, controls, metrics,
     load,
     loadPage(name) {
       load(`pages/${name}/${name}.ts`)
@@ -246,6 +246,57 @@ const byBinding = (render, page, binding) => {
   return rendered.find(node => node.attr?.bindtap === binding) ??
     rendered.find(({ attr }) => attr && Object.values(attr).includes(binding))
 }
+test('发布页懒加载失败和超时保留草稿预览降级，重试拒绝旧回调', async () => {
+  const h = scenario()
+  const { page, wx, timers } = h
+  const [, render] = renderDateScenario()
+  const listeners = new Set()
+  wx.onLazyLoadError = callback => listeners.add(callback)
+  wx.offLazyLoadError = callback => listeners.delete(callback)
+  const evt = (revision, kind) => ({ currentTarget: { dataset: { revision, kind } } })
+  const retry = () => byBinding(render, page, 'onRetryMediaMount')
+  await h.open()
+  assert.equal(listeners.size, 0)
+  page.setData({ voice: { path: '/voice.mp3', duration: 4 }, livePhotos: [{ id: 'photo', cover: '/still.jpg', video: '/live.mp4' }] })
+  page.syncMediaMount()
+  const firstError = [...listeners][0]
+  const attempted = page.data.mediaMountRevision
+  firstError({ type: 'subpackage', subpackage: { name: 'map' } })
+  assert.equal(page.data.voiceMountState, 'loading')
+  firstError({ type: 'subpackage', subpackage: { root: 'pages/moment-detail' } })
+  assert.equal(page.data.voiceMountState, 'failed')
+  assert.equal(page.data.liveMountState, 'failed')
+  assert.equal(listeners.size, 0)
+  assert.equal(byBinding(render, page, 'onToggleVoicePreview').attr['data-source'], 'original')
+  assert.match(text(render(page.data)), /部分媒体预览暂时不可用，可以继续编辑/)
+  assert.ok(retry())
+  page.onRetryMediaMount(evt(attempted))
+  firstError({ type: 'subpackage', subpackage: 'moment-detail' })
+  page.onMediaMountReady(evt(attempted, 'live'))
+  assert.equal(page.data.liveMountState, 'loading')
+  const revision = page.data.mediaMountRevision
+  const voiceTimer = timers[page.mediaMountTimers.voice - 1]
+  assert.equal(voiceTimer.delay, 8000)
+  voiceTimer.callback()
+  assert.equal(page.data.voiceMountState, 'failed')
+  page.onRetryMediaMount(evt(revision))
+  const resumed = page.data.mediaMountRevision
+  page.onMediaMountReady(evt(resumed, 'voice'))
+  const hiddenTimer = timers[page.mediaMountTimers.live - 1].callback
+  page.onHide()
+  assert.equal(listeners.size, 0)
+  hiddenTimer()
+  assert.equal(page.data.liveMountState, 'loading')
+  await page.onShow()
+  hiddenTimer()
+  assert.equal(page.data.liveMountState, 'loading')
+  page.onMediaMountReady(evt(revision, 'live'))
+  assert.equal(page.data.liveMountState, 'ready')
+  assert.equal(retry(), undefined)
+  assert.equal(listeners.size, 0)
+  page.onUnload()
+})
+
 test('M1-B 封存中的胶囊隐藏预览并拒绝旧事件修改回忆日期', async () => {
   const h = scenario({ edit: true })
   h.controls.readMoment = async () => ({ id: 'edit-id', authorRole: 'A', content: '', images: [],
@@ -2665,7 +2716,7 @@ test('第161轮 long publish draft baseline', async t => {
   const { page } = h
   const key = 'OURS_DRAFT_V2_space_A_new'
   const node = binding => byBinding(renderSavedCompose, page, binding)
-  const renderedImages = () => nodes(renderSavedCompose(page.data)).filter(({ tag }) => tag === 'wx-image')
+  const renderedImages = () => nodes(renderSavedCompose(page.data)).filter(({ tag, attr }) => tag === 'wx-image' && attr.class !== 'compose-live-fallback')
     .map(({ attr }) => attr.src)
   const counters = () => ({ setDataCalls: h.writes.length, draftWrites: h.draftWrites.length, ...h.metrics })
   const measurePhase = async (label, run) => {
@@ -2722,7 +2773,8 @@ test('第161轮 long publish draft baseline', async t => {
   })
   assert.equal(node('onContentInput').attr.value, content)
   assert.equal(disk.storage.get(key).content, saved.content)
-  const activeTimers = h.timers.filter((timer, index) => timer.callback && index + 1 !== page.businessDayTimer)
+  const otherTimers = [page.businessDayTimer, ...Object.values(page.mediaMountTimers ?? {})]
+  const activeTimers = h.timers.filter((timer, index) => timer.callback && !otherTimers.includes(index + 1))
   assert.deepEqual(activeTimers.map(timer => timer.delay), [600])
   let writesBefore = h.draftWrites.length
   await measurePhase('debounced save', async () => {
@@ -7267,7 +7319,8 @@ test('第476批 重开长草稿，整批重选八张照片再成稿', async t =>
   assert.match(h.modals[2].title, /8 张照片/)
   h.modals[2].success({ confirm: true })
   await confirmed
-  const save = h.timers.filter((timer, index) => timer.callback && index + 1 !== page.businessDayTimer)
+  const otherTimers = [page.businessDayTimer, ...Object.values(page.mediaMountTimers ?? {})]
+  const save = h.timers.filter((timer, index) => timer.callback && !otherTimers.includes(index + 1))
   assert.equal(save.length, 1)
   save[0].callback()
   await page.draftSaveQueue
@@ -7875,7 +7928,7 @@ test('S14-C native recorder interruption stops the timer and waveform before the
   await h.open()
   const { page, controls } = h
   const [, render] = renderDateScenario()
-  const wave = () => nodes(render(page.data)).find(node => node.attr?.class === 'recording-wave')
+  const wave = () => nodes(render(page.data)).find(node => node.attr?.class?.split(/\s+/).includes('recording-wave'))
   await page.onToggleRecord()
   controls.recordStarted()
   assert.ok(page.recordTimer)

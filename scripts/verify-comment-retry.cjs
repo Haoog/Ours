@@ -1269,7 +1269,7 @@ test('实况原文入口没有传事件时只接受本次同空间的照片墙�
   }
 })
 
-test('拆封完成才写标记，重读不落盘，切后台中断计时，长短信纸分档', async t => {
+test('信笺展开即写标记，重读不重复落盘，切后台中断计时，长短信纸分档', async t => {
   const render = compileTemplate(t, 'moment-detail')
   for (const interrupt of ['seal', 'reveal', 'none']) {
     const f = fixture()
@@ -1293,7 +1293,7 @@ test('拆封完成才写标记，重读不落盘，切后台中断计时，长�
       assert.equal(page.data.capsuleCover, true)
     } else {
       run(page.capsuleTimer)
-      assert.equal(writes.length, 0)
+      assert.equal(writes.length, 1)
       assert.equal(renderNodes(render(page.data)).filter(n => hasClass(n, 'capsule-burst__spark')).length, 5)
       assert.equal(!!ui.control('caption--long'), interrupt === 'none')
       if (interrupt === 'reveal') {
@@ -1313,7 +1313,7 @@ test('拆封完成才写标记，重读不落盘，切后台中断计时，长�
         assert.equal(page.data.item.capsuleDate, date)
       }
     }
-    assert.equal(writes.length, interrupt === 'none' ? 1 : 0)
+    assert.equal(writes.length, interrupt === 'seal' ? 0 : 1)
     page.onUnload()
   }
 })

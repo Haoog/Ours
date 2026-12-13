@@ -38,7 +38,7 @@ const sources = {
 function fixture(total = 3, { filesystem = true, autoPlayReceipt = true, autoPhoto = true, resolveCloudUrl, viewport } = {}) {
   const startedAt = 1_000
   let now = startedAt, timerId = 0, navColor, storedTheme = 'mint'
-  const clocks = new Map(), ticks = [], events = [], audio = [], playback = [], files = new Map()
+  const clocks = new Map(), ticks = [], events = [], audio = [], playback = [], files = new Map(), toasts = []
   const interruptions = new Set()
   const wx = {
     onAudioInterruptionBegin: listener => interruptions.add(listener),
@@ -48,6 +48,7 @@ function fixture(total = 3, { filesystem = true, autoPlayReceipt = true, autoPho
     setStorageSync(_key, value) { storedTheme = value },
     setNavigationBarColor({ frontColor, backgroundColor }) { navColor = { frontColor, backgroundColor } },
     nextTick(callback) { ticks.push(callback) },
+    showToast: ({ title }) => toasts.push(title),
     createInnerAudioContext() {
       const actions = []
       const context = {
@@ -165,7 +166,7 @@ function fixture(total = 3, { filesystem = true, autoPlayReceipt = true, autoPho
     reel.properties.visible = value
     config.observers.visible.call(reel, value)
   }
-  return { receipt, reel, clocks, audio, files, playback, events, themes, tab, advance, life, pageLife, visible, byClass, tap, direction, swipe, originalChrome,
+  return { receipt, reel, clocks, audio, files, playback, events, themes, tab, advance, life, pageLife, visible, byClass, tap, direction, swipe, originalChrome, toasts,
     startHold, releaseHold, dispatch, interruptions, lightTaps: () => lightTaps,
     updateSlides: () => config.observers.slides.call(reel),
     color: () => navColor, flushTicks() { for (const tick of ticks.splice(0)) tick() } }
@@ -417,6 +418,29 @@ test('现场声随切帧、隐藏和卸载销毁，旧回调不能关闭新播�
   run.life('detached')
   assert.deepEqual(run.audio[2].actions, ['play', 'stop', 'destroy'])
   assert.equal(run.clocks.size, 0)
+})
+
+test('暂停时声场保留名称，背景化书签保持暂停，音频失败只提示一次', () => {
+  const run = fixture()
+  run.life('attached')
+  run.tap('reel__play')
+  for (const label of ['细雨·已暂停', '黑胶·已暂停']) {
+    run.tap('reel__ambient')
+    assert.equal(run.byClass('reel__ambient-label')[0].children.join(''), label)
+  }
+  run.pageLife('hide')
+  const bookmark = run.reel.bookmarkFrame()
+  assert.equal(bookmark.slide.id, run.reel.properties.slides[0].id)
+  assert.equal(bookmark.paused, true)
+  assert.equal(bookmark.ambient, 'vinyl')
+  run.pageLife('show')
+  run.tap('reel__voice')
+  const voice = run.audio.find(ctx => ctx.src === bookmark.slide.voiceUrl)
+  assert.ok(voice, '从书签所在帧播放原声')
+  voice.error()
+  voice.error()
+  assert.deepEqual(run.toasts, ['这段声音暂时播不了'])
+  run.life('detached')
 })
 
 test('声场默认静音，细雨与黑胶各缓存一段有声 PCM，并可切回静音', () => {

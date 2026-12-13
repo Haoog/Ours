@@ -102,7 +102,7 @@
       </block>
       <button wx:else class="wish-button" bindtap="markFulfilled" disabled="{{busy}}">直接标记已赴约</button>
       <button class="wish-button" bindtap="editWish" disabled="{{busy}}">编辑</button>
-      <button class="wish-button wish-button--action" bindtap="confirmDelete" disabled="{{busy}}">删除这条心愿</button>
+      <button class="wish-button wish-button--danger" bindtap="confirmDelete" disabled="{{busy}}">删除这条心愿</button>
     </view>
   </bottom-sheet>
 </view>

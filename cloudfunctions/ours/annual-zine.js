@@ -237,10 +237,11 @@ function annualZineService({ db, requireMember, getAllByWhere, isAnniversaryColl
       addYear(fulfilledYear)
       if (inYear(fulfilledYear)) summary.wishesFulfilled++
     }
+    const startYear = yearOf(startDate)
     for (const record of anniversaries) {
       const originalYear = yearOf(record.date)
       if (originalYear === null) continue
-      addYear(originalYear)
+      if (startYear === null || originalYear >= startYear) addYear(originalYear)
       if (inYear(originalYear) || (record.yearly !== false && originalYear < year)) summary.anniversaryCount++
     }
     summary.activeDays = days.size

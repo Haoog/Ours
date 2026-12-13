@@ -65,7 +65,9 @@ function sourceOf(slide: ReelSlide) { return slide.fileID || slide.source || sli
 
 type TabBar = { setHidden?: (hidden: boolean) => void; getPageId?: () => string }
 type ReelPage = { getPageId?: () => string; getTabBar?: () => TabBar | undefined }
+type FrameBookmark = { slide: ReelSlide; pace: 'slow' | 'brisk'; ambient: AmbientMode; paused: boolean }
 interface ReelSession {
+  hiddenBookmark?: FrameBookmark
   active: boolean
   hidden: boolean
   dismissed: boolean
@@ -297,6 +299,7 @@ Component({
       const session = sessions.get(this)
       if (!session) return
       session.hidden = false
+      session.hiddenBookmark = undefined
       if (this.properties.visible) this.enterReel()
     },
     resize() {
@@ -313,11 +316,18 @@ Component({
     hide() {
       const session = sessions.get(this)
       if (!session) return
+      session.hiddenBookmark = this.bookmarkFrame()
       session.hidden = true
       this.leaveReel()
     },
   },
   methods: {
+    bookmarkFrame(): FrameBookmark | undefined {
+      const session = sessions.get(this)
+      if (session?.hidden) return session.hiddenBookmark
+      const { current: slide, duration, ambientMode: ambient, playing } = this.data
+      if (session?.active && slide) return { slide, pace: duration === brisk ? 'brisk' : 'slow', ambient, paused: !playing }
+    },
     enterReel() {
       const session = sessions.get(this)
       if (!session || session.active || session.hidden || session.dismissed) return
@@ -775,7 +785,11 @@ Component({
         audio.onPause(() => { if (!session.voicePausedForReel) finish() })
         audio.onStop(() => finish())
         audio.onEnded(() => finish(true))
-        audio.onError(() => finish())
+        audio.onError(() => {
+          if (session.audio !== audio || !session.active) return
+          finish()
+          wx.showToast?.({ title: '这段声音暂时播不了', icon: 'none' })
+        })
         try { audio.obeyMuteSwitch = false } catch {}
         audio.src = url
         if (session.audio === audio) this.startVoice(session, audio)

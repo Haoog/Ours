@@ -568,14 +568,9 @@ button.recent-card__mixed-photo {
   justify-content: flex-end;
   padding: 16rpx;
   border-radius: 0;
-}
-button.recent-card__photo {
-  inset: 0;
-  width: 100%;
-}
-button.recent-card__mixed-photo {
   right: 0;
   bottom: 0;
+  width: auto;
   min-width: 44px;
   min-height: 44px;
 }

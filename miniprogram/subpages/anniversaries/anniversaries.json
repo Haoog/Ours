@@ -7,6 +7,10 @@
   "usingComponents": {
     "empty-state": "/components/empty-state/empty-state",
     "ui-icon": "/components/ui-icon/ui-icon",
-    "bottom-sheet": "/components/bottom-sheet/bottom-sheet"
+    "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
+    "postcard-sheet": "/subpages/curated/components/postcard-sheet/postcard-sheet"
+  },
+  "componentPlaceholder": {
+    "postcard-sheet": "view"
   }
 }

@@ -375,6 +375,21 @@ function validateReferences(records, manifestByID) {
   for (const candidate of [records.space?.id, records.space?._id]) {
     if (typeof candidate === 'string' && candidate.trim()) sourceIds.add(candidate.trim());
   }
+  // Pick photos are archive-only. An unavailable pick photo must not block a
+  // memory, but a shared ID still has to satisfy required memory references.
+  const pickPhotos = new Set();
+  for (const item of list(records.space, 'picks')) {
+    if (!isObject(item)) fail('METADATA', '签筒归档记录无效。');
+    const id = item.photoFileId;
+    if (id === undefined || id === null || id === '') continue;
+    const match = typeof id === 'string' && /^cloud:\/\/[\w.-]+\/moments\/([^/]+)\/.+/.exec(id);
+    if (!match || id.length > WX_IMPORT_LIMITS.maxFileIDChars || /[\u0000-\u001f\u007f]/.test(id)) {
+      fail('MEDIA', '签筒照片引用无效。');
+    }
+    if (sourceIds.size === 1 && !sourceIds.has(match[1])) fail('MEDIA', '签筒照片与记录来源空间不一致。');
+    pickPhotos.add(id);
+    optionalMedia.add(id);
+  }
   const cover = records.space.cover;
   if (cover != null) {
     const match = typeof cover.fileID === 'string'
@@ -394,7 +409,7 @@ function validateReferences(records, manifestByID) {
     optionalMedia.delete(id);
   }
   for (const id of manifestByID.keys()) if (!references.has(id) && !optionalMedia.has(id)) fail('MEDIA', '媒体清单包含记录中未引用的文件。');
-  return { optionalMedia, unpackedAvatars };
+  return { optionalMedia, unpackedAvatars, pickPhotos };
 }
 
 /**
@@ -416,7 +431,7 @@ export async function parseWxBackup(selectedFiles) {
   }
   if (!files.length) fail('INVALID_INPUT', '请选择全部备份分卷。');
 
-  let recordsBytes, manifestBytes, records, manifest, manifestIndex, optionalMedia, unpackedAvatars, expectedParts, batch;
+  let recordsBytes, manifestBytes, records, manifest, manifestIndex, optionalMedia, unpackedAvatars, pickPhotos, expectedParts, batch;
   let totalEntries = 0, totalMediaBytes = 0;
   const seenParts = new Set(), mediaEntries = new Map();
   for (const blob of files) {
@@ -453,7 +468,7 @@ export async function parseWxBackup(selectedFiles) {
       recordsBytes = thisRecords; manifestBytes = thisManifest;
       records = parseJSON(recordsBytes, 'records.json'); validateRecords(records);
       manifest = parseJSON(manifestBytes, 'media-manifest.json'); manifestIndex = validateManifest(manifest);
-      ({ optionalMedia, unpackedAvatars } = validateReferences(records, manifestIndex.byID));
+      ({ optionalMedia, unpackedAvatars, pickPhotos } = validateReferences(records, manifestIndex.byID));
     } else if (!equalBytes(recordsBytes, thisRecords) || !equalBytes(manifestBytes, thisManifest)) {
       fail('PARTS', '各分卷的记录或完整媒体清单不一致。');
     }
@@ -486,6 +501,10 @@ export async function parseWxBackup(selectedFiles) {
     mediaByFileID.set(item.fileID, Blob.prototype.slice.call(blob, entry.dataOffset, entry.dataOffset + entry.size));
   }
   const allKnownMediaReferencesPresent = [...optionalMedia].every(id => mediaByFileID.has(id));
+  const missingPickPhotos = [...pickPhotos].filter(id => !mediaByFileID.has(id)).length;
+  const archiveCounts = [['wishes', '心愿清单'], ['loverNotes', '偏爱手账'], ['picks', '签筒选项']]
+    .filter(([key]) => Array.isArray(records.space[key]) && records.space[key].length)
+    .map(([key, label]) => `${label} ${records.space[key].length} 条`);
   return {
     records, manifest, mediaByFileID, parts: expectedParts, limits: WX_IMPORT_LIMITS,
     ...(batch ? { batch } : {}),
@@ -493,6 +512,8 @@ export async function parseWxBackup(selectedFiles) {
     warnings: [
       (records.space.cover && !mediaByFileID.has(records.space.cover.fileID) ? '文件缺失，已跳过空间扉页封面。' : '') +
         '已检查小程序已知媒体字段和云端头像。自定义字段可能含有未识别的引用。',
+      ...(archiveCounts.length ? [`仅在 ZIP 归档中保留：${archiveCounts.join('、')}。网页不会导入这些记录或签筒照片。`] : []),
+      ...(missingPickPhotos ? [`${missingPickPhotos} 张签筒照片未打包，回忆仍可预览。`] : []),
       ...(unpackedAvatars ? [`${unpackedAvatars} 个历史头像未打包。网页版会跳过这些头像，回忆仍可预览。`] : []),
       ...(batch ? [] : ['旧备份没有可靠的跨卷备份标识；即使记录和清单相同，也无法保证分卷来自同一次备份。']),
       '媒体没有可信内容哈希；ZIP CRC-32 只能发现常见损坏，不能证明媒体内容真实或未被篡改。',

@@ -285,9 +285,9 @@ function scenario({
         return items.length === page.items.length ? page : { ...page, items, scannedCount: page.scannedCount ?? page.items.length }
       },
       listMomentsPage: async options => {
-        const { year, month, locationKey, tag, mediaFilter, limit, skip = 0 } = options
+        const { year, month, locationKey, tag, mood, mediaFilter, limit, skip = 0 } = options
         if (month && readMonthPage) return readMonthPage(options)
-        if (!month || locationKey) feedCalls.push({ locationKey, tag, year, month })
+        if (!month || locationKey) feedCalls.push({ locationKey, tag, year, month, ...(mood ? { mood } : {}) })
         const records = month ? await readMonth('list', year, month) : await readFeed(options)
         const items = mediaFilter === 'image' ? records.filter(item => item.images?.length) : records
         return { items: items.slice(skip, skip + limit), total: items.length, hasMore: skip + limit < items.length }
@@ -10626,7 +10626,7 @@ cases['照片墙实况封面按原图标识定位混排中的第二帧，默认�
   const find = predicate => nodes(renderMoments(list.data)).find(node => node.attr && predicate(node.attr))
   try {
     await list.onShow()
-    await tapMomentsControl(list, find(a => a['data-mode'] === 'photos'))
+    await tapMomentsControl(list, find(a => a.bindtap === 'onTogglePhotoWall'))
     await tick()
     await tapMomentsControl(list, find(a => a.bindtap === 'onTapAlbumPhoto' && a['data-photo-key'] === JSON.stringify([item.id, cover])))
     tapMomentsControl(list, find(a => a.bindtap === 'onOpenAlbumOriginal'))
@@ -13605,7 +13605,7 @@ cases['月日记首屏先读原文，选择年月和详情是独立入口'] = as
   } finally { list.onUnload() }
 }
 
-cases['顶栏四分段复用照片墙与足迹入口'] = async () => {
+cases['顶栏四槽位与独立照片墙，视图切换保留照片及筛选状态'] = async () => {
   const photo = 'https://example.invalid/tab-photo.jpg'
   const run = scenario({ feedItems: [{ ...preview('tab-photo', photo), images: [photo] }, preview('tab-text')] })
   const list = run.openMoments()
@@ -13614,40 +13614,52 @@ cases['顶栏四分段复用照片墙与足迹入口'] = async () => {
   const visiblePhotoIds = () => Array.from(tree().filter(node => withClass(node, 'photo-album__tile')), node => node.attr['data-id'])
   const selected = () => tabs().find(node => node.attr.ariaSelected)?.attr.ariaLabel
   const tap = label => tapMomentsControl(list, tabs().find(node => node.attr.ariaLabel === label))
+  const photoWall = () => tree().find(node => node.attr?.bindtap === 'onTogglePhotoWall')
+  const togglePhotoWall = () => tapMomentsControl(list, photoWall())
   try {
     await list.onShow()
-    assert.deepEqual(Array.from(tabs(), node => node.attr.ariaLabel), ['时间轴', '照片', '合辑', '回顾'])
+    assert.deepEqual(Array.from(tabs(), node => node.attr.ariaLabel), ['时间轴', '足迹', '合辑', '回顾'])
     assert.equal(selected(), '时间轴')
     const before = run.feedCalls.length
-    await tap('照片')
+    await togglePhotoWall()
     await tick()
-    assert.equal(selected(), '照片')
-    assert.deepEqual([list.data.viewMode, list.data.mediaFilter, list.data.photoAlbumMode], ['timeline', 'image', true])
-    assert.ok(tree().some(node => withClass(node, 'view-tabs--photos')))
+    assert.equal(selected(), '时间轴')
+    assert.deepEqual([list.data.viewMode, list.data.mediaFilter, list.data.photoAlbumMode], ['timeline', '', true])
+    assert.equal(photoWall().attr.ariaPressed, true)
+    assert.equal(list.data.hasActiveFilters, false)
+    assert.doesNotMatch(text(renderMoments(list.data)), /筛选中的回忆|照片 ×|查看全部回忆/)
+    assert.equal(tree().some(node => withClass(node, 'moments-tool__dot')), false)
+    assert.equal(tree().some(node => withClass(node, 'moments-context')), false)
     const filters = list.timelineFilterSelection()
     list.onRetapCurrentTab()
     assert.equal(run.restoredScroll.at(-1), 0)
     assert.deepEqual(list.timelineFilterSelection(), filters)
-    assert.equal(selected(), '照片')
     assert.deepEqual(visiblePhotoIds(), ['tab-photo'])
     assert.equal(run.feedCalls.length, before + 1)
-    await tap('照片')
-    assert.equal(run.feedCalls.length, before + 1)
-    await tap('时间轴')
-    await tick()
-    assert.equal(selected(), '时间轴')
-    assert.deepEqual([list.data.mediaFilter, list.data.photoAlbumMode], ['', false])
-    const map = tree().find(node => withClass(node, 'moments-tool--map'))
-    tapMomentsControl(list, map)
+    await tap('足迹')
     await tick()
     assert.equal(list.data.viewMode, 'map')
-    assert.equal(selected(), undefined)
+    assert.equal(selected(), '足迹')
+    assert.ok(tree().some(node => withClass(node, 'view-tabs--map')))
+    assert.equal(tree().some(node => withClass(node, 'moments-tools')), false)
     const fromMap = run.feedCalls.length
-    await tap('照片')
+    await tap('时间轴')
     await tick()
-    assert.equal(selected(), '照片')
+    assert.equal(photoWall().attr.ariaPressed, true)
     assert.deepEqual(visiblePhotoIds(), ['tab-photo'])
-    assert.equal(run.feedCalls.length, fromMap + 1)
+    assert.equal(run.feedCalls.length, fromMap)
+    await togglePhotoWall()
+    await tick()
+    assert.equal(photoWall().attr.ariaPressed, false)
+    assert.deepEqual(visiblePhotoIds(), [])
+    assert.deepEqual([list.data.mediaFilter, list.data.photoAlbumMode], ['', false])
+    list.applyMomentsContext({ locationKey: '', label: '', dateFilter: { year: 2024 }, mood: 'healing' })
+    await list.refresh()
+    assert.equal(run.feedCalls.at(-1).year, 2024)
+    assert.equal(run.feedCalls.at(-1).month, undefined)
+    assert.equal(run.feedCalls.at(-1).mood, 'healing')
+    assert.equal(list.data.hasActiveFilters, true)
+    assert.equal(list.data.canReturnToRecapAlbum, false)
   } finally { list.onUnload() }
 }
 

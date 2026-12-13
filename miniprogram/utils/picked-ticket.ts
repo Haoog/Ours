@@ -19,7 +19,7 @@ type TicketPatch = {
 
 function readStorage() {
   const raw = wx.getStorageSync(PICKED_TICKET_STORAGE_KEY)
-  const value = typeof raw === 'string' ? JSON.parse(raw) : raw
+  const value = typeof raw === 'string' && raw.trim() ? JSON.parse(raw) : raw
   return value && typeof value === 'object' && !Array.isArray(value) ? { value, json: typeof raw === 'string' } : null
 }
 

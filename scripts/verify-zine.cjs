@@ -124,6 +124,7 @@ function fixture(options = {}) {
   }
   const stubs = {
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
+    '../../services/moments-list-state': { isOpeningMomentsContext: () => false, openMomentsContext: options.openMoments },
     '../../services/date': { todayKey: () => '2026-12-11' },
     '../../services/session': { syncSession: async () => session, getVerifiedReadySession: () => session,
       captureCoupleWriteSession() { const identity = session; return { getCurrent: () => identity === session ? session : null } },
@@ -349,7 +350,7 @@ test('跨写入的旧特刊回执不能覆盖新版本缓存', async () => {
 })
 
 test('胶囊独占年份可由选择器打开，封存只展示数量且可以切回普通刊', async () => {
-  const { view, selectYear, drawings } = fixture({ read: year => year === 2023 ? annual(year, {
+  const { view, selectYear, drawings, theme, exports } = fixture({ theme: 'darkroom', read: year => year === 2023 ? annual(year, {
     summary: { momentCount: 0, pendingCapsuleCount: 4 }, highlightMoments: [], firstMoment: null, latestMoment: null,
   }) : annual(year) })
   await view.onLoad({ year: '2026' })
@@ -362,7 +363,10 @@ test('胶囊独占年份可由选择器打开，封存只展示数量且可以�
   assert.equal(byTap(tree, 'onHighlight').length, 0)
   assert.equal(byTap(tree, 'onNextPage').length, 0)
   await view.onSave()
+  assert.deepEqual(drawings[0], ['fill', 0, 0, 900, 1600, theme.getThemeColor('--c-bg', 'darkroom')])
   assert.ok(drawings.some(item => item[1] === '本年已封存 4 枚时光胶囊，静待未来拆封'))
+  assert.equal(drawings.filter(item => item[0] === 'image').length, 0)
+  assert.deepEqual(exports.at(-1), ['png', 'offscreen', 900, 1600, 900, 1600, 900, 1600, 'png'])
   await selectYear(2026)
   assert.equal(view.data.pageCount, 6)
 })
@@ -472,7 +476,7 @@ test('无深夜、城市、地点、心情与图片时保留六页，并正确�
     highlightMoments: [], firstMoment: null, latestMoment: null,
     authorSplit: { aCount: 0, bCount: 0, aChars: 0, bChars: 0, lateNightChampion: { role: null, name: '', count: 0 } },
   })
-  const { view, mapZine, drawings, saves } = fixture({ read: () => bare })
+  const { view, mapZine, drawings, saves, theme } = fixture({ read: () => bare })
   await view.onLoad({ year: '2026' })
   const tree = render(view.data)
   const text = markupText(tree)
@@ -483,11 +487,46 @@ test('无深夜、城市、地点、心情与图片时保留六页，并正确�
   assert.doesNotMatch(text, /NaN|undefined/)
   await view.onSave()
   assert.equal(drawings.filter(item => item[0] === 'image').length, 0)
+  assert.deepEqual(drawings[0], ['fill', 0, 0, 900, 1600, theme.getThemeColor('--c-bg', 'lavender')])
   assert.ok(drawings.some(item => item[1] === '回忆也可以只用字写下'))
   assert.deepEqual(saves, ['wxfile://year.png'])
   const tied = mapZine({ ...bare, authorSplit: { ...bare.authorSplit, lateNightChampion: { role: null, name: '', count: 2 } } })
   assert.equal(tied.lateTitle, '两个人并列')
   assert.equal(tied.lateDetail, '各写了 2 篇深夜回忆')
+})
+
+test('地点与心情印章用当前刊的地点、心情及年份交接，失败后解锁', async () => {
+  const moments = []
+  let placeFail
+  const { view, navigations, selectYear, setOwner } = fixture({ navigateTo: options => { placeFail = options.fail },
+    openMoments: (context, hooks) => moments.push({ context, hooks }),
+  })
+  await view.onLoad({ year: '2026' })
+  const tree = render(view.data)
+  const place = byTap(tree, 'onPlaceStamp')[0]
+  const mood = byTap(tree, 'onMoodStamp')[0]
+  assert.equal(place.tag, 'wx-button')
+  assert.equal(mood.tag, 'wx-button')
+  view.onPlaceStamp({ currentTarget: { dataset: { name: place.attr['data-name'] } } })
+  view.onMoodStamp({ currentTarget: { dataset: { mood: mood.attr['data-mood'] } } })
+  assert.deepEqual(navigations, ['/subpages/map/map?search=' + encodeURIComponent('河岸')])
+  assert.equal(moments.length, 0)
+  placeFail()
+  const event = { currentTarget: { dataset: { mood: mood.attr['data-mood'] } } }
+  view.onMoodStamp(event)
+  view.onMoodStamp(event)
+  assert.equal(moments.length, 1)
+  assert.equal(moments[0].context.mood, 'sunny')
+  assert.equal(moments[0].context.label, '晴回忆')
+  assert.equal(moments[0].context.dateFilter.year, 2026)
+  moments[0].hooks.fail()
+  await selectYear('all')
+  view.onMoodStamp(event)
+  assert.equal(moments[1].context.dateFilter, undefined)
+  view.onUnload()
+  assert.equal(moments[1].context.isCurrent(), true, '切 Tab 后源页卸载也保留交接')
+  setOwner('other')
+  assert.equal(moments[1].context.isCurrent(), false)
 })
 
 test('快速换刊忽略晚到的旧请求，同年去重且换空间后重新取数', async () => {

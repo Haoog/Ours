@@ -7634,6 +7634,9 @@ test('第180轮：重访同名站时能在微信地图打开选中站的原坐�
   assert.ok(button, '重访时可直接查看已保存地点')
   assert.equal(button.tag, 'wx-button')
   assert.match(button.attr.ariaLabel, /合成公园.*合成东门/)
+  assert.equal(button.attr['data-source'], 'revisit')
+  assert.equal(button.attr['data-map-revision'], page.data.mapOverviewRevision)
+  button.attr['data-map-revision'] = ''
   if (oldButton) actions.click(oldButton)
   assert.equal(requests.length, 0, '同名旧站的按钮不能打开当前站')
   const cloudReads = app.calls.length
@@ -7661,6 +7664,45 @@ test('第180轮：重访同名站时能在微信地图打开选中站的原坐�
   assert.equal(app.toasts.length, 1)
   assert.equal(app.calls.slice(cloudReads).filter(([action]) => action === 'listMapPlaces').length, 1, '仅返回时沿用现有刷新')
   assert.equal(app.navigation.length, 0, '不离开足迹切到回忆列表')
+})
+
+test('特刊地点参数聚焦唯一精确站点；同名站保留筛选结果', async () => {
+  const a = { ...placeA, name: '河岸 & 公园' }
+  const b = { ...placeB, name: '同名站' }
+  const c = { ...placeA, name: b.name }
+  for (const [input, query, focus] of [[[b, a], a.name, a.id], [[b, c], b.name, '']]) {
+    const page = mount(async () => places(...input)).map()
+    page.onLoad({ search: encodeURIComponent(query) })
+    await page.onShow()
+    assert.equal(page.data.placeSearchQuery, query)
+    assert.equal(page.data.placeSearchResults.length, focus ? 1 : 2)
+    assert.equal(page.data.mapOverview, !focus)
+    if (focus) assert.equal(page.data.selectedPlaceId, focus)
+    page.onUnload()
+  }
+})
+
+test('原生地图丢弃非法坐标，同站重选调用定位而不换标记', () => {
+  let definition
+  const centers = []
+  loadTS('subpages/map/components/footprint-map/footprint-map', { '../../../../services/theme': { getMapTheme: () => ({}) } }, {
+    Component: options => { definition = options },
+    wx: { createMapContext: () => ({ moveToLocation: point => centers.push(structuredClone(point)) }) },
+  })
+  const map = { ...definition.methods, data: structuredClone(definition.data), properties: { overview: false, selectedId: placeA.id },
+    setData(patch, done) { Object.assign(this.data, structuredClone(patch)); done?.() } }
+  definition.observers['places, themeId'].call(map, [placeA, { ...placeB, latitude: NaN },
+    { ...placeB, latitude: 91 }, { ...placeB, longitude: 181 }, { ...placeB, longitude: Infinity }], 'darkroom')
+  definition.lifetimes.ready.call(map)
+  const markers = map.data.markers
+  assert.equal(markers.length, 1)
+  definition.observers.centerRevision.call(map)
+  definition.observers.centerRevision.call(map)
+  assert.equal(map.data.markers, markers)
+  assert.deepEqual(centers, Array(2).fill({ latitude: placeA.latitude, longitude: placeA.longitude }))
+  definition.lifetimes.detached.call(map)
+  definition.observers.centerRevision.call(map)
+  assert.equal(centers.length, 2)
 })
 
 for (const hidden of [true, false]) {

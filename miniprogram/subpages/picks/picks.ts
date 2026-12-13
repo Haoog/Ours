@@ -1,8 +1,9 @@
 import { getAppInstance } from '../../app'
 import { prepareCollectionTagDraft, prepareWishFulfillDraft } from '../../services/moments-list-state'
 import { captureCoupleWriteSession, getVerifiedReadySession, syncSession } from '../../services/session'
-import { getThemeStyle, isDarkTheme, syncTheme } from '../../services/theme'
+import { getThemeStyle, syncTheme } from '../../services/theme'
 import type { MomentLocation, PickCategory, PickItem, PickListResponse } from '../../services/types'
+import { readPartnerNoteHints } from '../../utils/partner-note-hints'
 import { resolveCloudUrl } from '../../utils/cloud-url-cache'
 import { lightHaptic, mediumHaptic } from '../../utils/haptics'
 import {
@@ -17,9 +18,11 @@ import {
 } from '../../utils/picked-ticket'
 type Ticket = PickFields & { id: string; mode: Mode; photoUrl: string; wishId: string; day: string; pickedAt: number }
 function tickets(): Record<string, Ticket> {
-  const raw = wx.getStorageSync(ticketKey)
-  const value = typeof raw === 'string' && raw ? JSON.parse(raw) : raw
-  return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {}
+  try {
+    const raw = wx.getStorageSync(ticketKey)
+    const value = typeof raw === 'string' && raw.trim() ? JSON.parse(raw) : raw
+    return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {}
+  } catch { return {} }
 }
 
 type Mode = PickCategory | 'wishes'
@@ -77,11 +80,11 @@ function toast(title: string): void {
 
 Page({
   data: {
-    themeStyle: getThemeStyle(), dark: isDarkTheme(), modes, mode: modes[0], pool: [] as PoolEntry[],
+    themeStyle: getThemeStyle(), modes, mode: modes[0], pool: [] as PoolEntry[],
     loading: true, ready: false, single: false, drawable: false, error: '', editing: false, editId: '', form: blank, canSave: false,
     busy: false, picking: false, drawing: false, rolling: null as PoolEntry | null, result: null as (PoolEntry & { serial: string }) | null, navigating: false,
     ticket: null as Ticket | null, sensorUnavailable: false, restored: false,
-    photoStates: {} as Record<string, PhotoState>,
+    photoStates: {} as Record<string, PhotoState>, formPhotoFailed: false, tasteHints: [] as string[],
   },
   owner: null as Owner | null,
   pickModel: null as PickListResponse | null,
@@ -100,7 +103,7 @@ Page({
   syncTicket(ticket: Ticket | null | undefined, mode: Mode, item: PickFields & { id: string; photoUrl?: string; label?: string }) {
     const owner = this.owner
     if (!owner?.getCurrent() || !ticket || ticket.mode !== mode || ticket.id !== item.id) return
-    const next = { ...ticket, ...pickFields(item), title: item.title.trim() || item.address.trim() || item.label || '照片签', photoUrl: item.photoUrl || '' }
+    const next = { ...ticket, ...pickFields(item), title: item.title.trim() || item.address.trim() || item.label || '照片签', photoUrl: item.photoUrl ?? (item.photoFileId === ticket.photoFileId ? ticket.photoUrl : '') }
     if (syncTodayPickedTicket(owner.coupleId, todayKey(), next)) this.setData({ ticket: next })
   },
   invitePartner() {
@@ -135,14 +138,14 @@ Page({
     this.visible = true
     this.startShakeSensor()
     syncTheme(this)
-    const dark = isDarkTheme()
-    if (dark !== this.data.dark) this.setData({ dark })
     if (this.data.loading || !this.owner?.getCurrent() || (!this.data.busy && !this.data.editing && !this.data.result &&
         (this.data.ticket || this.data.mode.id === 'wishes' || !this.pickModel))) return this.refresh()
     this.setData({ drawable: this.canDraw() })
+    this.refreshTasteHints()
   },
   onHide() {
     this.visible = false
+    this.clearTasteHints()
     this.stopShakeSensor()
     if (this.data.loading) this.readRevision++
     this.previewRequest = null
@@ -157,6 +160,30 @@ Page({
     this.discardPendingPhoto()
     this.clearDrafts()
     this.owner = null
+  },
+  tasteRequest: null as symbol | null,
+  clearTasteHints() {
+    this.tasteRequest = null
+    if (this.data.tasteHints.length) this.setData({ tasteHints: [] })
+  },
+  refreshTasteHints() {
+    this.clearTasteHints()
+    const owner = this.owner
+    if (!this.visible || this.data.mode.id !== 'food' || !owner?.getCurrent()) return
+    const request = Symbol()
+    this.tasteRequest = request
+    const isCurrent = () => this.visible && this.tasteRequest === request && this.owner === owner &&
+      !!owner.getCurrent() && this.data.mode.id === 'food'
+    void readPartnerNoteHints('taste', isCurrent).then(tasteHints => {
+      if (tasteHints.length && isCurrent()) this.setData({ tasteHints })
+    })
+  },
+  openTasteNotes() {
+    if (!this.visible || this.data.navigating || this.data.mode.id !== 'food' || !this.data.tasteHints.length || !this.owner?.getCurrent()) return
+    this.setData({ navigating: true })
+    const unlock = () => { if (!this.unloaded) this.setData({ navigating: false }) }
+    try { wx.navigateTo({ url: '/subpages/lover-notes/lover-notes', fail: unlock, complete: unlock }) }
+    catch { unlock() }
   },
   onBack() {
     wx.navigateBack({ fail: () => wx.switchTab({ url: '/pages/home/home' }) })
@@ -174,6 +201,7 @@ Page({
     const revision = ++this.readRevision
     let mode = this.data.mode.id
     this.stopDraw()
+    this.clearTasteHints()
     this.poolSource = null
     this.setData({ loading: true, drawable: false, single: false, error: '' })
     try {
@@ -226,6 +254,7 @@ Page({
         this.applyPicks(model)
       }
       this.poolSource = { owner, mode, revision }
+      this.refreshTasteHints()
       const previous = this.data.result
       const latest = previous && this.data.pool.find(row => row.id === previous.id)
       this.setData({ ready: true, result: previous && latest ? { ...latest, serial: previous.serial, pickedCount: Math.max(previous.pickedCount, latest.pickedCount) } : null })
@@ -280,6 +309,7 @@ Page({
     const mode = modes.find(item => item.id === event.currentTarget.dataset.id)
     if (!mode || mode.id === this.data.mode.id || this.data.busy || this.data.navigating || this.data.editing) return
     this.stopDraw()
+    this.clearTasteHints()
     this.showTicket = false
     this.explicitMode = true
     this.poolSource = null
@@ -289,6 +319,7 @@ Page({
       this.setData({ loading: false, error: '', result: null })
       this.applyPicks(this.pickModel, mode)
       this.poolSource = { owner: this.owner, mode: mode.id, revision }
+      this.refreshTasteHints()
       this.setData({ drawable: this.canDraw() })
       return
     }
@@ -575,8 +606,13 @@ Page({
   closeEditor() {
     if (!this.data.busy && !this.data.picking) this.resetEditor()
   },
+  onFormPhotoError(event: WechatMiniprogram.BaseEvent) {
+    if (this.visible && this.data.editing && event.currentTarget.dataset.url === this.data.form.photoUrl) {
+      this.setData({ formPhotoFailed: true })
+    }
+  },
   setForm(form: Form) {
-    this.setData({ form, canSave: hasPickContent(form.title, form.address, form.localPhoto || form.photoFileId) })
+    this.setData({ form, formPhotoFailed: this.data.form.photoUrl === form.photoUrl && this.data.formPhotoFailed, canSave: hasPickContent(form.title, form.address, form.localPhoto || form.photoFileId) })
   },
   editText(event: WechatMiniprogram.Input) {
     if (!this.data.editing || this.data.busy) return

@@ -135,7 +135,7 @@
             <text class="recent-capsule__days">{{item.capsuleDaysLeft === 0 ? '已到拆封日' : item.capsuleDaysLeft ? '还有 ' + item.capsuleDaysLeft + ' 天拆封' : '封存中'}}</text>
           </view>
           <block wx:else>
-          <view wx:if="{{item.cover || item.coverState || item.hasVideo}}" class="recent-card__media {{recent.length > 1 && (item.photoAlbum || item.photoBadge) && !item.hasVoice && item.coverState !== 'error' ? 'pan' : ''}} {{item.aspectClass && !item.coverState ? 'recent-card__media--' + item.aspectClass : ''}}" data-id="{{item.id}}" data-token="{{item.coverToken}}" catchtap="onTapRecentMedia" aria-label="{{item.hasVideo ? '打开视频回忆' : '查看回忆媒体'}}">
+          <view wx:if="{{item.cover || item.coverState || item.hasVideo}}" class="recent-card__media {{recent.length > 1 && (item.photoAlbum || item.photoBadge) && !item.hasVoice && item.coverState !== 'error' ? 'pan' : ''}} {{item.aspectClass && !item.coverState ? 'recent-card__media--' + item.aspectClass : ''}}" data-id="{{item.id}}" data-token="{{item.coverToken}}" catchtap="onTapRecentMedia" aria-label="{{item.hasVideo ? '打开视频回忆' : '查看回忆详情'}}">
             <block wx:if="{{item.cover}}">
               <image wx:for="{{[item.coverToken]}}" wx:for-item="coverToken" wx:key="*this" class="recent-card__image {{item.coverState === 'loading' ? 'recent-card__image--loading' : ''}}" src="{{item.cover}}" mode="{{recent.length === 1 && !item.coverState && item.aspectClass === 'portrait' ? 'aspectFit' : 'aspectFill'}}" webp="{{true}}" lazy-load="{{true}}" aria-hidden="{{true}}" data-token="{{coverToken}}" bindload="onRecentCoverLoad" binderror="onRecentCoverError"></image>
             </block>
@@ -149,7 +149,7 @@
               aria-label="{{(recentPhoto.id === item.id && recentPhoto.coverToken === item.coverToken && recentPhoto.phase === 'opening' ? '正在打开照片' : recentPhoto.id === item.id && recentPhoto.coverToken === item.coverToken ? '重试看照片' : '打开照片') + '，' + item.dateLabel + '，' + item.authorLabel + '，第 ' + (index + 1) + ' 条'}}"
               disabled="{{navigating || recentPhoto.phase === 'opening'}}" hover-class="none"
               data-id="{{item.id}}" data-token="{{item.coverToken}}" data-revision="{{recentPhotoRevision}}" catchtap="onTapRecentPhoto">
-              <view wx:if="{{item.photoBadge || item.hasVideo}}" class="recent-card__media-badge" aria-hidden="{{true}}"><ui-icon wx:if="{{item.hasVideo}}" name="photo" size="24" color="text" /><text wx:if="{{item.photoBadge}}">{{item.photoBadge}}</text></view>
+              <view class="recent-card__media-badge" aria-hidden="{{true}}"><ui-icon name="photo" size="24" color="text" /><text wx:if="{{item.photoBadge}}">{{item.photoBadge}}</text></view>
             </button>
           </view>
           <view class="recent-card__body recent-card__open" data-id="{{item.id}}" data-token="{{item.entryToken}}" catchtap="onTapMoment"

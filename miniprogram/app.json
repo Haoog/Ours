@@ -114,16 +114,16 @@
   ],
   "preloadRule": {
     "pages/home/home": {
-      "network": "all",
+      "network": "wifi",
       "packages": ["moment-detail", "compose"]
     },
     "pages/moments/moments": {
-      "network": "all",
-      "packages": ["moment-detail", "compose", "curated", "map", "zine"]
+      "network": "wifi",
+      "packages": ["moment-detail", "compose", "map"]
     },
     "pages/profile/profile": {
-      "network": "all",
-      "packages": ["anniversaries", "map", "bind", "wishes", "lover-notes", "picks", "zine", "curated"]
+      "network": "wifi",
+      "packages": ["anniversaries", "curated"]
     }
   }
 }

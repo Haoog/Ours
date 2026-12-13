@@ -121,7 +121,8 @@ function mountDetail({ moments, navigateBack, getAnniversaryScope, eventChannel,
       momentDisplayAt: moment => moment.createdAt, isBackdatedMoment: () => false },
     '../../utils/tags': { tagLabel: () => '' },
     '../../services/moments-list-state': { markMomentsListStale() {}, followMomentEdits: () => () => {} },
-    '../../utils/haptics': { lightHaptic() {} },
+    '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
   }
   const back = async () => {
@@ -222,7 +223,8 @@ async function verify(initialRows) {
     '../../services/page-boot': { ensureCloudReady: async () => bootReady },
     '../../services/date': { todayKey: () => '2026-11-20' },
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
-    '../../utils/haptics': { lightHaptic() {} },
+    '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
   }
   vm.runInNewContext(source, {
@@ -541,7 +543,8 @@ async function verifyDayMemories() {
     '../../services/page-boot': { ensureCloudReady: async () => true },
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
     '../../services/date': { todayKey: () => today },
-    '../../utils/haptics': { lightHaptic() {} },
+    '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
   }
   vm.runInNewContext(source, {
@@ -1474,6 +1477,7 @@ async function verifyBackdatedRecapToAnniversary(round459 = false) {
       require: id => {
         const key = path.relative(mini, path.resolve(path.dirname(filename), id))
         if (key === 'utils/curated-sheet') return loadCuratedSheet(wx)
+        if (key === 'utils/partner-note-hints') return { readPartnerNoteHints: async () => [] }
         return modules[key] ?? {}
       },
       setTimeout(callback, delay) {
@@ -1851,7 +1855,8 @@ async function verifyDayMemoryNavigation(round) {
       '../../services/page-boot': { ensureCloudReady: async () => true },
       '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
       '../../services/date': { todayKey: () => '2026-02-28' },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     }
     vm.runInNewContext(source, {
@@ -2096,7 +2101,8 @@ async function verifyAnniversaryHistory(round = 169, legacy = false) {
       '../../services/page-boot': { ensureCloudReady: async () => true },
       '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
       '../../services/date': { todayKey: () => today },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     }
     vm.runInNewContext(source, { exports: {}, Page: value => { page = value }, require: id => modules[id],
@@ -2872,7 +2878,8 @@ async function verifyMemoryDetailReturn(round = 171, baseline = false) {
       '../../services/page-boot': { ensureCloudReady: async () => true },
       '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
       '../../services/date': { todayKey: () => today },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     }
     for (const name of new Set([eventName, 'anniversaryMemoryContext'])) {
@@ -3681,7 +3688,8 @@ function verifyAnniversaryBrowseGroups() {
     exports: {}, Page: options => { page = options },
     require: id => ({
       '../../services/store': { isAnniversaryDate: date => /^\d{4}-\d{2}-\d{2}$/.test(date) },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '' },
     })[id] ?? {},
   })
@@ -3723,7 +3731,8 @@ function verifyAnniversaryGroupJumps() {
         isAnniversaryDate: date => /^\d{4}-\d{2}-\d{2}$/.test(date),
         getAnniversaryScope: () => scope,
       },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '' },
     })[id] ?? {},
     wx: { pageScrollTo: options => scrolls.push(options) },
@@ -3836,7 +3845,8 @@ async function verifyAnniversaryGroupReturn(baseline = false) {
       '../../services/page-boot': { ensureCloudReady: async () => true },
       '../../services/date': { todayKey: () => day },
       '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     })[id] ?? {},
     wx: { pageScrollTo({ selector, duration }) {
@@ -3967,7 +3977,8 @@ async function verifyAnniversaryNameLookup(round = 0) {
       } },
       '../../services/date': { todayKey: () => today },
       '../../services/session': { captureCoupleWriteSession: () => ({ coupleId: 'synthetic-couple', getCurrent: () => true }) },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '' },
     })[id] ?? {},
     wx: { pageScrollTo: options => scrolls.push({ ...options }) },
@@ -4470,7 +4481,8 @@ async function verifyNameMatchHistory() {
       } },
       '../../services/date': { todayKey: today },
       '../../services/session': { captureCoupleWriteSession: () => ({ ...session, getCurrent: () => session }) },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '' },
     })[id] ?? {},
     wx: { pageScrollTo: options => scrolls.push({ ...options }) },
@@ -4582,7 +4594,8 @@ function verifyUpcomingWeekSummary() {
     exports: {}, Page: options => { page = options },
     require: id => ({
       '../../services/store': { isAnniversaryDate: date => /^\d{4}-\d{2}-\d{2}$/.test(date) },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '' },
     })[id] ?? {},
   })
@@ -4669,7 +4682,8 @@ async function verifyAnniversaryOccurrenceDates() {
       '../../services/page-boot': { ensureCloudReady: async () => true },
       '../../services/date': { todayKey: () => today },
       '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     })[id] ?? {},
   })
@@ -4896,7 +4910,8 @@ async function verifyOccurrenceHistory() {
       '../../services/page-boot': { ensureCloudReady: async () => true },
       '../../services/date': { todayKey: () => today },
       '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     })[id] ?? {},
   })
@@ -5092,7 +5107,8 @@ async function verifyAnniversaryEntryFocus(onlyRefreshRetry = false) {
         '../../services/page-boot': { ensureCloudReady: async () => true },
         '../../services/date': { todayKey: () => state.day },
         '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
-        '../../utils/haptics': { lightHaptic() {} },
+        '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
       })[id] ?? {},
       wx: { pageScrollTo: options => scrolls.push({ ...options }), stopPullDownRefresh() {} },
@@ -5341,7 +5357,8 @@ async function verifyUpcomingAnniversaryHistory() {
       '../../services/cloud-api': api, '../../services/date': { todayKey: () => businessDay },
       '../../services/page-boot': { ensureCloudReady: async () => true },
       '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     })[id], setTimeout: () => 1, clearTimeout() {}, wx: { navigateTo(options) {
       navigation.push(options.url)
@@ -5385,7 +5402,7 @@ async function verifyUpcomingAnniversaryHistory() {
   }
 }
 
-function verifyRomanticMilestone() {
+async function verifyRomanticMilestone() {
   const datePath = path.join(__dirname, '../miniprogram/services/date.ts')
   const dateModule = { exports: {} }
   const dateSource = ts.transpileModule(fs.readFileSync(datePath, 'utf8'), {
@@ -5399,6 +5416,16 @@ function verifyRomanticMilestone() {
   const toasts = []
   let page
   let writes = 0
+  let lazyError, timerId = 0, resumeGift
+  const timers = new Map(), loading = []
+  const wx = { showToast: toast => toasts.push(toast.title),
+    onLazyLoadError: callback => { lazyError = callback }, offLazyLoadError: () => { lazyError = undefined },
+    showLoading: () => loading.push('show'), hideLoading: () => loading.push('hide'),
+  }
+  const sheet = loadCuratedSheet(wx, {
+    setTimeout(callback, delay) { timers.set(++timerId, { callback, delay }); return timerId },
+    clearTimeout: key => timers.delete(key),
+  })
   const unexpectedWrite = () => { writes++; throw new Error('预填不应写入数据') }
   const modules = {
     '../../services/store': {
@@ -5409,11 +5436,13 @@ function verifyRomanticMilestone() {
     '../../services/date': { daysBetween, todayKey: () => todayKey(now) },
     '../../services/theme': { getThemeStyle: () => '' },
     '../../services/session': { captureCoupleWriteSession: () => ({ getCurrent: () => ({}) }) },
-    '../../utils/haptics': { lightHaptic() {} },
+    '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet({}),
+    '../../utils/partner-note-hints': { readPartnerNoteHints: () => new Promise(resolve => { resumeGift = resolve }) },
   }
+  modules['../../utils/curated-sheet'] = sheet
   const context = vm.createContext({
     exports: {}, require: id => modules[id] ?? {}, Page: value => { page = value },
-    wx: { showToast: toast => toasts.push(toast.title), setStorageSync: unexpectedWrite },
+    wx: { ...wx, setStorageSync: unexpectedWrite },
   })
   vm.runInContext(source, context, { filename: `${pagePath}.ts` })
   Object.assign(page, { scope, setData(patch) { Object.assign(this.data, patch) } })
@@ -5443,6 +5472,9 @@ function verifyRomanticMilestone() {
   assert.equal(label(), '今天是在一起第 100 天 ✦')
   const record = { id: 'already', title: '同一天已有活动', date: '2026-04-10', yearly: true }
   page.renderList([record])
+  assert.equal(byClass(view(), 'romantic-milestone__saved'), undefined, '同日其他事项不能冒充里程碑')
+  assert.ok(button(view(), '收入纪念日'))
+  page.renderList([{ ...record, title: '携手满 100 天' }])
   assert.equal(text(byClass(view(), 'romantic-milestone__saved')), '已收入纪念日 ✓')
   assert.equal(button(view(), '收入纪念日'), undefined)
   page.onAddRomanticMilestone({ currentTarget: { dataset: { date: record.date } } })
@@ -5460,13 +5492,48 @@ function verifyRomanticMilestone() {
   assert.equal(button(view(), '保存').attr.bindtap, 'onSubmitAdd')
   page.onCloseMilestoneDrawer()
   assert.equal(page.data.showAdd, false)
-  assert.equal(page.data.titleDraft, '在一起第 100 天')
+  assert.deepEqual([page.data.titleDraft, page.data.dateDraft, page.data.addDateFixed, page.data.yearlyDraft], ['', '', false, true])
+  tap(page, button(view(), '收入纪念日'))
+  page.data.titleDraft = '手改后的纪念日'
+  page.onCloseMilestoneDrawer()
+  assert.equal(page.data.titleDraft, '手改后的纪念日')
+  page.onToggleAdd()
+  tap(page, button(view(), '舍弃草稿'))
+  assert.deepEqual([page.data.titleDraft, page.data.dateDraft, page.data.addDateFixed, page.data.yearlyDraft], ['', '', false, true])
   page.data.titleDraft = '保留现有草稿'
   tap(page, button(view(), '收入纪念日'))
   assert.equal(page.data.titleDraft, '保留现有草稿')
   assert.equal(page.data.showAdd, false)
   assert.deepEqual(toasts, ['先完成当前的纪念日草稿'])
   assert.equal(writes, 0)
+
+  const cardConfig = JSON.parse(fs.readFileSync(path.join(__dirname, '../miniprogram/subpages/anniversaries/anniversaries.json'), 'utf8'))
+  assert.equal(cardConfig.componentPlaceholder['postcard-sheet'], 'view')
+  const cardButtons = () => nodes(view()).filter(node => node.attr?.bindtap === 'openAnniversaryCard')
+  tap(page, cardButtons()[0])
+  const first = page.data.anniversaryCardAttempt
+  assert.equal(page.data.anniversaryCard.title, '在一起第 100 天')
+  lazyError({ type: 'subpackage', subpackage: ['curated'] })
+  assert.equal(page.data.anniversaryCard, null)
+  tap(page, cardButtons()[0])
+  const second = page.data.anniversaryCardAttempt
+  page.onAnniversaryCardReady({ detail: { attempt: first } })
+  for (const delay of [250, 8000]) [...timers.values()].find(timer => timer.delay === delay).callback()
+  assert.ok(second > first)
+  assert.deepEqual(loading, ['show', 'hide'])
+  assert.equal(page.data.anniversaryCard, null)
+  page.renderList([{ ...record, date: '2026-04-24', yearly: false }])
+  resumeGift(['戒圈 11 号'])
+  await Promise.resolve()
+  assert.match(text(view()), /关于 TA 的小抄.*戒圈 11 号/)
+  tap(page, cardButtons().find(node => node.attr['data-id'] === record.id))
+  const third = page.data.anniversaryCardAttempt
+  assert.equal(page.data.anniversaryCard.date, '2026-04-24')
+  page.onAnniversaryCardReady({ detail: { attempt: third } })
+  assert.equal(timers.size, 0)
+  page.closeAnniversaryCard()
+  page.renderList([{ ...record, date: '2026-04-25', yearly: false }])
+  assert.deepEqual(Array.from(page.data.giftHints), [])
 
   now = new Date('2026-04-10T16:00:00Z')
   page.renderList([])
@@ -5479,7 +5546,7 @@ function verifyRomanticMilestone() {
 }
 
 async function main() {
-  verifyRomanticMilestone()
+  await verifyRomanticMilestone()
   await verifyUpcomingAnniversaryHistory()
   await verifyAnniversaryEntryFocus()
   verifyAnniversaryBrowseGroups()

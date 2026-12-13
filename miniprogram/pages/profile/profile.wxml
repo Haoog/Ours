@@ -126,14 +126,7 @@
           </view>
         </block>
       </view>
-      <view class="hero__top">
-      <text class="hero__title serif">我们的时光</text>
-      <view wx:if="{{profileConfirmation !== 'confirmed' || !bound}}" class="hero__status" aria-role="status">
-        <text>{{profileConfirmation === 'checking' ? '正在连线…' : profileConfirmation === 'cached' ? '离线浏览中' : '等待 TA 加入'}}</text>
-      </view>
-    </view>
-
-    <view class="hero__authors">
+      <view class="hero__authors">
         <view class="profile-loading__author skeleton-shimmer"/>
         <view class="profile-loading__author skeleton-shimmer"/>
       </view>
@@ -148,6 +141,12 @@
     bindtap="onRetryProfile">{{hasProfile && profileConfirmation === 'checking' ? '正在刷新资料…' : profileError}}</button>
 
   <view class="quick-card-row">
+    <button hover-class="u-press" class="quick-card quick-card--curated card-soft profile-action" aria-label="一起编的合辑，重温我们选进合辑的回忆" bindtap="onTapCurated">
+      <view class="quick-card__icon" aria-hidden="{{true}}"><ui-icon name="album" color="accent" size="36" /></view>
+      <text class="quick-card__title">一起编的合辑</text>
+      <ui-icon class="quick-card__arrow" name="chevron-right" color="muted" size="28" aria-hidden="{{true}}" />
+      <text class="quick-card__subtitle">重温我们选进合辑的回忆</text>
+    </button>
     <button hover-class="u-press" class="quick-card quick-card--anniversary card-soft profile-action" aria-label="纪念日，重要日子与倒计时" bindtap="onTapAnniversaries">
       <view class="quick-card__icon" aria-hidden="{{true}}"><ui-icon name="calendar" color="accent" size="36" /></view>
       <text class="quick-card__title">纪念日</text>
@@ -195,7 +194,7 @@
       </view>
       <image wx:if="{{cover}}" src="{{cover.src}}" mode="aspectFill" aria-hidden="{{true}}" data-token="{{cover.token}}" binderror="onCoverImage"/>
       <text wx:else class="settings-value">去设置</text>
-      <text aria-hidden="{{true}}">›</text>
+      <ui-icon name="chevron-right" color="muted" size="28" aria-hidden="{{true}}" />
     </button>
     <view class="theme-setting__head">
       <text class="settings-heading serif">纸面主题</text>
@@ -230,7 +229,7 @@
     <button hover-class="u-press" class="settings-row profile-action" aria-label="备份回忆" bindtap="onTapBackup">
       <view class="settings-copy">
         <text class="settings-title">备份回忆</text>
-        <text class="settings-hint">把照片、声音和日记存回本机</text>
+        <text class="settings-hint">{{backupHint}}</text>
       </view>
       <ui-icon name="chevron-right" color="muted" size="28" aria-hidden="{{true}}" />
     </button>

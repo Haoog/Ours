@@ -44,7 +44,7 @@ function mount() {
   const records = { couples: { space: couple }, moments: {}, anniversaries: {}, moment_comments: {}, moment_likes: {}, rants: {} }
   const signed = [], deleted = [], moderated = [], queries = [], probes = [], gateWrites = [], docReads = []
   const failedSigning = new Set(), headFailures = new Set(), fileSizes = new Map(), failedAggregations = new Set()
-  let beforePickUpdate, beforeQuery
+  let beforePickUpdate, beforeQuery, beforeModeration
   let transactions = 0
   let clock = now
   class FixtureDate extends Date {
@@ -215,6 +215,7 @@ function mount() {
     init() {}, database: () => db, getWXContext: () => ({ OPENID: openid, ENV: 'test' }),
     openapi: { security: { async msgSecCheck({ content }) {
       moderated.push(content)
+      if (beforeModeration) await beforeModeration()
       return { result: { suggest: content === 'blocked' ? 'risky' : 'review' } }
     } } },
     async getTempFileURL({ fileList }) {
@@ -253,6 +254,7 @@ function mount() {
   return { couple, records, signed, deleted, moderated, failedSigning, failedAggregations, queries, gateWrites,
     moment, raw, fileSizes, headFailures, probes, docReads, transactions: () => transactions,
     beforeQuery(hook) { beforeQuery = hook },
+    beforeModeration(hook) { beforeModeration = hook },
     beforePickUpdate(hook) { beforePickUpdate = hook }, writes: () => writes,
     setClock(value) { clock = Date.parse(value) },
     async call(...args) {
@@ -279,16 +281,24 @@ function mountAdmin(couple, rows = {}) {
       const bucket = Object.hasOwn(records, name) ? records[name] : (records[name] = {})
       return {
         where(filter) {
-          let offset = 0, size = Infinity
+          let offset = 0, size = Infinity, ordered = false
           return {
             field() { return this },
+            orderBy(key, direction) {
+              assert.deepEqual([key, direction], ['_id', 'asc'])
+              ordered = true
+              return this
+            },
             skip(value) { offset = value; return this },
             limit(value) { size = value; return this },
             async get() {
               scans.push(name)
               if (bucket === null) throw new Error('DATABASE_COLLECTION_NOT_EXIST')
-              return { data: structuredClone(Object.values(bucket).filter(row =>
-                Object.entries(filter).every(([key, value]) => row[key] === value)).slice(offset, offset + size)) }
+              assert.equal(ordered, true, 'filtered admin pagination must order rows before skipping')
+              const matches = Object.entries(bucket).filter(([, row]) =>
+                Object.entries(filter).every(([key, value]) => row[key] === value))
+              matches.sort(([a], [b]) => a.localeCompare(b))
+              return { data: structuredClone(matches.slice(offset, offset + size).map(([, row]) => row)) }
             },
           }
         },
@@ -433,7 +443,7 @@ test('纯文字签筒与共享票据并行，只有实际照片变更申请排�
   assert.equal(drawn.item.pickedCount, 1)
 })
 
-test('单文档写操作用一次事务检查成员和备份，过期门禁不阻塞写入', async () => {
+test('单文档写操作检查成员和备份，提前拒绝审核，过期门禁不阻塞写入', async () => {
   const run = mount()
   const { couple } = run
   couple.picks = [{ id: 'pick', pickedCount: 0 }]
@@ -452,20 +462,26 @@ test('单文档写操作用一次事务检查成员和备份，过期门禁不�
     ['recordPickDraw', { pickId: 'pick' }],
   ]
   const snapshot = structuredClone(couple)
+  const reviewedActions = new Set(['addWish', 'updateWish', 'addLoverNote', 'editCuratedBook'])
   for (const [action, payload] of actions) {
     const previous = run.transactions()
+    const readsBefore = run.docReads.length
     const result = await run.raw(action, payload)
     assert.equal(result.ok, false)
     assert.match(result.error, /正在备份/)
     assert.equal(result.resultUncertain, undefined)
-    assert.equal(run.transactions() - previous, 1)
+    const preflight = reviewedActions.has(action)
+    assert.equal(run.transactions() - previous, preflight ? 0 : 1, action)
     await run.reject(action, payload, /无权访问/, 'outsider')
+    const reads = run.docReads.slice(readsBefore)
+    assert.equal(reads.length, 2)
+    assert.ok(reads.every(read => read.name === 'couples' && (preflight
+      ? read.fields && !Object.hasOwn(read.fields, 'spaceGate') : read.fields === undefined)))
   }
   assert.deepEqual(couple, snapshot)
   assert.equal(run.writes(), 0)
   assert.deepEqual(run.moderated, [])
   assert.equal(run.docReads.length, actions.length * 2)
-  assert.ok(run.docReads.every(read => read.name === 'couples' && read.fields === undefined))
 
   couple.spaceGate.backup.expiresAt = now
   const previous = run.transactions()
@@ -473,6 +489,25 @@ test('单文档写操作用一次事务检查成员和备份，过期门禁不�
   assert.equal(draw.item.pickedCount, 1)
   assert.equal(run.transactions() - previous, 1)
   assert.deepEqual(run.gateWrites, [])
+})
+
+test('内容审核开始后空间进入备份，各写入在事务内重新确认门闩', async () => {
+  const cases = [
+    ['addWish', { title: '散步', wishId: 'walk', category: 'travel' }],
+    ['addLoverNote', note],
+    ['editCuratedBook', { bookId: 'book', op: 'create', title: '散步' }],
+  ]
+  for (const [action, payload] of cases) {
+    const run = mount()
+    run.beforeModeration(() => {
+      assert.equal(run.transactions(), 0, action)
+      run.couple.spaceGate = { backup: { token: 'backup', expiresAt: now + 1000 } }
+    })
+    await run.reject(action, payload, /正在备份/)
+    assert.equal(run.transactions(), 1, action)
+    assert.equal(run.writes(), 0)
+    assert.ok(run.moderated.length)
+  }
 })
 
 test('纯签筒照片免读胶囊，混合列表仍拦截锁定的动态照片', async () => {
@@ -813,6 +848,22 @@ test('年度特刊跨页覆盖、多月分布及有互动时优先选高光', as
   assert.ok(interactionQueries().every(query => query.aggregate))
   run.failedAggregations.clear()
   assert.deepEqual((await run.call('getAnnualZine', { year: 2026 })).highlightMoments, warm.highlightMoments)
+})
+
+test('年度特刊年份保留有效纪念日及有记录的早年，忽略生日原始年份', async () => {
+  const run = mount()
+  run.couple.startDate = '2020-02-01'
+  run.records.anniversaries.birthday = { _id: 'birthday', coupleId: 'space', date: '2000-08-15', yearly: true }
+  run.records.anniversaries.since = { _id: 'since', coupleId: 'space', date: '2020-01-02', yearly: false }
+  run.records.anniversaries.invalid = { _id: 'invalid', coupleId: 'space', date: '2024-02-31' }
+  run.moment('old', { momentDate: '2018-03-01' })
+  run.couple.wishes = [{ fulfilled: true, fulfilledDate: '2019-03-01' }, { fulfilled: false, fulfilledDate: '2001-03-01' }]
+  const result = await run.call('getAnnualZine')
+  assert.deepEqual(result.availableYears, [2026, 2020, 2019, 2018])
+  assert.equal(result.summary.anniversaryCount, 1, 'birthday still recurs in the selected year')
+  delete run.couple.startDate
+  const legacy = await run.call('getAnnualZine')
+  assert.deepEqual(legacy.availableYears, [2026, 2020, 2019, 2018, 2000])
 })
 
 test('年度特刊排除未来年份并纳入仅有拆封的历史年', async () => {

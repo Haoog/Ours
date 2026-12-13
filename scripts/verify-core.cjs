@@ -2,6 +2,7 @@ const assert = require('node:assert/strict')
 const crypto = require('node:crypto')
 const { createHash } = crypto
 const { EventEmitter } = require('node:events')
+const { AsyncLocalStorage } = require('node:async_hooks')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -74,6 +75,7 @@ async function verifyServer(securityOnly = false, fixtureOnly = false) {
   let measureHook = null
   let syntheticFileBytes = 100
   let transactionTail = Promise.resolve()
+  const transactionScope = new AsyncLocalStorage()
   let failMomentRead = false
   let documentReads, beforeDocumentRead
   const snapshotContents = new Map()
@@ -208,12 +210,14 @@ async function verifyServer(securityOnly = false, fixtureOnly = false) {
           return { _id: id }
         },
       }) }
-      try { return await run(transaction) } catch (error) { documents = before; throw error } finally { unlock() }
+      try { return await transactionScope.run(true, () => run(transaction)) }
+      catch (error) { documents = before; throw error } finally { unlock() }
     },
   }
   const reviewRequests = []
   const sdk = {
     openapi: { security: { async msgSecCheck(request) {
+      assert.equal(transactionScope.getStore(), undefined, 'external text moderation must run outside the calling transaction')
       reviewRequests.push(request)
       return { result: { suggest: 'review' } }
     } } },
@@ -251,7 +255,8 @@ async function verifyServer(securityOnly = false, fixtureOnly = false) {
       zipBackupPart: (...args) => zipHook(...args),
     } : id === './curated' ? require('../cloudfunctions/ours/curated')
       : id === './picks' ? require('../cloudfunctions/ours/picks')
-      : id === './wishes' ? require('../cloudfunctions/ours/wishes') : require(id),
+      : id === './wishes' ? require('../cloudfunctions/ours/wishes')
+      : id === './lover-notes' ? require('../cloudfunctions/ours/lover-notes') : require(id),
     readRecords: name => Object.values(documents[name] || {}).map(clone),
     onMeasure: async () => { if (measureHook) await measureHook() },
     getSyntheticFileBytes: () => syntheticFileBytes,
@@ -993,7 +998,7 @@ async function verifyServer(securityOnly = false, fixtureOnly = false) {
         [['couples', coupleId], ['moments', 'detail'], ['couples', coupleId]])
       assert.deepEqual(clone(documentReads[2].fields), { timelineVersion: true })
       assert.deepEqual(Object.keys(documentReads[0].fields).sort(), ['anniversaryEditReceipts', 'backupCaptures',
-        'backupJobs', 'curatedBooks', 'loverNoteVersion', 'loverNotes', 'mapContentEdits', 'mediaCleanup',
+        'backupJobs', 'curatedBooks', 'loverNoteReceipts', 'loverNoteVersion', 'loverNotes', 'mapContentEdits', 'mediaCleanup',
         'pickVersion', 'picks', 'spaceGate', 'wishVersion', 'wishes'])
       assert.ok(Object.values(documentReads[0].fields).every(value => value === false))
       assert.equal(momentQueries, 2)
@@ -1581,6 +1586,48 @@ async function verifyServer(securityOnly = false, fixtureOnly = false) {
   }
   console.log('PASS: legacy media deletion rebuilds remaining usage, rolls back with cleanup registration, and safely retries')
 
+  const rantSpace = 'legacy-rant-delete'
+  const badRantFile = `cloud://test.bucket/moments/${rantSpace}/rants/missing.jpg`
+  const sharedRantFile = `cloud://test.bucket/moments/${rantSpace}/images/shared.jpg`
+  documents.couples[rantSpace] = { _id: rantSpace, memberA: { openid: 'a' }, usageVersion: 4,
+    usage: { momentCount: 1, mediaItems: 3, storageBytes: 900 } }
+  documents.moments[rantSpace] = { _id: rantSpace, coupleId: rantSpace, kind: 'post', images: [sharedRantFile] }
+  documents.rants[rantSpace] = { _id: rantSpace, coupleId: rantSpace, images: [badRantFile, sharedRantFile] }
+  unreadableFiles.add(badRantFile)
+  failFiles = true
+  const rantDeletion = await invoke('deleteRant', { coupleId: rantSpace, rantId: rantSpace })
+  failFiles = false
+  assert.equal(rantDeletion.ok, true, rantDeletion.error)
+  assert.equal(documents.rants[rantSpace], undefined)
+  assert.deepEqual(documents.couples[rantSpace].usage, { momentCount: 1, mediaItems: 1, storageBytes: 300 })
+  const [rantCleanup] = Object.values(documents.couples[rantSpace].mediaCleanup)
+  assert.deepEqual(rantCleanup.fileIDs, [badRantFile, sharedRantFile])
+  rantCleanup.readyAt = 0
+  assert.equal((await invoke('deleteRant', { coupleId: rantSpace, rantId: rantSpace })).ok, true)
+  assert.equal((await invoke('runMediaCleanup', { coupleId: rantSpace })).ok, true)
+  assert(removedFiles.includes(badRantFile))
+  assert(!removedFiles.includes(sharedRantFile))
+  unreadableFiles.delete(badRantFile)
+  console.log('PASS: unreadable legacy rant deletes with exact remaining usage, shared media protection and cleanup retry')
+
+  for (const action of ['updateMoment', 'updateMomentFields']) {
+    const coverSpace = 'legacy-cover-' + action
+    const retained = `cloud://test.bucket/moments/${coverSpace}/images/retained.jpg`
+    const oldCover = `cloud://test.bucket/covers/${coverSpace}/first.jpg`
+    documents.couples[coverSpace] = { _id: coverSpace, memberA: { openid: 'a' },
+      cover: { source: 'moment', sourceMomentId: coverSpace, fileID: oldCover, bytes: 41,
+        sourceImageFileID: `cloud://test.bucket/moments/${coverSpace}/images/removed.jpg` } }
+    documents.moments[coverSpace] = { _id: coverSpace, coupleId: coverSpace, kind: 'post', authorRole: 'A',
+      images: [retained], mediaBytes: 76, content: '旧正文' }
+    const edited = await invoke(action, { coupleId: coverSpace, momentId: coverSpace, content: '新正文' })
+    assert.equal(edited.ok, true, edited.error)
+    assert.equal(documents.moments[coverSpace].content, '新正文')
+    assert.equal(documents.couples[coverSpace].cover, null)
+    assert.equal(documents.couples[coverSpace].spaceGate.backup, null)
+    assert.deepEqual(documents.couples[coverSpace].usage, { momentCount: 1, mediaItems: 1, storageBytes: 76 })
+  }
+  console.log('PASS: both legacy moment edit entry points rebuild after a stale cover without dropping the retained memory from quota')
+
   await verifyLegacyMediaEdit()
 
   async function verifyLegacyMediaEdit() {
@@ -1918,7 +1965,9 @@ async function verifyServer(securityOnly = false, fixtureOnly = false) {
     assert.deepEqual(wishes.counts, { total: 1, open: 0, done: 1 })
     assert.equal(wishes.items[0].coverUrl, 'https://example.invalid/wish.jpg')
     documents.moments[ordinary.id].archivedAt = now
-    assert.equal((await data('listWishes')).items[0].coverUrl, undefined)
+    const archivedWish = (await data('listWishes')).items[0]
+    assert.equal(archivedWish.coverUrl, undefined)
+    assert.equal(archivedWish.momentId, ordinary.id)
     delete documents.moments[ordinary.id].archivedAt
     await reject('deleteWish', { wishId: 'trip', version: 2 }, /版本冲突/)
     assert.deepEqual(await data('deleteWish', { wishId: 'trip', version: 3 }), { ok: true, version: 4 })
@@ -1930,6 +1979,84 @@ async function verifyServer(securityOnly = false, fixtureOnly = false) {
     documents.couples.space.wishes = []
     console.log('PASS: wishes lifecycle, cover signing, optimistic versions, replay, private projection and link retention')
 
+    const beforeWishAndLoverNoteRegression = clone(documents)
+    currentOpenid = 'a'
+    const secondWish = await data('addWish', { wishId: 'second', title: '再赴约', category: 'home' })
+    const secondDone = await data('fulfillWish', { wishId: 'second', version: secondWish.version, momentId: ordinary.id, fulfilledDate: '2024-02-29' })
+    const missing = { ...secondDone.item, id: 'missing', momentId: 'already-deleted' }
+    const marker = { ...secondDone.item, id: 'marker', momentId: 'tombstone' }
+    const locked = { ...secondDone.item, id: 'locked', momentId: 'locked-wish', coverUrl: 'https://secret.invalid/locked.jpg' }
+    documents.moments.tombstone = { _id: 'tombstone', deletedRequestScope: createHash('sha256').update('space').digest('hex') }
+    documents.moments['locked-wish'] = { _id: 'locked-wish', coupleId: 'space', unlockDate: '2099-01-01', images: [wishImage] }
+    documents.couples.space.wishes.push(missing, marker, locked)
+    const listed = (await data('listWishes')).items
+    assert.deepEqual(listed.map(item => item.momentId), [ordinary.id, '', '', 'locked-wish'])
+    assert.doesNotMatch(JSON.stringify(listed), /secret\.invalid|2099-01-01/)
+    assert.deepEqual(documents.couples.space.wishes.slice(1), [missing, marker, locked], 'listing does not mutate legacy records')
+    afterQuery = name => { if (name === 'moments') throw new Error('temporary wish lookup failure') }
+    await reject('listWishes', undefined, /temporary wish lookup failure/)
+    afterQuery = null
+    assert.equal((await data('listWishes')).items[0].momentId, ordinary.id)
+    delete documents.moments['locked-wish']
+    delete documents.moments.tombstone
+    documents.couples.space.wishes = documents.couples.space.wishes.slice(0, 1)
+    assert.deepEqual(await data('deleteMoment', { momentId: ordinary.id }), { ok: true })
+    const unlinked = (await data('listWishes')).items[0]
+    assert.equal(unlinked.fulfilled, true)
+    assert.equal(unlinked.fulfilledDate, secondDone.item.fulfilledDate)
+    assert.equal(Object.hasOwn(documents.couples.space.wishes[0], 'momentId'), false)
+    assert.equal(documents.couples.space.wishVersion, secondDone.version + 1)
+    await data('deleteMoment', { momentId: ordinary.id })
+    assert.equal(documents.couples.space.wishVersion, secondDone.version + 1)
+    documents.couples.space.wishes = []
+    console.log('PASS: deleting a memory atomically unlinks wishes, legacy missing links recover and locked links stay private')
+
+    {
+      const note = await data('addLoverNote', { noteId: 'note', aboutRole: 'A', category: 'taste', label: '口味', value: '喜欢橙子' })
+      const requests = [
+        { noteId: 'note', version: note.version, value: '喜欢柚子', requestId: 'shared-note-edit' },
+        { noteId: 'note', version: note.version, value: '西瓜', requestId: 'different-edit' },
+      ]
+      const contenders = await Promise.all(requests.map(input => invoke('updateLoverNote', input)))
+      assert.equal(contenders.filter(result => result.ok).length, 1)
+      const wonIndex = contenders.findIndex(result => result.ok)
+      const noteEdit = requests[wonIndex]
+      const won = contenders[wonIndex], lost = contenders[1 - wonIndex]
+      assert.match(lost.error, /版本冲突/)
+      const edited = clone(won.data)
+      assert.equal(edited.version, note.version + 1)
+      currentOpenid = 'b'
+      await reject('updateLoverNote', noteEdit, /版本冲突/)
+      const later = await data('updateLoverNote', { ...noteEdit, version: edited.version, requestId: 'partner-update', value: '也喜欢葡萄' })
+      currentOpenid = 'a'
+      const reviewBeforeReplay = reviewRequests.length
+      assert.deepEqual(await data('updateLoverNote', noteEdit), edited)
+      assert.equal(reviewRequests.length, reviewBeforeReplay)
+      assert.deepEqual(await data('listLoverNotes'), { items: [later.item], version: later.version })
+      for (const requestId of ['', ' ', 'X'.repeat(65), 10]) {
+        await reject('updateLoverNote', { ...noteEdit, version: later.version, requestId }, /操作编号无效/)
+      }
+      const deleteNote = { noteId: 'note', version: later.version, requestId: 'delete-note' }
+      const deletedNote = await data('deleteLoverNote', deleteNote)
+      assert.deepEqual(deletedNote, { ok: true, version: later.version + 1 })
+      assert.deepEqual(await data('deleteLoverNote', deleteNote), deletedNote)
+      assert.deepEqual(await data('deleteLoverNote', { noteId: 'note', version: later.version }), deletedNote)
+      await reject('deleteLoverNote', { ...deleteNote, requestId: 'other-delete' }, /版本冲突/)
+      const revived = await data('addLoverNote', { noteId: 'note', aboutRole: 'B', category: 'taste', label: '另一个口味', value: '热茶' })
+      assert.deepEqual(await data('deleteLoverNote', deleteNote), deletedNote)
+      assert.deepEqual(await data('listLoverNotes'), { items: [revived.item], version: revived.version })
+      assert.equal(Object.hasOwn((await data('bootstrap')).couple, 'loverNoteReceipts'), false)
+      for (let index = 0; index < 17; index++) {
+        await data('updateLoverNote', { noteId: 'note', version: revived.version + index, pinned: true, requestId: 'bounded-receipt-' + index })
+      }
+      assert.equal(documents.couples.space.loverNoteReceipts.length, 16)
+      const addedBook = await data('editCuratedBook', { bookId: 'book-review', op: 'create', title: '一起读' })
+      const renamedBook = await data('editCuratedBook', { bookId: 'book-review', op: 'rename', title: '再读一次', version: 1 })
+      assert.deepEqual(renamedBook, addedBook)
+      console.log('PASS: lover-note replay survives competing edits/deletion, private receipts are bounded, and review passes outside transactions')
+    }
+
+    documents = beforeWishAndLoverNoteRegression
     currentOpenid = 'a'
     const secret = '封存正文测试'
     const capsuleInput = { requestId: 'capsule-record', content: secret, momentDate: '2023-03-01', mood: 'cozy',
@@ -2870,10 +2997,12 @@ async function verifyAdminSafety() {
   ]]))
   purgeRecords.moments.push({ _id: 'live-moment', coupleId: 'space' })
   const db = { collection: name => ({
-    where: filter => ({ skip: offset => ({ limit: size => ({ async get() {
+    where: filter => ({ orderBy: (key, direction) => ({ skip: offset => ({ limit: size => ({ async get() {
+      assert.deepEqual([key, direction], ['_id', 'asc'])
       const rows = (purgeRecords[name] || []).filter(row => Object.entries(filter).every(([key, value]) => row[key] === value))
+        .sort((a, b) => a._id.localeCompare(b._id))
       return { data: rows.slice(offset, offset + size) }
-    } }) }) }),
+    } }) }) }) }),
     doc: id => ({
       async get() { return { data: id === 'missing' ? [] : [space] } },
       async update(value) {
@@ -2900,7 +3029,7 @@ async function verifyAdminSafety() {
     require: id => id === '@cloudbase/node-sdk' ? { init: () => app } : require(id),
   })
   vm.runInContext(fs.readFileSync(path.join(root, 'cloudfunctions/admin-api/index.js'), 'utf8') + `
-    globalThis.api = { readDocument, getSpaceDetail, resumeSpace, deleteSpace, collectSpaceFileIDs, deleteCloudFiles };
+    globalThis.api = { readDocument, getSpaceDetail, resumeSpace, deleteSpace, collectSpaceFileIDs, deleteCloudFiles, getCollectionDocs };
   `, context)
   const api = context.api
   assert.equal((await api.readDocument('couples', 'space')).status, 'revoked')
@@ -2924,6 +3053,11 @@ async function verifyAdminSafety() {
   assert.equal(space.status, 'active', 'Do not delete records after the pause write fails')
   assert.equal(deleted.length, 0)
   failWrite = false
+  const unsortedRows = Array.from({ length: 201 }, (_, index) => ({ _id: String(index).padStart(3, '0'), coupleId: 'space' })).reverse()
+  purgeRecords.rants = [...unsortedRows, { _id: 'foreign', coupleId: 'other' }]
+  const ordered = await api.getCollectionDocs('rants', { coupleId: 'space' })
+  assert.deepEqual(clone(ordered), [...unsortedRows].reverse())
+  delete purgeRecords.rants
   const owned = 'cloud://bucket/moments/space/images/1.jpg'
   const other = 'cloud://bucket/moments/other/moments/space/file.jpg'
   const ownedPreview = 'cloud://bucket/moments/space/previews/1.jpg'

@@ -1,4 +1,4 @@
-<view class="picks {{dark ? 'picks-dark' : ''}}" style="{{themeStyle}}">
+<view class="picks grain" style="{{themeStyle}}">
   <nav-bar divider="{{false}}">
     <button class="picks-button picks-back" bindtap="onBack" aria-label="返回" hover-class="u-press">
       <ui-icon name="chevron-left" color="text" size="34" aria-hidden="{{true}}" />
@@ -23,7 +23,8 @@
       <view class="picks-stage-status" aria-live="polite">
         <view wx:if="{{drawing && rolling}}" class="picks-roll-entry">
           <image wx:if="{{rolling.photoSrc && !photoStates[rolling.id].failed}}" class="picks-roll-thumb" mode="aspectFill"
-            src="{{photoStates[rolling.id].src || rolling.photoSrc}}" aria-hidden="true" />
+            src="{{photoStates[rolling.id].src || rolling.photoSrc}}" data-src="{{photoStates[rolling.id].src || rolling.photoSrc}}"
+            data-id="{{rolling.id}}" data-attempt="{{photoStates[rolling.id].attempt || 0}}" binderror="onPhotoError" aria-hidden="true" />
           <view wx:else class="picks-roll-thumb" aria-hidden="true" />
           <text class="picks-rolling picks-serif">{{rolling.label}}</text>
         </view>
@@ -41,6 +42,12 @@
         <text aria-hidden="{{true}}" class="picks-shake-mark">✧</text>{{drawing ? '摇签中…' : '摇一签'}}
       </button>
     </view>
+
+    <button wx:if="{{mode.id === 'food' && tasteHints.length}}" class="picks-button picks-note" hover-class="u-press" bindtap="openTasteNotes" aria-label="查看 TA 的口味偏好手账">
+      <text class="picks-note__label">TA 的口味偏好</text>
+      <text wx:for="{{tasteHints}}" wx:key="*this" class="picks-note__hint">{{item}}</text>
+      <ui-icon name="chevron-right" color="muted" size="24" aria-hidden="true" />
+    </button>
 
     <view wx:if="{{ready && !loading && !error && pool.length}}" class="picks-pool">
       <view class="picks-pool-head">
@@ -74,7 +81,7 @@
   </view>
 
   <bottom-sheet visible="{{!!result}}" title="摇中的这一签" max-height="86vh" bindclose="closeResult">
-    <view wx:if="{{result}}" class="picks-sheet {{dark ? 'picks-dark' : ''}}" style="{{themeStyle}}">
+    <view wx:if="{{result}}" class="picks-sheet" style="{{themeStyle}}">
       <view class="picks-ticket">
         <view class="picks-ticket-head">
           <view class="picks-ticket-id">
@@ -135,7 +142,8 @@
         <text>照片 <text class="picks-optional">选填</text></text>
         <view class="picks-photo-field">
           <button wx:if="{{form.photoUrl}}" class="picks-button picks-form-preview" data-url="{{form.photoUrl}}" bindtap="previewPhoto" aria-label="预览已选照片" hover-class="u-press">
-            <image src="{{form.photoUrl}}" mode="aspectFill" />
+            <image wx:if="{{!formPhotoFailed}}" src="{{form.photoUrl}}" data-url="{{form.photoUrl}}" binderror="onFormPhotoError" mode="aspectFill" />
+            <text wx:else class="picks-photo-fallback">照片暂不可用</text>
           </button>
           <button class="picks-button picks-secondary" bindtap="choosePhoto" disabled="{{busy || picking}}" hover-class="u-press">{{form.photoFileId || form.localPhoto ? '替换照片' : '添加照片'}}</button>
           <button wx:if="{{form.photoFileId || form.localPhoto}}" class="picks-button picks-text-button" bindtap="removePhoto" disabled="{{busy || picking}}" hover-class="u-press">移除照片</button>

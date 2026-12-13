@@ -2490,7 +2490,7 @@ Page({
     if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
     const item = this.data.recent.find(row => row.id === id && row.coverToken === Number(token))
     if (!item || this.deletedRecentIds.has(item.id)) return
-    if (item.hasVideo || !(item.photoAlbum && item.cover && !item.coverState)) this.openRecentMoment(item.id, true)
+    this.openRecentMoment(item.id, true)
   },
 
   async onTapRecentPhoto(e: WechatMiniprogram.BaseEvent) {

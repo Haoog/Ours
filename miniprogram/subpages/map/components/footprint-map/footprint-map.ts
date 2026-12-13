@@ -46,6 +46,7 @@ Component({
     polyline: { type: Array, value: [] as WechatMiniprogram.MapPolyline[] },
     selectedId: { type: String, value: '' },
     overview: { type: Boolean, value: true },
+    centerRevision: { type: Number, value: 0 },
     themeId: { type: String, value: 'lavender' },
   },
   data: {
@@ -73,6 +74,8 @@ Component({
   },
   observers: {
     'places, themeId'(places: (MapPlace & { chipAddress?: string })[], themeId: ThemeId) {
+      places = places.filter(({ latitude, longitude }) => Number.isFinite(latitude) && Math.abs(latitude) <= 90 &&
+        Number.isFinite(longitude) && Math.abs(longitude) <= 180)
       const previous = markerStates.get(this)
       const signature = markerSignature(places, themeId)
       if (previous && previous.signature === signature && this.data.markers.length === places.length) {
@@ -138,6 +141,10 @@ Component({
     'places, overview'() {
       this.scheduleOverviewFit()
     },
+    centerRevision() {
+      if (typeof wx !== 'undefined' && wx.nextTick) wx.nextTick(() => this.recenter())
+      else this.recenter()
+    },
     selectedId(selectedId: string) {
       const state = markerStates.get(this)
       if (!state) return
@@ -155,6 +162,16 @@ Component({
     },
   },
   methods: {
+    recenter() {
+      if (this.properties.overview) return
+      const state = markerStates.get(this)
+      const index = state?.indices.get(this.properties.selectedId)
+      const selected = index === undefined ? undefined : this.data.markers[index]
+      if (!selected) return
+      const { latitude, longitude } = selected
+      try { mapContexts.get(this)?.moveToLocation?.({ latitude, longitude }) }
+      catch { /* The bound coordinates remain available on older clients. */ }
+    },
     initCluster() {
       const map = mapContexts.get(this)
       if (!map || !map.initMarkerCluster || this.data.points.length < 2 || clusteredMaps.has(this)) return

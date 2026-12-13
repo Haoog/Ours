@@ -34,7 +34,7 @@
   </button>
 
   <view wx:if="{{!empty}}" id="footprint-map-card" class="map-card">
-    <footprint-map data-month-revision="{{monthRevision}}" places="{{places}}" selected-id="{{selectedPlaceId}}"
+    <footprint-map data-month-revision="{{monthRevision}}" places="{{places}}" selected-id="{{selectedPlaceId}}" center-revision="{{mapOverviewRevision}}"
       overview="{{mapOverview}}" theme-id="{{themeId}}" polyline="{{journeyPolyline}}" bindselect="onSelectMapPlace" />
     <button wx:if="{{!mapOverview}}" class="footprint-all footprint-icon-button" hover-class="u-press" aria-label="看全部站"
       data-place-action-revision="{{placeActionRevision}}" data-map-overview-revision="{{mapOverviewRevision}}" bindtap="onShowAllMapPlaces">
@@ -285,7 +285,7 @@
         </button>
         <button wx:if="{{revisitOpen || !mapOverview}}" class="station-menu__item station-menu__location" hover-class="u-press" disabled="{{restoringPlace && loading}}"
           aria-label="在微信地图查看{{selectedPlace.name}}{{selectedPlace.address ? '，' + selectedPlace.address : ''}}"
-          data-place-action-revision="{{placeActionRevision}}" data-map-revision="{{revisitOpen ? undefined : mapOverviewRevision}}" bindtap="onOpenPlaceLocation">
+          data-place-action-revision="{{placeActionRevision}}" data-source="{{revisitOpen ? 'revisit' : 'overview'}}" data-map-revision="{{mapOverviewRevision}}" bindtap="onOpenPlaceLocation">
           <ui-icon name="compass" size="30" color="muted" /><text>在微信地图查看</text>
         </button>
         <button wx:if="{{revisitOpen && monthKey}}" class="station-menu__item station-menu__all-months" hover-class="u-press"
@@ -407,7 +407,7 @@
     disabled="{{reelLoading || restoringPlace}}" hover-class="u-press"
     style="position:fixed;z-index:8;bottom:calc(28rpx + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:auto;min-height:44px;line-height:44px;padding:0 30rpx;border-radius:44px;white-space:nowrap;font-size:26rpx;background:var(--c-paper);color:var(--c-accent-deep);box-shadow:var(--c-shadow)">继续放映 · {{bookmark.index + 1}} / {{bookmark.total}}</button>
   <memory-reel id="story-reel" mount-attempt="{{sheetAttempt}}" bind:sheetready="onReelReady"
-    initial-index="{{reelStart.index || 0}}" initial-pace="{{reelStart.pace || 'slow'}}" initial-ambient="{{reelStart.ambient || 'off'}}" wx:if="{{reelSlides.length}}" visible="{{true}}" title="{{selectedPlace.name}}" slides="{{reelSlides}}"
+    initial-paused="{{reelStart.paused || false}}" initial-index="{{reelStart.index || 0}}" initial-pace="{{reelStart.pace || 'slow'}}" initial-ambient="{{reelStart.ambient || 'off'}}" wx:if="{{reelSlides.length}}" visible="{{true}}" title="{{selectedPlace.name}}" slides="{{reelSlides}}"
     has-more="{{reelHasMore}}" load-more-failed="{{reelLoadMoreFailed}}" volume-label="{{reelVolumeLabel}}"
     loading-more="{{reelLoading}}" restart-required="{{reelRestart}}"
     bind:loadmore="onLoadMoreReel" bind:retrymore="onRetryMoreReel"

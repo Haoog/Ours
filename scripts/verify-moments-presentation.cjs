@@ -914,6 +914,13 @@ test('浅色精选卡心情文字及图标为白色，原生滚动区和日格�
   assert.equal(findByClass(tree, 'scene').attr.hoverClass, 'u-press--photo')
   assert.match(momentsCss, /\.view-tabs__indicator::after\s*\{[^}]*width: 32rpx;[^}]*height: 4rpx;[^}]*background: var\(--c-accent\);/)
   assert.equal(momentsCss.match(/\.view-tabs__indicator::after/g).length, 1)
+  assert.match(momentsCss, /\.view-tabs--map \.view-tabs__indicator\s*\{\s*transform: translateX\(100%\);\s*\}/)
+  for (const name of ['play', 'action']) {
+    const rule = momentsCss.split('button.voice-vinyl-card__' + name + ' {')[1]?.split('}')[0] || ''
+    assert.match(rule, /\bwidth:\s*auto;/)
+    assert.match(rule, /min-width:\s*44px;/)
+    assert.match(rule, /min-height:\s*44px;/)
+  }
   const yearImprintCss = fs.readFileSync(path.join(cwd, `${yearImprint}.wxss`), 'utf8')
   assert.match(yearImprintCss, /\.year-imprint__slot\s*\{[^}]*min-width:\s*28px;[^}]*min-height:\s*28px;/)
   assert.match(yearImprintCss, /\.year-imprint__cell\s*\{ width: 12px; height: 12px;/)

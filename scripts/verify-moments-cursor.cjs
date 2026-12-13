@@ -2028,7 +2028,12 @@ test('第461批 按年查找可一步换年，读完原文回到该年的结果'
   await pickMonth('1970-01')
   await tapRendered(page, controls.find(attr => attr.bindtap === 'onShowTimelineMonthYear'))
   assert.equal(yearStep(-1), undefined)
+  const bounds = page.data.timelineDayEnd
+  const beforeFuture = calls.length
   await pickMonth('9999-12')
+  assert.equal(calls.length, beforeFuture)
+  await pickMonth(bounds.slice(0, 7))
+  assert.equal(controls.find(attr => attr.bindtap === 'onStepTimelineMonth' && attr['data-month-offset'] === 1), undefined)
   await tapRendered(page, controls.find(attr => attr.bindtap === 'onShowTimelineMonthYear'))
   assert.equal(yearStep(1), undefined)
   t.diagnostic('相邻换年各 1 次点按，换年 1 次读取，原文回程新增列表读取 0 次')
@@ -2753,9 +2758,9 @@ test('#152 实际 WXML 照片入口叠加年月、同名地点、标签和关键
   tapRendered(page, apply)
   assert.equal(page.data.timelineFiltersOpen, false)
   assert.equal(page.data.photoAlbumMode, false)
-  tapRendered(page, control('onSwitchToPhotoWall'))
+  tapRendered(page, control('onTogglePhotoWall'))
   assert.ok(rendered(page.data, attr => attr.id === 'feed-photo-album'))
-  assert.equal(control('onSwitchToPhotoWall'), undefined)
+  assert.equal(control('onTogglePhotoWall').attr.ariaPressed, true)
   tapRendered(page, control('onToggleSearchBar'))
   assert.equal(rendered(page.data, attr => attr.bindconfirm === 'onSearchConfirm').attr.focus, true)
   tapRendered(page, control('onToggleSearchBar'))
@@ -6417,7 +6422,7 @@ test('第166轮 500 条时间线中 24 次触底复用已加载 ID', async t => 
     recapHasVideo, recapHasLive, searchInputFocused, searchControlRevision,
     recapAlbumPhotos, photoAlbumMode, feedAlbumCount, albumWindow, albumViewer, albumDayPanel, recapDayPanel,
     recapDiaryDays, recapTurn, recapDetailsExpanded, recapPostcardOpen, recapPostcard, recapMediaLookupExpanded, recapDayToggleRevision, albumDayFilters, dateDay, authorFilter, authorFilterLabels, mediaFilterLabels, tagBrowseSource,
-    recapEarliestConfirmedYear, recapSavedMomentId, timelineDayEnd, hasRecentSearches, recentSearchRevision, recentSearchChoices,
+    recapEarliestConfirmedYear, recapSavedMomentId, timelineDayEnd, timelineCurrentYear, timelineCurrentMonth, hasRecentSearches, recentSearchRevision, recentSearchChoices,
     timelineFiltersOpen, timelinePlacesOpen, timelinePlaceQuery, timelinePlaceState, timelinePlaceChoices,
     timelinePlaceHasMore, timelinePlaceRevision, footprintReturn, awaitingSearch, startDate,
     authorNames, authorAvatars, failedAuthorAvatars, partnerRole, viewTabsHeight,
@@ -6572,7 +6577,7 @@ test('O2：照片墙退出就绪屏内缩略图仅下发标量 albumReturnedKey�
     return origSetData.call(this, patch, cb)
   }
   await page.onShow()
-  await page.selectTimelineSegment(true)
+  await page.onTogglePhotoWall({ currentTarget: { dataset: { actionRevision: page.data.feedActionRevision } } })
   assert.ok(page.data.photoAlbumMode)
   const photo = page.data.albumWindow.photos[2]
   await page.showAlbumPhoto(2)

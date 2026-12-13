@@ -359,7 +359,6 @@ export function setTheme(id: ThemeId): string {
   const theme = findTheme(id)
   if (isAutoDarkroomEnabled()) {
     const night = isNightHours()
-    if (night && theme.id === 'darkroom') return getThemeStyle(getThemeId())
     if (night || theme.id === 'darkroom') saveAutoDarkroom(false)
   }
   currentThemeId = theme.id

@@ -857,14 +857,14 @@ async function verifyBackupRangeAndReturn() {
 
 async function verifyLocalExportOptions() {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'ours-backup-export-options-'))
-  const name = '1767225600123-Ours-2026-01-01-1.zip'
-  const filePath = `${wx.env.USER_DATA_PATH}/${name}`
+  const initialClock = clock
+  const createdAt = 1767225600123
   const original = { shareFileMessage: wx.shareFileMessage, saveFileToDisk: wx.saveFileToDisk,
     getDeviceInfo: wx.getDeviceInfo, canIUse: wx.canIUse, getFileSystemManager: wx.getFileSystemManager }
   const failures = []
   try {
     const render = compileBackupTemplate(fixture)
-    files.add(name)
+    clock = createdAt + 1000
     // 微信官方 API 将转发到聊天和保存到用户磁盘定义为两个独立动作：
     // https://developers.weixin.qq.com/miniprogram/dev/api/share/wx.shareFileMessage.html
     // https://developers.weixin.qq.com/miniprogram/dev/api/file/wx.saveFileToDisk.html
@@ -873,8 +873,14 @@ async function verifyLocalExportOptions() {
       { handler: 'onSaveLocal', loseChat: true },
       { handler: 'onSaveToDisk', loseChat: false },
       { handler: 'onSave', loseChat: true, atHandoff: true },
+      { handler: 'onSave', loseChat: true, atHandoff: true, subset: { dateRange: { from: '2025-12-01', to: '2025-12-31' } } },
+      { handler: 'onSave', loseChat: true, atHandoff: true, subset: { batch: 1, batches: 2, batchId: '1'.repeat(24) } },
     ]
-    for (const { handler, loseChat, atHandoff = false } of cases) {
+    for (const { handler, loseChat, atHandoff = false, subset } of cases) {
+      const volumeName = `Ours-2026-01-01-${subset?.batchId ? `${subset.batchId}-` : ''}1.zip`
+      const name = `${createdAt}-${volumeName}`
+      const filePath = `${wx.env.USER_DATA_PATH}/${name}`
+      files.add(name)
       const { api, alternative, alternativeApi, label, alternativeLabel } = loseChat
         ? { api: 'shareFileMessage', alternative: 'onSaveToDisk', alternativeApi: 'saveFileToDisk', label: '发到聊天', alternativeLabel: '保存到电脑' }
         : { api: 'saveFileToDisk', alternative: 'onSaveLocal', alternativeApi: 'shareFileMessage', label: '保存到电脑', alternativeLabel: '发到聊天' }
@@ -883,9 +889,13 @@ async function verifyLocalExportOptions() {
       const saved = [...storage]
       const requests = []
       const beforeToasts = toasts.length
+      const metaKey = 'OURS_LAST_BACKUP_META_V1'
+      const otherSpace = { exportedAt: 123, momentCount: 2 }
       try {
-        if (atHandoff) storage.set(owner, { info: { ...info, createdAt: 1767225600123 }, nextPart: 1,
-          packages: [{ ...zipIntegrity, name: 'Ours-2026-01-01-1.zip', part: 0, path: filePath, missing: 0 }] })
+        storage.set(metaKey, subset ? { space: { exportedAt: 123, momentCount: 40 } }
+          : atHandoff ? '{malformed' : JSON.stringify({ 'another-space': otherSpace }))
+        if (atHandoff) storage.set(owner, { info: { ...info, ...subset, createdAt }, nextPart: 1,
+          packages: [{ ...zipIntegrity, name: volumeName, part: 0, path: filePath, missing: 0 }] })
         for (const method of ['shareFileMessage', 'saveFileToDisk']) wx[method] = options => requests.push({ method, options })
         wx.getDeviceInfo = () => ({ platform: 'mac' })
         wx.canIUse = () => true
@@ -926,33 +936,54 @@ async function verifyLocalExportOptions() {
         tap(button(alternative))
         assert.deepEqual(requests.map(request => [request.method, request.options.filePath]), [[alternativeApi, filePath]])
         requests[0].options.success()
+        const assertSubsetMeta = message => {
+          if (!subset) return
+          const { space } = storage.get(metaKey)
+          assert.deepEqual(space, { exportedAt: BackupDate.now() }, message)
+          assert.ok(space.exportedAt > 123)
+        }
+        assertSubsetMeta('桌面保存只更新部分备份时间')
 
         p.onHide()
         wx.canIUse = () => true
         await p.onShow()
         assert.equal(button(handler)?.attr.disabled, false)
+        clock++
         tap(button(handler))
         if (atHandoff) {
           assert.equal(requests.length, 1, '旧收据先校验，原生分享须由下一次点击打开')
           assert.match(text(), /校验通过，请再次轻点发到聊天/)
+          assertSubsetMeta('校验只更新部分备份时间')
           tap(button(handler))
         }
         assert.deepEqual(requests.map(request => [request.method, request.options.filePath]), [[alternativeApi, filePath], [api, filePath]])
+        clock++
         requests[1].options.success()
         assert.equal(files.has(name), true)
+        const meta = storage.get(metaKey)
+        assert.ok(Number.isFinite(meta.space.exportedAt) && meta.space.exportedAt > 0)
         if (atHandoff) {
-          const key = `OURS_BACKUP_LOCAL_INTEGRITY_V1:${filePath}`
-          assert.equal(storage.get(key).verified, true)
-          assert.deepEqual([...storage].filter(([entry]) => entry !== key), beforeStorage.filter(([entry]) => entry !== key))
-        } else assert.deepEqual([...storage], beforeStorage)
+          if (subset) assertSubsetMeta('聊天发送只更新部分备份时间')
+          else assert.equal(meta.space.momentCount, info.moments)
+          let desktop
+          p.shareBackupVolume = (volume, _, channel) => { desktop = { volume, channel } }
+          p.onSaveToDisk(packageEvent(filePath))
+          assert.equal(desktop.channel, 'desktop')
+          assert.equal(desktop.volume.bytes, zipIntegrity.bytes)
+        } else assert.deepEqual(meta['another-space'], otherSpace)
+        const unchanged = ([entry]) => entry !== metaKey && (!atHandoff || entry !== `OURS_BACKUP_LOCAL_INTEGRITY_V1:${filePath}`)
+        if (atHandoff) assert.equal(storage.get(`OURS_BACKUP_LOCAL_INTEGRITY_V1:${filePath}`).verified, true)
+        assert.deepEqual([...storage].filter(unchanged), beforeStorage.filter(unchanged))
         assert.deepEqual(operations(), before)
-        console.log(`PASS Round 191 ${handler}: explicit alternative=1; original action after onShow=1`)
+        const scope = subset?.dateRange ? 'date range' : subset?.batches ? 'split batch' : 'full or legacy'
+        console.log(`PASS Round 191 ${handler} (${scope}): explicit alternative=1; original action after onShow=1`)
       } catch (error) {
         failures.push(error)
         console.error(`FAIL Round 191 ${handler}: ${error.message}`)
       } finally {
         p.onUnload()
         wx.getFileSystemManager = original.getFileSystemManager
+        files.delete(name)
         storage.clear(); for (const [key, value] of saved) storage.set(key, value)
         toasts.length = beforeToasts
       }
@@ -960,7 +991,7 @@ async function verifyLocalExportOptions() {
     console.log(`Round 191 export options: ${cases.length - failures.length} passed, ${failures.length} failed, 0 skipped`)
     if (failures.length) throw new AggregateError(failures, 'Round 191 local export options')
   } finally {
-    files.delete(name)
+    clock = initialClock
     Object.assign(wx, original)
     fs.rmSync(fixture, { recursive: true, force: true })
   }
@@ -1110,7 +1141,8 @@ async function verifyLocalInventoryRecovery() {
         assert.equal(recovered.next, index === 1 || pending)
         assert.equal(recovered.exportEnabled, index !== 2)
         assert.equal(elements().some(node => node.tag === 'wx-empty-state' && node.attr.title === '暂无本机备份包'), index === 2)
-        assert.equal(recovered.counts.storageWrite, pending ? 3 : 0)
+        assert.equal(recovered.counts.storageWrite, pending ? 4 : 0)
+        if (pending) assert.ok(storage.get('OURS_LAST_BACKUP_META_V1')?.space?.exportedAt > 0)
         // On a successful listing only, discard the confirmed-missing path's old integrity record.
         assert.equal(recovered.counts.removeStorage, index === 0 ? 1 : 0)
         assert.equal(recovered.counts.rename + recovered.counts.unlink, 0)
@@ -5188,6 +5220,7 @@ async function verifyLocalInventoryRecovery() {
               if (ending !== 'unload') assertPreserved()
 
               const beforeConfirmation = operations()
+              const storageBeforeConfirmation = structuredClone([...storage])
               retry.dialog.success({ confirm: true })
               retry.dialog.complete?.(closed)
               await tick()
@@ -5203,7 +5236,7 @@ async function verifyLocalInventoryRecovery() {
                 assert.match(p.data.exportStatus, /已解除等待/)
                 assert.equal(recoveryButton(), undefined)
                 assert.equal(exportButton()?.attr.disabled, false)
-                assert.deepEqual([...storage], saved)
+                assert.deepEqual([...storage], storageBeforeConfirmation)
                 assert.deepEqual(fs.readFileSync(file), fixtures[0].data)
                 assert.equal(unlinkCalls, beforeUnlinks)
               } else {

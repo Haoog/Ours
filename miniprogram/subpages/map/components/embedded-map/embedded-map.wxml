@@ -41,7 +41,7 @@
     </view>
 
     <view class="map-panel__map-wrap card-soft anim-card-rise">
-      <footprint-map places="{{places}}" selected-id="{{selectedMapPlaceId}}" overview="{{mapOverview}}" theme-id="{{themeId}}" bindselect="onSelectMapPlace" />
+      <footprint-map places="{{places}}" selected-id="{{selectedMapPlaceId}}" center-revision="{{mapOverviewRevision}}" overview="{{mapOverview}}" theme-id="{{themeId}}" bindselect="onSelectMapPlace" />
       <view class="map-panel__stamp"><ui-icon name="heart" size="24" color="accent" /><text>一起走过</text></view>
       <view class="map-panel__hint">点一点地图上的足迹</view>
     </view>
@@ -110,7 +110,7 @@
             data-story-retry-revision="{{mapStoryRetryRevision}}" catchtap="onRetryMapStory">暂时无法找到最近回忆 · 重试</button>
           <text class="map-story__content">{{selectedMapPlace.latestMomentContent ? selectedMapPlace.latestMomentContent : (selectedMapPlace.latestMomentHasVideo ? '一段视频，等你回看。' : '这一站，也被你们好好记住了。')}}</text>
           <view class="map-story__foot">
-            <text>{{selectedMapPlace.latestMomentDate ? '最近记录 · ' + selectedMapPlace.latestMomentDate : '最近留下的回忆'}}</text>
+            <text>{{selectedMapPlace.latestMomentDate && selectedMapPlace.latestMomentDate !== '0000-00-00' ? '最近记录 · ' + selectedMapPlace.latestMomentDate : '最近留下的回忆'}}</text>
             <text wx:if="{{deletedMoments[selectedMapPlace.latestMomentId]}}" class="map-story__open" aria-role="status">{{loadError ? '这条回忆已删除，请重试刷新' : '这条回忆已删除，正在刷新'}}</text>
             <view wx:elif="{{selectedMapPlace.latestMomentId}}" class="map-story__open">打开回忆 <ui-icon name="chevron-right" size="24" color="accent" /></view>
             <view wx:else class="map-story__open">查看地点合辑 <ui-icon name="chevron-right" size="24" color="accent" /></view>

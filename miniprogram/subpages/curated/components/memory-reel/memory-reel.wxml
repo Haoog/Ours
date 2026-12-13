@@ -11,7 +11,7 @@
           catchtap="onAmbient">
           <ui-icon name="{{ambientStatus === 'retry' ? 'refresh' : ambientMode === 'off' ? 'volume-off' : ambientMode === 'rain' ? 'cloud-rain' : 'disc'}}"
             size="24" color="{{ambientStatus === 'playing' ? '#FFD6B8' : '#CFBEB1'}}" aria-hidden="{{true}}" />
-          <text class="reel__ambient-label">{{ambientStatus === 'retry' ? '声场重试' : ambientMode === 'off' ? '静音' : ambientStatus === 'starting' ? '启动中' : ambientStatus === 'idle' ? '已暂停' : ambientMode === 'rain' ? '细雨' : '黑胶'}}</text>
+          <text class="reel__ambient-label">{{ambientStatus === 'retry' ? '声场重试' : ambientMode === 'off' ? '静音' : ambientStatus === 'starting' ? '启动中' : (ambientMode === 'rain' ? '细雨' : '黑胶') + (ambientStatus === 'idle' ? '·已暂停' : '')}}</text>
         </button>
         <button class="reel__button reel__close" aria-label="关闭放映" catchtap="onClose">
           <ui-icon name="close" size="36" color="#FFFFFF" />

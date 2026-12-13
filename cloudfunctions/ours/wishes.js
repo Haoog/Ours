@@ -18,7 +18,7 @@ function wishText(value, min, max, label) {
 
 function availableMoment(row, coupleId) {
   return row?.coupleId === coupleId && (!row.kind || row.kind === 'post') &&
-    !row.archived && !row.archivedAt && row.systemKind !== 'checkin'
+    !row.archived && !row.archivedAt && !row.deletedRequestScope && row.systemKind !== 'checkin'
 }
 
 function wishesService({ db, requireMember, optionalDoc, assertSpaceWriteMember, assertTextSafe,
@@ -38,17 +38,20 @@ function wishesService({ db, requireMember, optionalDoc, assertSpaceWriteMember,
     const ids = [...new Set(done.map(item => item.momentId).filter(Boolean))]
     const today = todayKey()
     const sources = new Map()
+    const existing = new Set()
     const batches = []
     for (let i = 0; i < ids.length; i += 50) batches.push(ids.slice(i, i + 50))
     const pages = await Promise.all(batches.map(async batch => {
       const res = await db.collection('moments').where({ coupleId, _id: db.command.in(batch) }).field({
-        _id: true, coupleId: true, kind: true, systemKind: true, archived: true, archivedAt: true,
+        _id: true, coupleId: true, kind: true, systemKind: true, archived: true, archivedAt: true, deletedRequestScope: true,
         unlockDate: true, images: true, 'livePhotos.cover': true, videoCover: true, imagePreviews: true,
       }).limit(batch.length).get()
       assertReadSucceeded(res, 'moments')
       return res.data
     }))
     for (const row of pages.flat()) {
+      if (row.deletedRequestScope) continue
+      existing.add(row._id)
       if (!availableMoment(row, coupleId) || isLockedCapsule(row, today)) continue
       const cover = pickCoverFileID(row)
       if (typeof cover === 'string' && (/^https?:\/\//.test(cover) || cloudFileInPath(cover, `moments/${coupleId}/`))) {
@@ -57,7 +60,8 @@ function wishesService({ db, requireMember, optionalDoc, assertSpaceWriteMember,
     }
     const urls = await resolveFileUrls([...sources.values()], 3000)
     return {
-      items: items.map(item => {
+      items: items.map(({ coverUrl: storedCover, ...item }) => {
+        if (item.fulfilled && item.momentId && !existing.has(item.momentId)) return { ...item, momentId: '' }
         const source = item.fulfilled && sources.get(item.momentId)
         const coverUrl = source && (source.startsWith('cloud://') ? urls[source] : source)
         return coverUrl ? { ...item, coverUrl } : item
@@ -93,7 +97,16 @@ function wishesService({ db, requireMember, optionalDoc, assertSpaceWriteMember,
     }
     if (!adding && (!Number.isSafeInteger(version) || version < 0)) throw new Error('心愿清单版本无效')
 
-    let review
+    if (fields.title || fields.note) {
+      const { couple } = await requireMember(openid, coupleId, adding ? ['spaceGate', 'wishes'] : ['spaceGate'])
+      assertSpaceWriteMember(openid, couple)
+      const previous = adding && couple.wishes?.find(item => item.id === id)
+      if (previous) return { item: previous, version: couple.wishVersion || 0 }
+      await Promise.all([
+        fields.title && assertTextSafe(openid, fields.title, '心愿标题'),
+        fields.note && assertTextSafe(openid, fields.note, '心愿备注'),
+      ])
+    }
     return db.runTransaction(async tx => {
       const spaces = tx.collection('couples')
       const couple = await optionalDoc(spaces, coupleId)
@@ -139,13 +152,6 @@ function wishesService({ db, requireMember, optionalDoc, assertSpaceWriteMember,
           }
           items[index] = item
         }
-      }
-      if (fields.title || fields.note) {
-        review ??= Promise.all([
-          fields.title && assertTextSafe(openid, fields.title, '心愿标题'),
-          fields.note && assertTextSafe(openid, fields.note, '心愿备注'),
-        ])
-        await review
       }
       const nextVersion = currentVersion + 1
       const result = await spaces.doc(coupleId).update({ data: { wishes: db.command.set(items), wishVersion: nextVersion } })

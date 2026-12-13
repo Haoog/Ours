@@ -7,4 +7,6 @@
 }
 .map-frame--darkroom {
   overflow: hidden;
+  background: var(--c-surface-soft);
 }
+.map-frame--darkroom .map { filter: brightness(0.78) contrast(0.96) saturate(0.84); }

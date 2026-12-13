@@ -25,6 +25,32 @@ interface BackupInfo {
   migration?: { textOnly: number; preview: number; excluded: { key: string; label: string; count: number }[] }
 }
 
+const LAST_BACKUP_META_KEY = 'OURS_LAST_BACKUP_META_V1'
+type LastBackupMeta = { exportedAt: number; momentCount?: number }
+
+function recordBackupSuccess(space?: string | null, info?: BackupInfo | null) {
+  if (!space) return
+  const momentCount = info && !info.dateRange && (!info.batches || info.batches <= 1) ? info.moments : undefined
+  let stored: unknown
+  try { stored = wx.getStorageSync(LAST_BACKUP_META_KEY) }
+  catch { return }
+  if (typeof stored === 'string') {
+    try { stored = stored.trim() ? JSON.parse(stored) : undefined }
+    catch { stored = undefined }
+  }
+  const meta: Record<string, LastBackupMeta> = Object.create(null)
+  if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+    for (const [id, value] of Object.entries(stored)) {
+      if (!value || typeof value.exportedAt !== 'number' || !Number.isFinite(value.exportedAt) || value.exportedAt <= 0) continue
+      meta[id] = { exportedAt: value.exportedAt, ...(Number.isSafeInteger(value.momentCount) && value.momentCount >= 0
+        ? { momentCount: value.momentCount } : {}) }
+    }
+  }
+  meta[space] = { exportedAt: Date.now(), ...(typeof momentCount === 'number' && Number.isSafeInteger(momentCount) && momentCount >= 0
+    ? { momentCount } : {}) }
+  try { wx.setStorageSync(LAST_BACKUP_META_KEY, { ...meta }) } catch { /* This summary is optional. */ }
+}
+
 type ZipVerification = 'verified' | 'mismatch' | 'unavailable'
 
 interface ZipIntegrity {
@@ -796,6 +822,7 @@ Page({
         try {
           if (saved.rejectedPaths || rejectedPaths.size) recovered.rejectedPaths = [...rejectedPaths]
           wx.setStorageSync(key, { ...recovered, nextPart, packages, deletedParts })
+          recordBackupSuccess(getSession()?.coupleId, info)
           if (recovered.replacedPaths !== saved.replacedPaths) {
             syncLocalFileStatus(undefined, [], undefined, recovered.replacedPaths?.filter(present).map(path => [path, 'replaced']))
           }
@@ -1373,6 +1400,7 @@ Page({
       else this.setData({ progressIssue: 'write', error: PROGRESS_WRITE_ERROR })
       return
     }
+    recordBackupSuccess(space, info)
     await this.restoreProgress(localNames)
     this.updateGenerationStatus()
   },
@@ -1624,11 +1652,15 @@ Page({
     const finish = beginOperation(this)
     if (!finish) return
     const session = activeOperation?.session
+    const sameScope = captureLocalExportScope()
+    const space = getSession()?.coupleId
+    const info = this.data.packages.some(pkg => pkg.path === path) ? this.data.info : undefined
     try {
       const result = await this.verifyZip(path, expected)
       if (this.unloaded || (session && !session.getCurrent())) return
       this.setData({ exportPath: path, exportStatus: '', exportError: '' })
       if (result === 'verified') {
+        if (sameScope()) recordBackupSuccess(space, info)
         this.unavailableExports = { ...this.unavailableExports }
         delete this.unavailableExports[path]
         const modified = zipModifiedTime(path)
@@ -1670,6 +1702,8 @@ Page({
     this.clearStaleExport()
     const sameScope = captureLocalExportScope()
     this.exportScope = sameScope
+    const space = getSession()?.coupleId
+    const info = this.data.packages.some(pkg => pkg.path === item.path) ? this.data.info : undefined
     this.setData({ exportError: '', exportPath: item.path, exportStatus: '' })
     const batchId = LOCAL_ZIP_NAME.exec(item.path.slice(item.path.lastIndexOf('/') + 1))?.[3]
     const readExportState = () => {
@@ -1730,6 +1764,7 @@ Page({
     const cancelledStatus = '已取消导出，文件仍在本机。'
     const success = () => {
       if (!finish()) return
+      recordBackupSuccess(space, info)
       const exportStatus = share ? '微信已反馈发送成功，请确认聊天中的文件已保存。' : '已保存到电脑。请在保存时选择的位置查找。'
       this.setData({ exportStatus, exportReceipts: { ...this.data.exportReceipts, [item.path]: exportStatus } })
     }
@@ -1799,7 +1834,10 @@ Page({
       this.cancelExportCheck = undefined
       if (this.unloaded || !sameScope()) { finish(); return }
       if (result === 'verified') {
-        if (!share) return openExport()
+        if (!share) {
+          recordBackupSuccess(space, info)
+          return openExport()
+        }
         if (!checkExportOption(finish) || !finish()) return
         const current = readExportState()
         if (current.blocked || current.expected?.bytes !== expected.bytes || current.expected?.sha256 !== expected.sha256 ||
@@ -1810,6 +1848,7 @@ Page({
         if (!saveLocalIntegrity(item.path, expected, true, modifiedBeforeCheck)) {
           this.verifiedForExport = { ...this.verifiedForExport, [item.path]: { ...expected, modified: modifiedBeforeCheck } }
         }
+        recordBackupSuccess(space, info)
         this.setData({ exportStatus: '校验通过，请再次轻点发到聊天。' })
         return
       }
@@ -1825,7 +1864,9 @@ Page({
   },
   onSaveToDisk(e: WechatMiniprogram.BaseEvent) {
     const path = e.currentTarget.dataset.path
-    const item = this.data.localPackages.find(pkg => pkg.path === path) || this.data.packages.find(pkg => pkg.path === path)
+    const local = this.data.localPackages.find(pkg => pkg.path === path)
+    const volume = this.data.packages.find(pkg => pkg.path === path)
+    const item = local ? { ...local, bytes: volume?.bytes } : volume
     if (item) return this.shareBackupVolume(item, '保存到电脑失败，请重试', 'desktop')
   },
   onRedownloadLocal(e: WechatMiniprogram.BaseEvent) {

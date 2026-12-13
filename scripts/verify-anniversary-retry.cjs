@@ -5,6 +5,7 @@ const test = require('node:test')
 const vm = require('node:vm')
 const ts = require('typescript')
 const { render, nodes, text, button, tap, cardMenuAction, memoryEntry } = require('./verify-anniversaries-page.cjs')
+const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 const { loadCloud, post } = require('./verify-map-boundaries.cjs')
 
 const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8')
@@ -238,7 +239,8 @@ function fixture({ oldCloud = false, oldEditCloud = false, start = '2026-11-20T0
       '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
       '../../services/date': date,
       '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
-      '../../utils/haptics': { lightHaptic() {} },
+      '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet(wx),
+      '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
       '../../services/moments-list-state': {},
     }, { wx, Page: definition => { page = definition }, setTimeout: () => 1, clearTimeout() {} })
     const definition = page
@@ -1982,7 +1984,8 @@ async function dayMemoryFixture(t, moments = []) {
   evaluate(sources.page, {
     '../../services/store': store, './anniversary-store': anniversaryStore, '../../services/session': session, '../../services/page-boot': boot,
     '../../services/date': date, '../../app': app, '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
-    '../../utils/haptics': { lightHaptic() {} },
+    '../../utils/haptics': { lightHaptic() {} }, '../../utils/curated-sheet': loadCuratedSheet(wx),
+      '../../utils/partner-note-hints': { readPartnerNoteHints: async () => [] },
   }, { Page: definition => { page = definition } })
   page.setData = patch => Object.assign(page.data, patch)
   t.after(() => page.onUnload())
