@@ -49,7 +49,7 @@ function project(row, fields) {
 
 function loadCloud(moments, comments = [], {
   likes = [], failRead, sign, aggregate, sourceText = source, memberB, momentOrderVersion = 3, momentTimeVersion = 1,
-  onMomentDocRead, momentQueryVersion, measureFile, usageVersion = 2, usage, hasCapsules, now,
+  onMomentDocRead, momentQueryVersion, measureFile, usageVersion = 2, usage, hasCapsules, now, cloudEnv = {},
 } = {}) {
   const records = {
     couples: [{ _id: coupleId, memberA: { openid: owner }, memberB, momentOrderVersion, momentTimeVersion, momentQueryVersion, hasCapsules,
@@ -146,7 +146,8 @@ function loadCloud(moments, comments = [], {
       callback({ statusCode: 200, headers: { 'content-length': String(measureFile(url)) }, destroy() {} })
     } }
   } }
-  const context = { exports: {}, console, setTimeout, clearTimeout, require: id => id === 'wx-server-sdk' ? cloud
+  const context = { exports: {}, console, setTimeout, clearTimeout, process: { env: { ...cloudEnv } },
+    require: id => id === 'wx-server-sdk' ? cloud
     : id === 'https' && httpsStub ? httpsStub : id === './curated' ? require('../cloudfunctions/ours/curated') : require(id) }
   if (now) context.Date = class extends Date {
     constructor(...args) { super(...(args.length ? args : [now()])) }
@@ -361,11 +362,12 @@ function verifyJourneyAndCityBoardingPass() {
   const ts = require('typescript')
   const mini = path.join(__dirname, '../miniprogram')
   const pagePath = path.join(mini, 'subpages/map/map')
-  const componentPath = path.join(mini, 'components/footprint-map/footprint-map')
+  const componentPath = path.join(mini, 'subpages/map/components/footprint-map/footprint-map')
   const read = (base, extension) => fs.readFileSync(`${base}.${extension}`, 'utf8')
   let themeId = 'lavender'
   const modules = {
-    '../../utils/curated-sheet': { openCuratedSheet: () => 2, cancelCuratedSheet() {}, onCuratedSheetReady() {} },
+    '../../utils/curated-sheet': require('./curated-sheet-fixture.cjs').loadCuratedSheet({}),
+    '../../../../services/theme': { getThemeStyle: () => '', getThemeId: () => themeId, getMapTheme: () => ({}) },
     '../../services/theme': { getThemeStyle: () => '', getThemeId: () => themeId, getMapTheme: () => ({}) },
     '../../services/session': { getSession: () => ({ status: 'ready', openid: owner, coupleId }) },
     '../../utils/haptics': { lightHaptic: () => haptics++ },
@@ -475,8 +477,14 @@ function verifyJourneyAndCityBoardingPass() {
   page.onReelMoment({ detail: { slide } })
   assert.equal(page.data.bookmark.index, 1)
   assert.equal(page.data.bookmark.total, 2)
+  const mark = structuredClone(page.data.bookmark)
+  const previousAttempt = page.data.sheetAttempt
   page.showReel([slide, { id: 'a' }], true)
   assert.equal(page.data.reelStart.index, 0, '刷新后按 ID 找回当前照片')
+  assert.deepEqual(structuredClone(page.data.bookmark), mark, '挂载前保留断点')
+  page.onReelReady({ detail: { attempt: previousAttempt } })
+  assert.deepEqual(structuredClone(page.data.bookmark), mark, '旧放映回执不得清除断点')
+  page.onReelReady({ detail: { attempt: page.data.sheetAttempt } })
   assert.equal(page.data.bookmark, null)
   page.onCloseStationReel()
   page.onShowAllMapPlaces(event({ placeActionRevision: page.data.placeActionRevision, mapOverviewRevision: page.data.mapOverviewRevision }))
@@ -490,6 +498,11 @@ function verifyJourneyAndCityBoardingPass() {
   page.onPassportCity(event({ city: '上海市' }))
   assert.equal(page.data.passportOpen, false)
   assert.deepEqual(structuredClone(page.data.activeCity), {
+    name: '上海市', firstVisitMonth: '', stationCount: 2, memoryCount: 7,
+  }, '只有 2 条记录可核对，不能推断 7 条记录的首访时间')
+  page.data.places = stops.map(stop => stop.id === 'late' ? { ...stop, momentCount: 6 } : stop)
+  page.onFindCityPlaces(event({ city: '上海市' }))
+  assert.deepEqual(structuredClone(page.data.activeCity), {
     name: '上海市', firstVisitMonth: '2025.04', stationCount: 2, memoryCount: 7,
   })
   assert.deepEqual([...page.data.placeSearchResults].map(item => item.id), ['late', 'fallback'])
@@ -497,7 +510,7 @@ function verifyJourneyAndCityBoardingPass() {
   assert.deepEqual(structuredClone(page.data.activeCity), {
     name: '苏州市', firstVisitMonth: '2024.08', stationCount: 2, memoryCount: 4,
   })
-  assert.deepEqual(scrolls, ['#footprint-place-search', '#footprint-place-search'])
+  assert.deepEqual(scrolls, Array(3).fill('#footprint-place-search'))
   page.onClearPlaceSearch(event({ searchRevision: page.data.placeSearchRevision }))
   assert.equal(page.data.activeCity, null)
   assert.equal(page.data.placeSearchQuery, '')

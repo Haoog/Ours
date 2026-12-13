@@ -36,15 +36,16 @@ function editions(selected: ZineYear, available: number[] = []) {
 function makeSplit(a: number, b: number, label: string, unit: string) {
   const left = count(a)
   const right = count(b)
-  return { label, unit, a: numberLabel(left), b: numberLabel(right), total: left + right,
+  return { label, unit, shared: left > 0 && right > 0, a: numberLabel(left), b: numberLabel(right), total: left + right,
     aRatio: left + right ? Math.round(left / (left + right) * 1000) / 10 : 0 }
 }
 
-type Slot = { index: number; style: string }
-export function mapZine(data: AnnualZine, preferred: string[] = []) {
+type Slot = { id: string; index: number; rect: number[]; style: string; replaced?: boolean }
+export function mapZine(data: AnnualZine, preferred: string[] = [], role: 'A' | 'B' = 'A') {
   const { year, couple, summary, authorSplit, topCity, firstMoment, latestMoment } = data
-  const aName = clean(couple?.memberAName) || '我'
-  const bName = clean(couple?.memberBName) || '你'
+  const viewerB = role === 'B'
+  const aName = clean(couple?.memberAName) || (viewerB ? 'TA' : '你')
+  const bName = clean(couple?.memberBName) || (viewerB ? '你' : 'TA')
   const champion = authorSplit?.lateNightChampion
   const lateCount = count(champion?.count)
   const lateRole = champion?.role
@@ -60,6 +61,7 @@ export function mapZine(data: AnnualZine, preferred: string[] = []) {
   const pending = count(summary?.pendingCapsuleCount)
   const capsuleOnly = noMoments && pending > 0
   return {
+    viewerB, lateRole,
     slots: photoSlots(highlights.map(item => item.id), preferred), custom: preferred.length > 0,
     isAll, volume: isAll ? 'VOL. ∞' : `VOL. ${year}`, coverNumber: isAll ? '∞' : String(year),
     title: isAll ? '我们的时光年鉴' : '我们的年度特刊', names: `${aName} × ${bName}`, aName, bName,
@@ -74,7 +76,7 @@ export function mapZine(data: AnnualZine, preferred: string[] = []) {
     unlocked: numberLabel(summary?.unlockedCapsuleCount), pending: numberLabel(summary?.pendingCapsuleCount),
     splits: [makeSplit(authorSplit?.aCount, authorSplit?.bCount, '写下的回忆', '篇'),
       makeSplit(authorSplit?.aChars, authorSplit?.bChars, '写下的字', '字')],
-    lateTitle: !lateCount ? '夜深了，纸页也睡了' : lateRole ? clean(champion?.name) || (lateRole === 'A' ? aName : bName) : '两个人并列',
+    lateTitle: !lateCount ? '夜深了，纸页也睡了' : lateRole ? (lateRole === 'A' ? aName : bName) : '两个人并列',
     lateDetail: lateCount ? `${lateRole ? '' : '各写了 '}${numberLabel(lateCount)} 篇深夜回忆` : '这一期没有深夜写下的回忆。',
     lateNote: lateCount ? '有些话，等夜安静下来才落在纸上。' : '',
     city: clean(topCity?.name), cityCount: numberLabel(topCity?.count), places, moods, highlights,
@@ -85,6 +87,7 @@ export function mapZine(data: AnnualZine, preferred: string[] = []) {
 type ZineArt = ReturnType<typeof mapZine>
 
 function layoutMetrics() {
+  let windowWidth = 375
   let windowHeight = 640
   let headerTop = 24
   let headerRight = 105
@@ -92,6 +95,7 @@ function layoutMetrics() {
   try {
     const info = wx.getWindowInfo?.() ?? wx.getSystemInfoSync?.()
     if (info) {
+      windowWidth = info.windowWidth || windowWidth
       windowHeight = info.windowHeight || info.screenHeight || windowHeight
       headerTop = Math.max(0, info.statusBarHeight ?? 20)
       safeBottom = Math.max(0, info.screenHeight - (info.safeArea?.bottom ?? info.screenHeight))
@@ -106,7 +110,10 @@ function layoutMetrics() {
     // Keep the capsule clearance on runtimes without window metrics.
   }
   const folioHeight = Math.max(0, windowHeight - headerTop - safeBottom - 94)
-  return { headerTop, headerRight, safeBottom, folioHeight, compactLayout: windowHeight < 560 }
+  // The narrowest slot is 288 / 900 of the print width. Reserve room for the heading and actions.
+  const swapWidth = windowWidth <= 390 ? Math.max(125, Math.min(137, Math.floor((folioHeight - 214) * WIDTH / HEIGHT))) : 0
+  return { headerTop, headerRight, safeBottom, folioHeight, compactLayout: windowHeight < 560,
+    swapWidth, tightSave: folioHeight < 440 }
 }
 
 function photoStage<T>(start: (finish: (value?: T) => void) => void, timeout: number) {
@@ -120,8 +127,18 @@ function photoStage<T>(start: (finish: (value?: T) => void) => void, timeout: nu
 async function loadPhoto(canvas: Canvas, item: ZineArt['highlights'][number]): Promise<Photo | undefined> {
   const decode = (path: string) => photoStage<Photo>(finish => {
     const image = canvas.createImage()
-    image.onload = () => finish(image.width > 0 && image.height > 0 ? image : undefined)
-    image.onerror = () => finish()
+    const cleanup = () => {
+      image.onload = () => {}
+      image.onerror = () => {}
+    }
+    image.onload = () => {
+      cleanup()
+      finish(image.width > 0 && image.height > 0 ? image : undefined)
+    }
+    image.onerror = () => {
+      cleanup()
+      finish()
+    }
     image.src = path
   }, 3000)
   if (item.src && !item.src.startsWith('cloud://')) {
@@ -147,13 +164,13 @@ const photoLayouts = [
   [[70, 572, 458, 412], [542, 572, 288, 412], [70, 998, 288, 290], [372, 998, 458, 290]],
 ]
 function photoFrames(count: number, portraits: boolean) {
-  const frames = count === 2 && portraits ? [[70, 572, 373, 716], [457, 572, 373, 716]] : photoLayouts[Math.min(count, 4)]
-  return frames.map(([x, y, w, h]) => [x / WIDTH, y / HEIGHT, w / WIDTH, h / HEIGHT])
+  return count === 2 && portraits ? [[70, 572, 373, 716], [457, 572, 373, 716]] : photoLayouts[Math.min(count, 4)]
 }
 function photoSlots(ids: string[], preferred: string[], portraits = false): Slot[] {
   const selected = [...new Set([...preferred, ...ids])].filter(id => ids.includes(id)).slice(0, 4)
   return photoFrames(selected.length, portraits).map(([x, y, w, h], i) => ({
-    index: ids.indexOf(selected[i]), style: `left:${x * 100}%;top:${y * 100}%;width:${w * 100}%;height:${h * 100}%`,
+    id: selected[i], index: ids.indexOf(selected[i]), rect: [x, y, w, h],
+    style: `left:${x / WIDTH * 100}%;top:${y / HEIGHT * 100}%;width:${w / WIDTH * 100}%;height:${h / HEIGHT * 100}%`,
   }))
 }
 function fitLine(ctx: Context, text: string, width: number, wrap = false) {
@@ -172,7 +189,23 @@ function fitLine(ctx: Context, text: string, width: number, wrap = false) {
   return [line.trimEnd(), value.slice(line.length).trimStart()]
 }
 
-export function drawZineCard(ctx: Context, art: ZineArt, theme: ThemeId, photos: (Photo | undefined)[]) {
+function drawZineBackdrop(ctx: Context, theme: ThemeId) {
+  ctx.fillStyle = getThemeColor('--c-bg', theme)
+  ctx.fillRect(0, 0, WIDTH, HEIGHT)
+}
+
+function drawZineSlotPhoto(ctx: Context, photo: Photo | undefined, rect: number[]) {
+  const [x, y, w, h] = rect
+  if (!photo) throw new HighlightsUnavailableError()
+  const scale = Math.max(w / photo.width, h / photo.height)
+  const sw = w / scale
+  const sh = h / scale
+  try {
+    ctx.drawImage(photo, (photo.width - sw) / 2, (photo.height - sh) / 2, sw, sh, x, y, w, h)
+  } catch { throw new HighlightsUnavailableError() }
+}
+
+function drawZineChrome(ctx: Context, art: ZineArt, theme: ThemeId) {
   const color = (key: string) => getThemeColor(`--c-${key}`, theme)
   const text = (value: string, x: number, y: number, size: number, key = 'text', maxWidth = 750, serif = true) => {
     ctx.font = `${size}px ${serif ? SERIF : 'sans-serif'}`
@@ -185,18 +218,21 @@ export function drawZineCard(ctx: Context, art: ZineArt, theme: ThemeId, photos:
     ctx.fillStyle = color('text')
     if (ctx.measureText(art.names).width <= maxWidth) {
       ctx.fillText(art.names, 450, y)
-      return
+      return y + size
     }
+    const top = size > 34 ? y : y - 14
+    const lineSize = size > 34 ? 35 : 34
+    const second = top + lineSize + 6
+    ctx.font = lineSize + 'px ' + SERIF
     const suffix = ' ×'
-    ctx.fillText(fitLine(ctx, art.aName, maxWidth - ctx.measureText(suffix).width)[0] + suffix, 450, y - 12)
-    ctx.fillText(fitLine(ctx, art.bName, maxWidth)[0], 450, y - 12 + Math.ceil(size * 1.15))
+    ctx.fillText(fitLine(ctx, art.aName, maxWidth - ctx.measureText(suffix).width)[0] + suffix, 450, top)
+    ctx.fillText(fitLine(ctx, art.bName, maxWidth)[0], 450, second)
+    return second + lineSize
   }
   const line = (y: number) => {
     ctx.fillStyle = color('accent-light')
     ctx.fillRect(70, y, 760, 1)
   }
-  ctx.fillStyle = color('bg')
-  ctx.fillRect(0, 0, WIDTH, HEIGHT)
   ctx.strokeStyle = color('accent-light')
   ctx.lineWidth = 1
   ctx.strokeRect(37, 38, 826, 1524)
@@ -222,23 +258,7 @@ export function drawZineCard(ctx: Context, art: ZineArt, theme: ThemeId, photos:
   const tags = [art.city, art.moods[0]?.label].filter(Boolean)
   text(tags.join('   /   ') || '日常也值得装帧', 450, 515, 29, 'accent-deep')
 
-  const frames = photoFrames(photos.length, photos.every(photo => !!photo && photo.height > photo.width))
-  frames.forEach(([left, top, width, height], index) => {
-    const x = Math.round(left * WIDTH), y = Math.round(top * HEIGHT)
-    const w = Math.round(width * WIDTH), h = Math.round(height * HEIGHT)
-    const photo = photos[index]
-    if (photo) {
-      const scale = Math.max(w / photo.width, h / photo.height)
-      const sw = w / scale
-      const sh = h / scale
-      ctx.drawImage(photo, (photo.width - sw) / 2, (photo.height - sh) / 2, sw, sh, x, y, w, h)
-    } else {
-      ctx.fillStyle = color('surface-soft')
-      ctx.fillRect(x, y, w, h)
-      text(art.highlights[index]?.date || '时光留影', x + w / 2, y + (h - 24) / 2, 23, 'muted', w - 24)
-    }
-  })
-  if (!frames.length && !art.slots.length) {
+  if (!art.slots.length) {
     ctx.fillStyle = color('surface-soft')
     ctx.fillRect(70, 572, 760, 716)
     text('∞', 450, 822, 128, 'accent-light')
@@ -246,8 +266,14 @@ export function drawZineCard(ctx: Context, art: ZineArt, theme: ThemeId, photos:
   }
   line(1330)
   text([art.first, art.latest].filter(Boolean).join('  —  ') || '两个人的生活档案', 450, 1370, 30, 'muted')
-  names(1423, 40)
-  text('编者、作者与读者', 450, 1501, 24, 'accent-deep')
+  const signatureBottom = names(1423, 40)
+  text('编者、作者与读者', 450, signatureBottom + 16, 24, 'accent-deep')
+}
+
+export function drawZineCard(ctx: Context, art: ZineArt, theme: ThemeId, photos: (Photo | undefined)[]) {
+  drawZineBackdrop(ctx, theme)
+  photos.forEach((photo, index) => drawZineSlotPhoto(ctx, photo, art.slots[index].rect))
+  drawZineChrome(ctx, art, theme)
 }
 
 function exportPng(canvas: Canvas) {
@@ -279,18 +305,26 @@ async function makePng(art: ZineArt, theme: ThemeId, isCurrent: () => boolean) {
   canvas.width = WIDTH
   canvas.height = HEIGHT
   const context = canvas.getContext('2d') as Context
-  const selected = art.slots.map(slot => art.highlights[slot.index])
-  let card = { ...art, highlights: selected }
-  let photos = await Promise.all(selected.map(item => loadPhoto(canvas, item)))
-  if (!isCurrent()) return
-  if (art.custom && photos.some(photo => !photo)) throw new HighlightsUnavailableError()
-  if (art.highlights.length > 4 && !photos.some(Boolean)) {
-    card = { ...art, highlights: art.highlights.slice(4) }
-    photos = await Promise.all(card.highlights.map(item => loadPhoto(canvas, item)))
+  const selected = art.slots.map(slot => {
+    const photo = art.highlights[slot.index]
+    if (!photo || photo.id !== slot.id || photo.failed) throw new HighlightsUnavailableError()
+    return photo
+  })
+  // Decode and paint in pairs so at most two full-resolution bitmaps reside in memory at once.
+  let backdropDrawn = false
+  for (let i = 0; i < selected.length; i += 2) {
+    const batch = selected.slice(i, i + 2)
+    const images = await Promise.all(batch.map(item => loadPhoto(canvas, item)))
     if (!isCurrent()) return
+    if (images.some(photo => !photo)) throw new HighlightsUnavailableError()
+    if (!backdropDrawn) {
+      drawZineBackdrop(context, theme)
+      backdropDrawn = true
+    }
+    images.forEach((photo, j) => drawZineSlotPhoto(context, photo, art.slots[i + j].rect))
+    images.length = 0
   }
-  if (art.highlights.length > 0 && !photos.some(Boolean)) throw new HighlightsUnavailableError()
-  drawZineCard(context, card, theme, photos)
+  drawZineChrome(context, art, theme)
   try {
     return await exportPng(canvas)
   } catch (error) {
@@ -305,12 +339,22 @@ async function makePng(art: ZineArt, theme: ThemeId, isCurrent: () => boolean) {
   }
 }
 
+function printKey(year: ZineYear, art: ZineArt, theme: ThemeId) {
+  return JSON.stringify([year, theme, art.names, art.aName, art.bName, art.title, art.volume,
+    art.slots.map(({ id, index, rect }) => [id, rect, art.highlights[index]?.src, art.highlights[index]?.failed])])
+}
+
 Page({
   data: {
-    themeStyle: getThemeStyle(), ...layoutMetrics(), ...editions(currentZineYear()), status: 'loading' as Status,
+    darkroom: getThemeId() === 'darkroom', proofing: false, themeStyle: getThemeStyle(), ...layoutMetrics(), ...editions(currentZineYear()), status: 'loading' as Status,
     art: null as ZineArt | null, folios: FOLIOS, current: 0, pageCount: PAGE_COUNT, pageNumber: '01', progress: 100 / PAGE_COUNT, saving: false,
   },
   selectionKey: '',
+  proof: null as { key: string; filePath: string } | null,
+  hidden: false,
+  layoutConfirmed: false,
+  paintVersion: 0,
+  visibilityVersion: 0,
   portraits: new Set<string>(),
   year: currentZineYear() as ZineYear,
   available: [] as number[],
@@ -322,13 +366,26 @@ Page({
 
   onLoad(query) {
     syncTheme(this)
+    this.onThemeBoundary()
     return this.loadEdition(parseZineYear(query?.year))
   },
+  onHide() {
+    this.hidden = true
+    this.paintVersion++
+    this.visibilityVersion++
+  },
+  onThemeBoundary() {
+    const darkroom = getThemeId() === 'darkroom'
+    if (this.data.darkroom !== darkroom) this.setData({ darkroom })
+    if (this.proof && (!this.data.art || this.proof.key !== printKey(this.year, this.data.art, getThemeId()))) this.proof = null
+    this.paintLongmark()
+  },
   onShow() {
+    this.hidden = false
     this.navigation = null
     syncTheme(this)
     this.updateLayout()
-    this.paintLongmark()
+    this.onThemeBoundary()
     if (!this.owner || this.loadingEdition) return
     if (!this.owner.getCurrent() || !getVerifiedReadySession()) return this.loadEdition(this.year)
     if (!hasFreshAnnualZine(this.year, this.displayed)) return this.loadEdition(this.year, this.data.status !== 'error')
@@ -338,10 +395,12 @@ Page({
     const metrics = layoutMetrics()
     if ((Object.keys(metrics) as (keyof typeof metrics)[]).some(key => metrics[key] !== this.data[key])) this.setData(metrics, () => this.paintLongmark())
   },
-  onUnload() { this.revision++; this.owner = null; this.navigation = null },
+  onUnload() { this.hidden = true; this.proof = null; this.revision++; this.owner = null; this.navigation = null },
   async loadEdition(year: ZineYear, silent = false) {
     const revision = ++this.revision
     this.loadingEdition = true
+    this.proof = null
+    this.layoutConfirmed = false
     if (this.owner && !this.owner.getCurrent()) this.available = []
     this.year = year
     if (!silent) {
@@ -350,7 +409,7 @@ Page({
       this.setData({ ...editions(year, this.available), status: 'loading', art: null,
         current: 0, pageCount: PAGE_COUNT, pageNumber: '01', progress: 100 / PAGE_COUNT })
     }
-    this.setData({ saving: false })
+    this.setData({ saving: false, proofing: false })
     try {
       await getAppInstance().waitBoot()
       const session = getVerifiedReadySession() ?? await syncSession()
@@ -369,7 +428,7 @@ Page({
         if (Array.isArray(saved)) preferred = saved.filter(id => typeof id === 'string').slice(0, 4)
       } catch { /* Selection is optional even if storage is full or unavailable. */ }
       this.portraits = new Set()
-      const art = mapZine(data, preferred)
+      const art = mapZine(data, preferred, session.role)
       this.displayed = data
       this.available = data.availableYears || []
       const pageCount = art.capsuleOnly ? 1 : PAGE_COUNT
@@ -400,10 +459,12 @@ Page({
   },
   paintLongmark() {
     const art = this.data.art
-    if (!art || this.data.current !== PAGE_COUNT - 1 || !this.owner?.getCurrent()) return
+    const paint = ++this.paintVersion
+    if (this.hidden || !art || this.data.current !== PAGE_COUNT - 1 || !this.owner?.getCurrent()) return
     const revision = this.revision
     wx.createSelectorQuery().select('#longmark-preview').node(result => {
-      if (this.revision !== revision || !this.owner?.getCurrent() || !result?.node) return
+      if (paint !== this.paintVersion || this.hidden || this.data.current !== PAGE_COUNT - 1 ||
+          this.revision !== revision || !this.owner?.getCurrent() || !result?.node) return
       const canvas = result.node as WechatMiniprogram.Canvas
       canvas.width = WIDTH / 2
       canvas.height = HEIGHT / 2
@@ -420,10 +481,16 @@ Page({
     const art = this.data.art
     const { index, src } = event.currentTarget.dataset
     const photo = art?.highlights[Number(index)]
-    if (!art || art.slots.length !== 2 || !photo || src !== photo.src) return
+    if (this.layoutConfirmed || !this.owner?.getCurrent() || !art || art.slots.length !== 2 || !photo ||
+        photo.failed || src !== photo.src || !art.slots.some(slot => slot.id === photo.id)) return
     if (event.detail.height > event.detail.width) this.portraits.add(photo.id)
     else this.portraits.delete(photo.id)
-    this.setData({ 'art.slots': photoSlots(art.highlights.map(item => item.id), [], this.portraits.size === 2) })
+    const chosen = art.slots.map(slot => slot.id)
+    const slots = photoSlots(art.highlights.map(item => item.id), chosen, chosen.every(id => this.portraits.has(id)))
+    if (slots[0].style !== art.slots[0].style) {
+      this.proof = null
+      this.setData({ 'art.slots': slots })
+    }
   },
   onReplaceHighlight(event: WechatMiniprogram.BaseEvent) {
     const art = this.data.art
@@ -433,18 +500,30 @@ Page({
     const chosen = art.slots.map(item => ids[item.index])
     for (let offset = 1; offset < ids.length; offset++) {
       const next = ids[(art.slots[slot].index + offset) % ids.length]
-      if (chosen.includes(next)) continue
+      if (chosen.includes(next) || art.highlights.find(item => item.id === next)?.failed) continue
+      this.proof = null
+      this.layoutConfirmed = false
       chosen[slot] = next
-      this.setData({ 'art.slots': photoSlots(ids, chosen), 'art.custom': true })
+      const slots = photoSlots(ids, chosen)
+      slots[slot].replaced = true
+      this.setData({ 'art.slots': slots, 'art.custom': true })
       try { wx.setStorageSync(this.selectionKey, chosen) } catch { /* Retain the page selection. */ }
       tapLight()
       break
     }
   },
+  onRetryPhoto(event: WechatMiniprogram.BaseEvent) {
+    const { index, id } = event.currentTarget.dataset
+    const photo = this.data.art?.highlights[Number(index)]
+    if (!photo?.failed || photo.id !== id || !this.owner?.getCurrent() || this.data.saving) return
+    this.proof = null
+    this.setData({ [`art.highlights[${Number(index)}].failed`]: false })
+  },
   onPhotoError(event: WechatMiniprogram.BaseEvent) {
     const index = Number(event.currentTarget.dataset.index)
     const photo = this.data.art?.highlights[index]
-    if (!photo || photo.failed || event.currentTarget.dataset.src !== photo.src) return
+    if (!photo || photo.failed || !this.owner?.getCurrent() || event.currentTarget.dataset.src !== photo.src) return
+    this.proof = null
     const path = `art.highlights[${index}]`
     if (photo.fileId && photo.src !== photo.fileId) this.setData({ [`${path}.src`]: photo.fileId })
     else this.setData({ [`${path}.failed`]: true })
@@ -474,29 +553,56 @@ Page({
       success: (result: WechatMiniprogram.NavigateToSuccessCallbackResult) => result.eventChannel.emit('curatedBook', { bookTitle, ids, owner }),
     }, '暂时无法打开回忆，请重试')
   },
-  async onSave() {
+  onSave() { return this.publish('save') },
+  onPreview() { return this.publish('preview') },
+  async publish(action: 'preview' | 'save') {
     const art = this.data.art
     const owner = this.owner
-    if (!art || !owner?.getCurrent() || this.data.saving) return
+    if (!art || !owner?.getCurrent() || this.loadingEdition || this.data.saving || this.hidden) return
     const revision = this.revision
     const theme = getThemeId()
-    const isCurrent = () => revision === this.revision && !!owner.getCurrent() && getThemeId() === theme
-    this.setData({ saving: true })
+    const preview = action === 'preview'
+    const visibility = this.visibilityVersion
+    const isCurrent = () => revision === this.revision && visibility === this.visibilityVersion && !!owner.getCurrent()
+    // Preserve the exact slot order, rectangles and sources visible at tap time.
+    const snapshot = { ...art, highlights: art.highlights.map(item => ({ ...item })),
+      slots: art.slots.map(slot => ({ ...slot, rect: slot.rect.slice() })) }
+    const key = printKey(this.year, snapshot, theme)
+    const unchanged = () => !!this.data.art && key === printKey(this.year, this.data.art, getThemeId())
+    const confirmed = this.layoutConfirmed
+    this.layoutConfirmed = true
+    this.setData({ saving: true, proofing: preview })
     try {
-      const filePath = await makePng(art, theme, isCurrent)
-      if (!filePath || !isCurrent()) return
+      const filePath = this.proof?.key === key ? this.proof.filePath : await makePng(snapshot, theme, isCurrent)
+      if (!filePath || !isCurrent() || this.hidden) return
+      if (unchanged()) this.proof = { key, filePath }
+      if (preview) {
+        await new Promise<void>((resolve, reject) => wx.previewImage({
+          current: filePath, urls: [filePath], success: () => resolve(), fail: reject,
+        }))
+        return
+      }
       await new Promise<void>((resolve, reject) => wx.saveImageToPhotosAlbum({ filePath, success: () => resolve(), fail: reject }))
       if (isCurrent()) wx.showToast({ title: '已保存到相册', icon: 'success' })
     } catch (error) {
-      if (!isCurrent()) return
+      if (!isCurrent() || this.hidden) return
       if (error instanceof HighlightsUnavailableError) {
         wx.showModal({ title: '无法生成长签', content: '高光照片加载失败，请检查网络后重试',
-          confirmText: '重试', success: result => { if (result.confirm && isCurrent()) void this.onSave() },
+          confirmText: '重试', success: result => {
+            if (!result.confirm || !isCurrent() || !unchanged()) return
+            if (snapshot.slots.some(slot => snapshot.highlights[slot.index].failed)) this.turnPage(4)
+            else void this.publish(action)
+          },
         })
         return
       }
       const message = (error as { errMsg?: string } | undefined)?.errMsg || ''
       if (/\bcancel\b/i.test(message)) return
+      if (/no such file|not found|invalid file/i.test(message)) this.proof = null
+      if (preview) {
+        wx.showToast({ title: '长签预览失败，请重试', icon: 'none' })
+        return
+      }
       const permissionDenied = /auth\s+deny|auth\s+denied|authorize.*fail|permission|scope\.writePhotosAlbum/i.test(message)
       const albumDisabled = !permissionDenied && !!wx.getSetting && await new Promise<boolean>(resolve => wx.getSetting({
         success: result => resolve(result.authSetting['scope.writePhotosAlbum'] === false), fail: () => resolve(false),
@@ -510,7 +616,10 @@ Page({
         wx.showToast({ title: '长签保存失败，请重试', icon: 'none' })
       }
     } finally {
-      if (revision === this.revision) this.setData({ saving: false })
+      if (revision === this.revision) {
+        if (!this.proof && !confirmed) this.layoutConfirmed = false
+        this.setData({ saving: false, proofing: false })
+      }
     }
   },
 })

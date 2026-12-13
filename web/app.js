@@ -2650,9 +2650,10 @@ function showWxPreview(parsed, prepared, current) {
   const batchLabel = parsed.batch ? `第 ${parsed.batch.number} / ${parsed.batch.total} 批。` : '';
   $('#wx-preview-summary').textContent = `${batchLabel}已检查 ${parsed.parts} 个分卷、${parsed.records.moments.length} 条回忆：拟新增 ${toImport.length} 条，跳过 ${skipped.length} 条（其中 ${alreadyPresent.length} 条已存在）。`;
   const other = prepared.omitted;
+  const coverNotice = other.spaceCover && parsed.mediaByFileID.has(parsed.records.space.cover.fileID) ? '跳过空间扉页封面。' : '';
   const warnings = [
     ...parsed.warnings,
-    `不导入：纪念日 ${other.anniversaries} 条、评论 ${other.comments} 条、点赞 ${other.likes} 条、打卡 ${other.checkins} 条、便签 ${other.notes} 条、吐槽 ${other.rants} 条、共编合辑 ${other.curatedBooks} 个。`,
+    `不导入：纪念日 ${other.anniversaries} 条、评论 ${other.comments} 条、点赞 ${other.likes} 条、打卡 ${other.checkins} 条、便签 ${other.notes} 条、吐槽 ${other.rants} 条、共编合辑 ${other.curatedBooks} 个。${coverNotice}`,
     '缺少发生日期的旧回忆，仅在创建时间有效时按小程序使用的 UTC+8 日期还原；无有效创建时间时，网页创建时间按发生日期补记。',
     '媒体类型只根据文件头识别，无法证明文件完整可播放；仅支持 JPEG、PNG、GIF、WebP、MP4、MOV、WebM。',
     '如果不同来源复制后复用了相同的空间 ID 和原始 ID，网页无法区分，会将它们视为同一条回忆。',

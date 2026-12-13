@@ -49,6 +49,7 @@ function mount({ readMoment } = {}) {
     '../../services/moments-list-state': { markMomentsListStale() { staleMarks++ }, followMomentEdits: () => () => {} },
     '../../utils/cloud-url-cache': {},
   }
+  modules['./detail-store'] = modules['../../services/store']
   vm.runInNewContext(source, {
     require(id) {
       if (id === '../../utils/curated-sheet') return loadCuratedSheet({})

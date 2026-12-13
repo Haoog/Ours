@@ -1,0 +1,135 @@
+<view class="map-panel {{themeId === 'darkroom' ? 'map-panel--darkroom' : ''}}" wx:if="{{active}}">
+  <button wx:if="{{loadError}}" class="err-banner secondary-retry" hover-class="u-press"
+    data-retry-revision="{{retryRevision}}" bindtap="onRetryMap">
+    <text>{{loadError}}</text>
+    <text class="err-banner__retry">重试</text>
+  </button>
+  <view class="map-panel__intro">
+    <view class="map-panel__intro-row">
+      <text class="map-panel__title serif">我们的足迹</text>
+      <button class="place-all map-overview-action" hover-class="u-press"
+        data-place-entry-revision="{{placeEntryRevision}}" bindtap="onOpenFullFootprint">打开完整足迹 <ui-icon name="chevron-right" size="24" color="accent" /></button>
+    </view>
+    <text wx:if="{{!mapEmpty}}" class="map-panel__sub">每一个地点，都藏着一段只属于你们的时间。</text>
+  </view>
+  <view wx:if="{{loading && mapEmpty}}" class="map-skeleton" aria-role="status">
+    <text class="moments-skeleton-status">加载足迹…</text>
+    <view class="map-panel__map-wrap card-soft" aria-hidden="{{true}}">
+      <view class="sk-map-frame skeleton-shimmer"></view>
+    </view>
+    <view class="map-story card-soft" aria-hidden="{{true}}">
+      <view class="map-story__media skeleton-shimmer"></view>
+      <view class="map-story__body">
+        <view class="sk-line sk-line--short skeleton-shimmer"></view>
+        <view class="sk-line skeleton-shimmer"></view>
+      </view>
+    </view>
+  </view>
+  <view wx:elif="{{mapEmpty && !loadError}}" class="map-empty card-soft">
+    <empty-state class="map-empty__illustration" illustration="map" title="故事还没走到地图上"
+      subtitle="写回忆时，点「选择地点」添加你们的第一站。"
+      action-text="记下第一站" bind:action="onTapCompose" />
+  </view>
+
+  <block wx:elif="{{!mapEmpty}}">
+    <view class="map-panel__stats card-soft">
+      <view class="map-panel__stat"><text>{{mapPlaceCount}}</text><text>个地点</text></view>
+      <view class="map-panel__stat-divider"></view>
+      <view class="map-panel__stat"><text>{{mapMemoryCount}}</text><text>段回忆</text></view>
+      <view wx:if="{{mapCityCount > 0}}" class="map-panel__stat-divider"></view>
+      <view wx:if="{{mapCityCount > 0}}" class="map-panel__stat"><text>{{mapCityCount}}</text><text>座城市</text></view>
+    </view>
+
+    <view class="map-panel__map-wrap card-soft anim-card-rise">
+      <footprint-map places="{{places}}" selected-id="{{selectedMapPlaceId}}" overview="{{mapOverview}}" theme-id="{{themeId}}" bindselect="onSelectMapPlace" />
+      <view class="map-panel__stamp"><ui-icon name="heart" size="24" color="accent" /><text>一起走过</text></view>
+      <view class="map-panel__hint">点一点地图上的足迹</view>
+    </view>
+    <view class="map-place-section">
+      <view class="map-place-section__head">
+        <view><text class="map-place-section__title">地点故事</text><text class="map-place-section__sub" aria-role="status">{{loading ? '正在翻看足迹…' : '从地图或列表选一站'}}</text></view>
+        <button wx:if="{{!mapOverview}}" class="place-all map-overview-action" hover-class="u-press"
+          data-place-entry-revision="{{placeEntryRevision}}" data-map-overview-revision="{{mapOverviewRevision}}"
+          bindtap="onShowAllMapPlaces">查看全部地点</button>
+        <text wx:else class="map-place-section__count">{{mapPlaceCount}} 站</text>
+      </view>
+      <scroll-view class="map-place-chips" scroll-x enhanced show-scrollbar="{{false}}" scroll-into-view="{{selectedMapChipId}}" bindscrolltolower="onLoadMoreMapChips">
+        <view
+          wx:for="{{mapPlaceChips || places}}"
+          wx:key="id"
+          id="embedded-place-{{index}}"
+          class="map-place-chip {{selectedMapPlaceId === item.id ? 'is-on' : ''}}"
+          data-id="{{item.id}}"
+          hover-class="u-press"
+          bindtap="onTapMapPlace">
+          <ui-icon name="pin" size="26" color="accent" />
+          <view class="map-place-chip__label">
+            <text class="map-place-chip__name">{{item.name}}</text>
+            <text wx:if="{{item.chipAddress}}" class="map-place-chip__address">{{item.chipAddress}}</text>
+          </view>
+          <text wx:if="{{item.latestMomentDate && item.latestMomentDate !== '0000-00-00'}}" class="map-place-chip__address">{{item.latestMomentDate}}</text>
+          <text class="map-place-chip__count">{{item.momentCount}}</text>
+        </view>
+        <button wx:if="{{mapPlaceChipsHasMore}}" class="map-place-chip map-place-chip--more" hover-class="u-press"
+          data-place-entry-revision="{{placeEntryRevision}}" bindtap="onLoadMoreMapChips">更多地点 ›</button>
+      </scroll-view>
+
+      <view wx:if="{{selectedMapPlace}}" class="map-station-actions">
+        <button wx:if="{{!mapOverview}}" class="map-station-action map-visit-action" hover-class="u-press"
+          disabled="{{loading || !!loadError}}" aria-label="记录在{{selectedMapPlace.name}}{{selectedMapPlace.chipAddress ? '，' + selectedMapPlace.chipAddress : ''}}的一次到访"
+          data-place-id="{{selectedMapPlace.id}}" data-place-entry-revision="{{placeEntryRevision}}" bindtap="onRecordMapVisit">记一次到访</button>
+        <button class="map-station-action map-station-link" hover-class="u-press"
+          aria-label="{{'查看' + selectedMapPlace.name + (selectedMapPlace.chipAddress ? '，' + selectedMapPlace.chipAddress : '') + '所有月份的回忆'}}" data-place-id="{{selectedMapPlace.id}}"
+          data-place-entry-revision="{{placeEntryRevision}}" bindtap="onOpenMapPlace">查看本站所有月份的回忆 <ui-icon name="chevron-right" size="24" color="accent" /></button>
+      </view>
+      <view wx:if="{{selectedMapPlace}}" class="map-story card-soft anim-card-rise" hover-class="u-press"
+        data-id="{{selectedMapPlace.latestMomentId || ''}}" data-place-id="{{selectedMapPlace.id}}"
+        data-place-entry-revision="{{placeEntryRevision}}"
+        bindtap="{{deletedMoments[selectedMapPlace.latestMomentId] ? '' : 'onTapMapStory'}}">
+        <view class="map-story__media">
+          <block wx:if="{{mapCoverUrl && !mapCoverFailed}}">
+            <image wx:for="{{[mapCoverAttempt]}}" wx:key="*this" class="map-story__image"
+              src="{{mapCoverUrl}}" data-cover-attempt="{{item}}" binderror="onMapCoverError" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" />
+          </block>
+          <view wx:else class="map-story__placeholder">
+            <ui-icon name="{{selectedMapPlace.latestMomentHasVideo ? 'play' : 'photo'}}" size="40" color="accent" aria-hidden="{{true}}" />
+            <text wx:if="{{mapCoverFailed}}" class="map-story__retry" aria-role="button" aria-label="封面加载失败，重试加载封面" data-cover-attempt="{{mapCoverAttempt}}" catchtap="onRetryMapCover">封面加载失败 · 重试</text>
+            <text wx:else>{{selectedMapPlace.latestMomentHasVideo ? '一段视频回忆' : '这一站，留下过回忆'}}</text>
+          </view>
+          <view wx:if="{{selectedMapPlace.latestMomentHasVideo}}" class="map-story__tag">视频</view>
+        </view>
+        <view class="map-story__body">
+          <view class="map-story__title-row">
+            <view class="map-story__title"><ui-icon name="pin" size="32" color="accent" /><text>{{selectedMapPlace.name}}</text></view>
+            <text class="map-story__total">{{selectedMapPlace.momentCount}} 条回忆</text>
+          </view>
+          <text wx:if="{{selectedMapPlace.chipAddress || selectedMapPlace.address}}" class="map-story__address">{{selectedMapPlace.chipAddress || selectedMapPlace.address}}</text>
+          <text wx:if="{{selectedMapPlace.address && selectedMapPlace.chipAddress && selectedMapPlace.chipAddress !== selectedMapPlace.address}}" class="map-story__address">{{selectedMapPlace.address}}</text>
+          <text wx:if="{{mapStoryState === 'loading'}}" aria-role="status">正在查找本站回忆…</text>
+          <button wx:elif="{{mapStoryState === 'failed'}}" class="btn-action btn-action--ghost"
+            data-story-retry-revision="{{mapStoryRetryRevision}}" catchtap="onRetryMapStory">暂时无法找到最近回忆 · 重试</button>
+          <text class="map-story__content">{{selectedMapPlace.latestMomentContent ? selectedMapPlace.latestMomentContent : (selectedMapPlace.latestMomentHasVideo ? '一段视频，等你回看。' : '这一站，也被你们好好记住了。')}}</text>
+          <view class="map-story__foot">
+            <text>{{selectedMapPlace.latestMomentDate ? '最近记录 · ' + selectedMapPlace.latestMomentDate : '最近留下的回忆'}}</text>
+            <text wx:if="{{deletedMoments[selectedMapPlace.latestMomentId]}}" class="map-story__open" aria-role="status">{{loadError ? '这条回忆已删除，请重试刷新' : '这条回忆已删除，正在刷新'}}</text>
+            <view wx:elif="{{selectedMapPlace.latestMomentId}}" class="map-story__open">打开回忆 <ui-icon name="chevron-right" size="24" color="accent" /></view>
+            <view wx:else class="map-story__open">查看地点合辑 <ui-icon name="chevron-right" size="24" color="accent" /></view>
+          </view>
+        </view>
+      </view>
+    </view>
+
+    <view wx:if="{{selectedMapPlace && !mapOverview}}" class="map-station-links">
+      <button class="map-station-action map-station-link" hover-class="u-press"
+        data-place-id="{{selectedMapPlace.id}}" data-place-entry-revision="{{placeEntryRevision}}"
+        bindtap="onOpenFullFootprint">在完整足迹看本站 <ui-icon name="chevron-right" size="24" color="accent" /></button>
+    </view>
+    <view class="map-cities" wx:if="{{cities.length || unknownCityMomentCount}}">
+      <view class="map-cities__head"><text class="map-cities__title">城市小记</text><text>你们的故事正在变多</text></view>
+      <text wx:if="{{unknownCityMomentCount}}" class="map-city-unknown">{{unknownCityMomentCount}} 段回忆的城市未识别</text>
+      <scroll-view wx:if="{{cities.length}}" class="map-cities__list" scroll-x enhanced show-scrollbar="{{false}}">
+        <view class="map-cities__chip" wx:for="{{cities}}" wx:key="name"><text>{{item.name}}</text><text> {{item.count}} 次</text></view>
+      </scroll-view>
+    </view>
+  </block>
+</view>

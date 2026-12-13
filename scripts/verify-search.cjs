@@ -86,7 +86,9 @@ async function main() {
     constructor(...args) { super(...(args.length ? args : [now])) }
     static now() { return now }
   }
+  let networkType = 'wifi'
   const wx = {
+    getNetworkType: ({ success }) => success?.({ networkType }),
     showToast: ({ title }) => toasts.push(title),
     reLaunch: ({ url }) => redirects.push(url),
     navigateTo: ({ url }) => navigations.push(url),
@@ -131,9 +133,11 @@ async function main() {
   const date = {}
   vm.runInNewContext(transpile('miniprogram/services/date.ts'), { exports: date, Date: Clock })
   const placeLabels = {}
-  vm.runInNewContext(transpile('miniprogram/components/footprint-map/place-labels.ts'), { exports: placeLabels })
+  vm.runInNewContext(transpile('miniprogram/utils/place-labels.ts'), { exports: placeLabels })
+  const embeddedMapSource = transpile('miniprogram/subpages/map/components/embedded-map/embedded-map.ts')
+  const renderEmbeddedMap = compilePage('embedded-map', 'subpages/map/components')
   const modules = {
-    '../../components/footprint-map/place-labels': placeLabels,
+    '../../utils/place-labels': placeLabels,
     '../../services/page-boot': boot,
     '../../services/session': {
       getSession: () => session,
@@ -212,31 +216,99 @@ async function main() {
     if (typeof timer === 'symbol') recapTimers.delete(timer)
     else clearTimeout(timer)
   }
-  const runRecapWarmup = page => {
+  const runRecapWarmup = async page => {
     const timer = page.recapWarmTimer
     const callback = recapTimers.get(timer)
     assert.equal(typeof callback, 'function', '应安排 1.5 秒后的相邻月预热')
     recapTimers.delete(timer)
     callback()
+    await tick()
   }
   const newPage = (overrides = {}, pageWx = wx) => {
     let definition
+    const pageModules = { ...modules, ...overrides }
+    const storeModule = pageModules['../../services/store']
+    const mapStoreStub = {
+      listMapPlaces: (...args) => storeModule.listMapPlaces(...args),
+      getMapPlaceStory: async place => place,
+      getSelectedMapPlaceStory: async place => place,
+      mapPlaceCoverUrl: () => '',
+      rememberMapPlaceCoverFailure: (place, url, prev) => ({ place, failedUrls: [...new Set([url, ...(prev?.failedUrls ?? [])].filter(Boolean))], retry: false }),
+      resolveMapPlaceCover: async () => '',
+      sameMapPlaceCover: () => false,
+    }
     vm.runInNewContext(source, { require: id => id === '../../utils/curated-sheet' ? loadCuratedSheet(pageWx) : overrides[id] ?? modules[id], exports: {}, Page: page => { definition = page }, wx: pageWx, console, Promise, Date: Clock, Math, Number, Error, Set, setTimeout: schedule, clearTimeout: cancelTimer })
+    let compDef
+    vm.runInNewContext(embeddedMapSource, {
+      require: id => {
+        if (id === '../../../../services/session') return pageModules['../../services/session']
+        if (id === '../../../../utils/haptics') return pageModules['../../utils/haptics']
+        if (id === '../../../../utils/place-labels') return placeLabels
+        if (id === '../../map-store') return mapStoreStub
+        return {}
+      },
+      exports: {}, Component: comp => { compDef = comp }, wx: pageWx, console, Promise, Date: Clock, Math, Number, Error, Set, Map, setTimeout: schedule, clearTimeout: cancelTimer,
+    })
+    const embeddedMap = {
+      properties: Object.fromEntries(Object.entries(compDef.properties).map(([k, v]) => [k, structuredClone(v.value)])),
+      data: structuredClone(compDef.data),
+      setData(values, rendered) {
+        for (const [key, value] of Object.entries(values)) {
+          const fields = key.replace(/\[(\d+)\]/g, '.$1').split('.')
+          const field = fields.pop()
+          fields.reduce((target, part) => target[part], this.data)[field] = value
+        }
+        if (rendered) setImmediate(rendered)
+      },
+      triggerEvent(name, detail) {
+        const events = {
+          ready: 'onEmbeddedMapReady', placeselect: 'onEmbeddedMapPlaceSelect',
+          openfootprint: 'onEmbeddedMapOpenFootprint', openplace: 'onEmbeddedMapOpenPlace',
+          openstory: 'onEmbeddedMapOpenStory', recordvisit: 'onEmbeddedMapRecordVisit', compose: 'onTapCompose',
+        }
+        if (events[name] && typeof definition[events[name]] === 'function') {
+          definition[events[name]]({ detail })
+        }
+      },
+      ...compDef.methods,
+      _attached: false,
+      syncFromHost() {
+        const prev = { ...this.properties }
+        this.properties.active = definition.data.bootState === 'ready' && definition.data.viewMode === 'map'
+        this.properties.themeId = definition.data.themeId
+        this.properties.deletedMoments = definition.data.deletedMoments
+        this.properties.refreshToken = definition.data.embeddedMapRefreshToken
+        this.properties.invalidateToken = definition.data.embeddedMapInvalidateToken
+        this.properties.checkToken = definition.data.embeddedMapCheckToken
+        this.properties.resetToken = definition.data.embeddedMapResetToken
+        this.properties.hideToken = definition.data.embeddedMapHideToken
+        this.properties.restorePlaceId = definition.data.embeddedMapRestorePlaceId
+        this.properties.restoreToken = definition.data.embeddedMapRestoreToken
+        this.properties.mountAttempt = definition.data.embeddedMapAttempt
+        if (!this._attached && definition.data.embeddedMapActivated) {
+          this._attached = true
+          compDef.lifetimes.attached.call(this)
+        } else if (this._attached) {
+          if (this.properties.mountAttempt !== prev.mountAttempt) compDef.observers.mountAttempt.call(this, this.properties.mountAttempt)
+          if (this.properties.active !== prev.active) compDef.observers.active.call(this, this.properties.active)
+          if (this.properties.resetToken !== prev.resetToken) compDef.observers.resetToken.call(this, this.properties.resetToken)
+          if (this.properties.invalidateToken !== prev.invalidateToken) compDef.observers.invalidateToken.call(this, this.properties.invalidateToken)
+          if (this.properties.checkToken !== prev.checkToken) compDef.observers.checkToken.call(this, this.properties.checkToken)
+          if (this.properties.refreshToken !== prev.refreshToken) compDef.observers.refreshToken.call(this, this.properties.refreshToken)
+          if (this.properties.hideToken !== prev.hideToken) compDef.observers.hideToken.call(this, this.properties.hideToken)
+          if (this.properties.restoreToken !== prev.restoreToken) compDef.observers.restoreToken.call(this, this.properties.restoreToken)
+        }
+      },
+    }
+    definition.embeddedMap = embeddedMap
+    definition.selectComponent = selector => selector === '#embedded-map' ? embeddedMap : null
     definition.setData = function (values, rendered) {
       for (const [key, value] of Object.entries(values)) {
-        const albumPhoto = /^feedAlbumPhotos\[(\d+)\]$/.exec(key)
-        if (albumPhoto) {
-          this.data.feedAlbumPhotos[Number(albumPhoto[1])] = value
-          continue
-        }
-        const row = /^rows\[(\d+)\](?:\.(?:(scene)\.)?(\w+))?$/.exec(key)
-        if (row?.[3]) {
-          const target = this.data.rows[Number(row[1])]
-          const data = row[2] ? target.scene : target
-          data[row[3]] = value
-        } else if (row) this.data.rows[Number(row[1])] = value
-        else this.data[key] = value
+        const fields = key.replace(/\[(\d+)\]/g, '.$1').split('.')
+        const field = fields.pop()
+        fields.reduce((target, part) => target[part], this.data)[field] = value
       }
+      embeddedMap.syncFromHost()
       if (rendered) setImmediate(rendered)
     }
     // Query and pagination scenarios exercise controls with the filter panel expanded.
@@ -794,7 +866,7 @@ async function main() {
             input: input().attr.value, submitted: page.data.submittedKeyword, reads: calls.length - start, cards: cards(),
             searchButton: Boolean(button('onSearchConfirm')), draftNotice: Boolean(content('search-draft__notice')) }
         }
-        const expected = (keyword, ids) => ({ tag: 'wx-button', label: keyword ? '恢复原词' : '清空',
+        const expected = (keyword, ids) => ({ tag: 'wx-button', label: keyword ? '恢复原词' : '',
           ariaLabel: keyword ? '恢复已提交的关键词' : '清空未提交的搜索输入', input: keyword,
           submitted: keyword, reads: 0, cards: ids, searchButton: false, draftNotice: false })
         sync = deferred()
@@ -841,7 +913,7 @@ async function main() {
             const notice = textOf(button('onRestoreSearchInput'))
             if (staleRestore) dispatch(staleRestore)
             const afterStaleTap = input().attr.value
-            const root = ids.length ? searchField() : find(attr => attr.class?.split(/\s+/).includes('empty-stage'))
+            const root = ids.length ? find(attr => attr.class === 'moments-context') : find(attr => attr.class?.split(/\s+/).includes('empty-stage'))
             const clear = findNode(root, node => node.attr?.bindtap === 'onClearSearch')
             const resultStatus = ids.length ? content('search-status') : textOf(root).match(/没有符合条件的回忆.*?关键词 · 周末/)?.[0]
             const start = calls.length
@@ -1485,6 +1557,7 @@ async function main() {
   page.onSwitchView(mode('collections'))
   map.reject(new Error('过期地图错误')); await tick()
   assert.equal(page.data.secondaryError, ''); assert.equal(page.data.secondaryLoading, true)
+  assert.equal(page.embeddedMap.data.loadError, '')
   collections.resolve({ tags: [], places: [] }); await tick()
   assert.equal(page.data.secondaryLoading, false); assert.equal(page.data.secondaryError, '')
   page.onSwitchView(mode('recap')); await tick()
@@ -1494,9 +1567,9 @@ async function main() {
   recapPage.reject(new Error('过期回顾错误'))
   recapStats.resolve({ total: 0, countA: 0, countB: 0, placeCount: 0 })
   await tick()
-  assert.equal(page.data.secondaryError, ''); assert.equal(page.data.secondaryLoading, true)
+  assert.equal(page.data.secondaryError, ''); assert.equal(page.embeddedMap.data.loading, true)
   map.resolve({ places: [], cities: [] }); await tick()
-  assert.equal(page.data.secondaryLoading, false)
+  assert.equal(page.embeddedMap.data.loading, false)
   const takeMonth = (year, month) => {
     const stats = statsPending.shift()
     assert.ok(stats, `missing stats request for ${year}-${month}`)
@@ -1547,10 +1620,10 @@ async function main() {
   assert.equal(recap.data.recapLoading, false)
   assert.ok(isRecapEmpty(recap.data))
   assert.equal(statsPending.length, 0, '延迟期内没有邻月读取')
-  runRecapWarmup(recap)
+  await runRecapWarmup(recap)
   const mayWarm = takeMonth(2026, 5)
-  const julyWarm = takeMonth(2026, 7)
-  assert.equal(statsPending.length, 0)
+  assert.equal(statsPending.length, 0, '单向预热只请求 1 个邻月（向旧月）')
+  assert.equal(pending.length, 0)
   const stoppedBeforeRecapRefresh = stoppedPulls
   const addedRefresh = recap.onPullDownRefresh()
   assertRecap(recap, 0)
@@ -1630,22 +1703,19 @@ async function main() {
   const oldJune = takeMonth(2026, 6)
   pickMonth(recap, 7)
   assertRecap(recap, null)
-  assert.equal(statsPending.length, 0, 'foreground joins the warm July request')
+  const july = takeMonth(2026, 7)
+  assert.equal(statsPending.length, 0)
   oldJune.list.reject(new Error('旧月份连接失败'))
   oldJune.stats.resolve(statsFor(0))
   await tick()
   assert.equal(recap.data.secondaryError, '')
   assert.equal(recap.data.recapLoading, true)
-  assert.equal(julyWarm.stats.recapSameDay, false)
-  resolveMonth(julyWarm, 'july', 1)
+  assert.equal(july.stats.recapSameDay, true)
+  resolveMonth(july, 'july', 1)
   await tick()
-  const julySameDay = statsPending.shift()
-  assert.deepEqual([julySameDay.year, julySameDay.month, julySameDay.recapSameDay], [2026, 7, true])
-  julySameDay.resolve(statsFor(1))
-  await tick()
-  runRecapWarmup(recap)
-  resolveMonth(takeMonth(2026, 6), '', 0)
+  await runRecapWarmup(recap)
   const augustWarm = takeMonth(2026, 8)
+  assert.equal(statsPending.length, 0, '向新月翻页后只单向预热下个月（2026-08）')
   augustWarm.list.reject(new Error('预热连接失败'))
   augustWarm.stats.resolve(statsFor(2))
   await tick()
@@ -1720,14 +1790,13 @@ async function main() {
   january.onSwitchView(mode('recap'))
   resolveMonth(takeMonth(2026, 1), 'january', 1)
   await tick()
-  runRecapWarmup(january)
+  await runRecapWarmup(january)
   const decemberWarm = takeMonth(2025, 12)
-  const februaryWarm = takeMonth(2026, 2)
+  assert.equal(statsPending.length, 0, '一月向旧月方向只预热 2025-12')
   january.invalidateSecondaryViews()
   january.invalidateRecap(true)
   assertRecap(january, 1, 'january0')
   resolveMonth(decemberWarm, 'invalidated', 1)
-  resolveMonth(februaryWarm, '', 0)
   await tick()
   pickMonth(january, 2)
   assertRecap(january, null)
@@ -1741,6 +1810,38 @@ async function main() {
   assert.doesNotMatch(january.data.secondaryError, /缓存/)
   assert.equal(pending.length, 0)
   assert.equal(statsPending.length, 0)
+
+  // Weak/offline network skips neighbor prewarm while wifi warms 1 neighbor in direction and falls back at boundary.
+  for (const weakType of ['2g', '3g', 'none']) {
+    networkType = weakType
+    const weakPage = newPage()
+    weakPage.pageVisible = true
+    weakPage.likeOwner = weakPage.currentLikeOwner()
+    weakPage.setData({ bootState: 'ready', recapYear: 2026, recapMonth: 4, recapYears: [2026] })
+    weakPage.onSwitchView(mode('recap'))
+    resolveMonth(takeMonth(2026, 4), 'weak', 1)
+    await tick()
+    await runRecapWarmup(weakPage)
+    assert.equal(pending.length + statsPending.length, 0, `${weakType} 弱网跳过邻月预热`)
+    weakPage.onUnload()
+  }
+  networkType = 'wifi'
+  const boundaryPage = newPage()
+  boundaryPage.pageVisible = true
+  boundaryPage.likeOwner = boundaryPage.currentLikeOwner()
+  boundaryPage.setData({ bootState: 'ready', recapYear: 2026, recapMonth: 9, recapYears: [2026], recapCurrentMonthKey: '2026-11' })
+  boundaryPage.onSwitchView(mode('recap'))
+  resolveMonth(takeMonth(2026, 9), 'sep', 1)
+  await tick()
+  pickMonth(boundaryPage, 11)
+  resolveMonth(takeMonth(2026, 11), 'nov', 1)
+  await tick()
+  await runRecapWarmup(boundaryPage)
+  const fallbackOctWarm = takeMonth(2026, 10)
+  assert.equal(statsPending.length, 0, '到达最新月边界时回退预热上个月（1 个邻月）')
+  resolveMonth(fallbackOctWarm, 'oct', 1)
+  await tick()
+  boundaryPage.onUnload()
 
   const filteredSearch = newPage()
   filteredSearch.setData({ bootState: 'ready' })
@@ -1991,20 +2092,30 @@ async function main() {
 
   const placeMonth = newPage()
   placeMonth.pageVisible = true
+  placeMonth.likeOwner = placeMonth.currentLikeOwner()
   placeMonth.setData({
-    bootState: 'ready', viewMode: 'map', mapEmpty: false,
-    selectedMapPlace: { id: '30,121', name: '周末公园' }, mediaFilter: 'image',
+    bootState: 'ready', mediaFilter: 'image',
   })
+  placeMonth.onSwitchView(mode('map'))
+  map.resolve({ places: [{ id: '30,121', name: '周末公园', latitude: 30, longitude: 121, momentCount: 2 }], cities: [] })
+  await tick()
   const placeView = predicate => findNode(renderMoments(placeMonth.data), predicate)
-  const placeTap = (handler, root = renderMoments(placeMonth.data), matches = () => true) => {
+  const embeddedView = predicate => findNode(renderEmbeddedMap({ ...placeMonth.embeddedMap.properties, ...placeMonth.embeddedMap.data }), predicate)
+  const placeTap = (handler, root = renderMoments(placeMonth.data), matches = () => true, target = placeMonth) => {
     const binding = handler === 'onSearchConfirm' ? 'bindconfirm' : 'bindtap'
     const node = findNode(root, node => node.attr?.[binding] === handler && matches(node.attr))
     assert.ok(node, `missing compiled ${handler}`)
     const dataset = Object.fromEntries(Object.entries(node.attr)
       .filter(([key]) => key.startsWith('data-'))
       .map(([key, value]) => [key.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value]))
-    return placeMonth[node.attr[binding]]({ currentTarget: { dataset }, detail: { x: 1, y: 1 } })
+    return target[node.attr[binding]]({ currentTarget: { dataset }, detail: { x: 1, y: 1 } })
   }
+  const tapEmbeddedPlace = () => placeTap(
+    'onOpenMapPlace',
+    renderEmbeddedMap({ ...placeMonth.embeddedMap.properties, ...placeMonth.embeddedMap.data }),
+    () => true,
+    placeMonth.embeddedMap,
+  )
   const fixtureMoments = [
     { id: 'park-june', locationKey: '30,121', momentDate: '2026-06-12' },
     { id: 'park-july', locationKey: '30,121', momentDate: '2026-07-02' },
@@ -2029,9 +2140,8 @@ async function main() {
     await tick()
     assert.deepEqual(Array.from(placeMonth.data.rows, row => row.key), ids)
   }
-  placeMonth.likeOwner = placeMonth.currentLikeOwner()
-  assert.match(textOf(placeView(node => node.attr?.bindtap === 'onOpenMapPlace')), /本站所有月份/)
-  placeTap('onOpenMapPlace')
+  assert.match(textOf(embeddedView(node => node.attr?.bindtap === 'onOpenMapPlace')), /本站所有月份/)
+  tapEmbeddedPlace()
   await finishPlaceQuery('30,121', undefined, ['park-june', 'park-july'])
   const picker = () => {
     if (placeMonth.data.viewMode === 'timeline' && !placeMonth.data.timelineFiltersOpen) placeTap('onToggleTimelineFilters')
@@ -2082,14 +2192,17 @@ async function main() {
   await finishPlaceQuery(undefined, 7, ['park-july', 'pier-july', 'no-place-july'])
 
   const switchPlaceView = mode => placeTap('onSwitchView', undefined, attr => attr['data-mode'] === mode)
-  placeMonth.mapLoaded = true
   switchPlaceView('map')
-  placeTap('onOpenMapPlace')
+  map.resolve({ places: [{ id: '30,121', name: '周末公园', latitude: 30, longitude: 121, momentCount: 2 }], cities: [] })
+  await tick()
+  tapEmbeddedPlace()
   await finishPlaceQuery('30,121', undefined, ['park-june', 'park-july'])
   const parkPicker = picker()
   switchPlaceView('map')
-  placeMonth.setData({ selectedMapPlace: { id: '31,121', name: '桥边码头' } })
-  placeTap('onOpenMapPlace')
+  map.resolve({ places: [{ id: '31,121', name: '桥边码头', latitude: 31, longitude: 121, momentCount: 2 }], cities: [] })
+  await tick()
+  placeMonth.embeddedMap.setData({ selectedMapPlace: { id: '31,121', name: '桥边码头' } })
+  tapEmbeddedPlace()
   await finishPlaceQuery('31,121', undefined, ['pier-june', 'pier-july'])
   assert.notEqual(picker().attr['data-picker-revision'], parkPicker.attr['data-picker-revision'])
   await expectIgnoredPicker(parkPicker, '2026-07', 0)
@@ -2179,7 +2292,9 @@ async function main() {
   enterPlaceKeyword(' 夜 ')
   const toolbar = openSearchField()
   assert.ok(toolbar)
-  placeTap('onClearSearch', toolbar)
+  assert.equal(textOf(findNode(toolbar, node => node.attr?.bindtap === 'onSearchConfirm')), '搜索')
+  assert.equal(findNode(toolbar, node => node.attr?.bindtap === 'onClearSearch'), undefined)
+  placeTap('onClearSearch', undefined, attr => attr.class?.includes('condition-pill'))
   await finishPlaceQuery('31,121', 6, ['pier-june'], { mediaFilter: 'image' })
   const recoveredInput = placeView(node => node.tag === 'wx-input')
   assert.equal(recoveredInput.attr.value, ' 夜 ', 'toolbar clear must preserve the unsubmitted draft')
@@ -2189,7 +2304,7 @@ async function main() {
   await finishPlaceQuery('31,121', 6, ['pier-june'], photoSearch)
   assert.equal(calls.length, beforeToolbarClear + 2)
   assert.equal(placeView(node => node.tag === 'wx-input').attr.value, ' 桥边 ')
-  console.log('编译 WXML：有结果时从搜索栏清除旧词，保留草稿和组合条件，键盘确认采用最终值')
+  console.log('编译 WXML：有结果时从已选条件清除旧词，保留草稿和组合条件，键盘确认采用最终值')
 
   const placeEmptyStage = () => placeView(node => node.attr?.class?.split(/\s+/).includes('empty-stage'))
   changePlaceMonth('2026-08')
@@ -2236,8 +2351,8 @@ async function main() {
   }
   const clearPlaceSearch = () => {
     const toolbar = openSearchField()
-    assert.equal(textOf(findNode(toolbar, node => node.attr?.bindtap === 'onClearSearch')), '清除')
-    placeTap('onClearSearch', toolbar)
+    assert.equal(textOf(findNode(toolbar, node => node.attr?.bindtap === 'onRestoreSearchInput')), '恢复原词')
+    placeTap('onClearSearch', undefined, attr => attr.class?.includes('condition-pill'))
   }
   const takePlaceSearch = (keyword, fresh = false) => {
     const request = pending.shift()
@@ -2750,10 +2865,17 @@ async function main() {
     data: { ...paged.data },
     pageVisible: paged.pageVisible,
     rawMoments: paged.rawMoments,
+    feedAlbumPhotos: paged.feedAlbumPhotos.slice(),
+    albumIndex: new Map(paged.albumIndex),
     loadedQueryKey: paged.loadedQueryKey,
     likeOwner: paged.likeOwner,
     lastRefreshedAt: paged.lastRefreshedAt,
   }
+  const restoreLoadedFeed = () => Object.assign(newPage(), loadedFeed, {
+    data: structuredClone(loadedFeed.data),
+    feedAlbumPhotos: loadedFeed.feedAlbumPhotos.slice(),
+    albumIndex: new Map(loadedFeed.albumIndex),
+  })
   paged.onPageScroll({ scrollTop: viewport.scrollTop })
   paged.onHide()
   stale = true
@@ -2792,7 +2914,7 @@ async function main() {
   ]
   const restoreFailures = []
   for (const { name, phase, action, missingLayout } of round170RestoreCases) {
-    paged = Object.assign(newPage(), loadedFeed, { data: { ...loadedFeed.data } })
+    paged = restoreLoadedFeed()
     viewport.scrollTop = 2220
     paged.onPageScroll({ scrollTop: viewport.scrollTop })
     paged.onHide()
@@ -2890,7 +3012,7 @@ async function main() {
   assert.deepEqual(restoreFailures, [], 'obsolete restores must not issue pageScrollTo')
   deferMeasurement = false
 
-  paged = Object.assign(newPage(), loadedFeed, { data: { ...loadedFeed.data } })
+  paged = restoreLoadedFeed()
   enterKeyword('周末公园')
   const measureCards = viewport.cards
   const retryControl = () => findNode(pagedView(), node => node.attr?.bindtap === 'onRetry')
@@ -3129,7 +3251,7 @@ async function main() {
   await tick()
   assert.equal(pending.length, 0, '足迹下拉不请求隐藏的时间线')
   assert.notEqual(map, initialMap, '足迹下拉应立即发出足迹请求')
-  assert.equal(pulling.data.secondaryLoading, true)
+  assert.equal(pulling.embeddedMap.data.loading, true)
   const oldMapPull = map
   pulling.onSwitchView(mode('collections'))
   const newerPull = pulling.onPullDownRefresh()
@@ -3138,6 +3260,7 @@ async function main() {
   await mapPull
   assert.equal(stoppedPulls, previousStoppedPulls + 2, '旧下拉不关闭当前标签的刷新指示器')
   assert.equal(pulling.data.secondaryLoading, true)
+  assert.equal(pulling.embeddedMap.data.loadError, '')
   assert.equal(toasts.length, toastCount)
   collections.resolve({ tags: [{ key: 'travel', label: '旅行', count: 3 }], places: [] })
   await newerPull
@@ -3378,7 +3501,7 @@ async function main() {
     const draftAction = button('onRestoreSearchInput', tree)
     const scene = find(node => node.attr?.bindtap === 'onTapScene' && node.attr['data-feed-scene-revision'] !== undefined, tree)
     assert.equal(scene?.attr['data-id'] ?? null, id, label)
-    states.push([label, status ? textOf(status) : null, draftAction ? textOf(draftAction) : null])
+    states.push([label, status ? textOf(status) : null, draftAction ? textOf(draftAction) || findNode(draftAction, node => node.attr?.name === 'close')?.attr.name : null])
   }
 
   const initial = feedback.refresh()
@@ -3454,11 +3577,11 @@ async function main() {
   const weekend = '当前显示「周末」的结果'
   const refreshing = '正在搜索「周末」当前显示「周末」的结果'
   assert.deepEqual(states, [
-    ['只输入', null, '清空'], ['首次搜索', '正在搜索「周末」', null], ['查周末时继续输入', '正在搜索「周末」', draft],
+    ['只输入', null, 'close'], ['首次搜索', '正在搜索「周末」', null], ['查周末时继续输入', '正在搜索「周末」', draft],
     ['周末已返回', weekend, draft], ['保留周末卡片刷新', refreshing, draft], ['保留周末卡片重试', refreshing, draft],
     ['换词后旧卡片已撤下', '正在搜索「远山」', null], ['周末迟到时仍查远山', '正在搜索「远山」', null],
     ['远山重试失败', null, draft], ['远山再次重试', '正在搜索「远山」', draft], ['远山无结果', null, draft],
-    ['空态清除后', null, '清空'], ['清除后迟到失败', null, null], ['清除后无关键词列表', null, null],
+    ['空态清除后', null, 'close'], ['清除后迟到失败', null, null], ['清除后无关键词列表', null, null],
   ])
 
   // Drive the compiled controls so the regression covers their datasets as well as the handlers.

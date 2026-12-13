@@ -3,7 +3,7 @@
     <view class="reel__heading">
       <view class="reel__titles">
         <view class="reel__title">{{title || '回忆放映厅'}}</view>
-        <view wx:if="{{subtitle}}" class="reel__subtitle">{{subtitle}}</view>
+        <view wx:if="{{volumeLabel || subtitle}}" class="reel__subtitle">{{volumeLabel || subtitle}}</view>
       </view>
       <view class="reel__header-actions">
         <button class="reel__button reel__ambient {{ambientStatus === 'playing' ? 'reel__ambient--on' : ''}}"
@@ -40,16 +40,28 @@
 
   <view wx:if="{{current}}" class="reel__screen" bindtouchstart="onTouchStart"
     bindtouchend="onTouchEnd" bindtouchcancel="onTouchCancel" bindlongpress="onLongPress">
-    <block wx:for="{{frames}}" wx:key="index" wx:for-item="frame" wx:for-index="framePosition">
-      <image wx:if="{{frame.src}}" src="{{frame.src}}" mode="{{frame.framing === 'portrait' ? 'aspectFill' : 'aspectFit'}}"
-        bindload="onPhotoLoad" data-index="{{frame.index}}" data-src="{{frame.src}}" aria-hidden="true"
+    <block wx:for="{{frames}}" wx:key="version" wx:for-item="frame" wx:for-index="framePosition">
+      <image wx:if="{{frame.src}}" src="{{frame.src}}" mode="{{frame.framing === 'portrait' || frame.framing === 'letterbox' ? 'aspectFill' : 'aspectFit'}}"
+        bindload="onPhotoLoad" binderror="onPhotoError" data-id="{{frame.id}}" data-source="{{frame.source}}" data-version="{{frame.version}}" data-index="{{frame.index}}" data-src="{{frame.src}}" aria-hidden="true"
         class="reel__frame {{index === frame.index ? 'reel__frame--current reel__frame--' + (frame.framing === 'portrait' ? motion : frame.framing) : ''}}"
-        style="animation-duration:{{duration}}ms;animation-play-state:{{playing && !listening ? 'running' : 'paused'}}" />
+        style="{{frame.style || ''}}animation-duration:{{duration}}ms;animation-play-state:{{playing && !listening && !waiting && !failed ? 'running' : 'paused'}}" />
     </block>
     <view class="reel__zones">
       <button class="reel__zone reel__zone--prev" aria-label="上一张" data-direction="-1" catchtap="onFrameTap" aria-disabled="{{index === 0}}" />
       <button class="reel__zone reel__zone--next" aria-label="下一张" data-direction="1" catchtap="onFrameTap" aria-disabled="{{index + 1 === total}}" />
     </view>
+    <view wx:if="{{failed || (ended && (loadMoreFailed || hasMore))}}" class="reel__notice" aria-live="polite">
+      <block wx:if="{{failed}}">
+        <text>{{allUnavailable ? '这一卷暂时没有显影' : '这一张暂时没有显影'}}</text>
+        <view class="reel__recovery">
+          <button class="reel__button reel__retry" disabled="{{loadingMore}}" catchtap="onRetry">重试</button>
+          <button class="reel__button reel__skip" disabled="{{loadingMore}}" catchtap="onSkip">跳过</button>
+        </view>
+      </block>
+      <button wx:if="{{(ended || allUnavailable) && (loadMoreFailed || hasMore)}}" class="reel__button reel__more"
+        disabled="{{loadingMore}}" catchtap="onMore">{{loadingMore ? (loadMoreFailed || restartRequired ? '正在重新显影…' : '正在翻到下一卷…') : restartRequired ? '这里有了新回忆，重新放映' : loadMoreFailed ? '已放映本次读到的照片 · 重试后续' : allUnavailable ? '继续下一卷' : '这一卷放完了 · 继续下一卷'}}</button>
+    </view>
+    <view wx:elif="{{waiting}}" class="reel__notice">正在显影…</view>
   </view>
   <view wx:else class="reel__empty">还没有影像可以放映</view>
 
@@ -71,6 +83,9 @@
         aria-role="switch" aria-checked="{{voiceOn}}" catchtap="onVoice">
         <ui-icon name="mic" size="26" color="{{voiceOn ? '#FFD6B8' : '#F3E6DC'}}" />
         <text>现场声</text>
+        <view wx:if="{{listening && total > 24}}" class="reel__voice-track" aria-label="现场声进度 {{voicePercent}}%">
+          <view class="reel__voice-fill" style="width:{{voicePercent}}%" />
+        </view>
       </button>
     </view>
     <view class="reel__actions">

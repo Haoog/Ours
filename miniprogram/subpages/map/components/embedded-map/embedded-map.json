@@ -1,0 +1,8 @@
+{
+  "component": true,
+  "usingComponents": {
+    "footprint-map": "../footprint-map/footprint-map",
+    "empty-state": "/components/empty-state/empty-state",
+    "ui-icon": "/components/ui-icon/ui-icon"
+  }
+}

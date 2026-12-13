@@ -219,6 +219,7 @@ button.tag-chip {
 }
 .media-bar__btn::after,
 .grid__cell--add::after,
+.grid__cover-action::after,
 .compose-footer__receipt::after,
 .compose-saved__action::after,
 .compose-footer__submit::after,
@@ -312,13 +313,14 @@ button.grid__cell--add[disabled] {
   border: 1rpx solid rgba(var(--c-accent-rgb), 0.28);
   border-radius: 26rpx;
 }
-.voice-preview voice-wave { pointer-events: none; }
-/* 试听按钮铺满声波条，原有加载取消和附件校验仍由页面处理。 */
+/* 对齐 voice-wave 的内边距、标签行及左侧播放键。 */
 button.voice-preview__control {
   position: absolute;
-  inset: 0;
+  left: 20rpx;
+  top: 52rpx;
   z-index: 1;
-  width: 100%;
+  width: 44px;
+  height: 44px;
   min-height: 44px;
   margin: 0;
   padding: 0;
@@ -328,7 +330,6 @@ button.voice-preview__control {
 }
 button.voice-preview__control::after { border: 0; }
 button.voice-preview__control.u-press { opacity: 1; transform: none; }
-.voice-preview:active > voice-wave { opacity: 0.92; transform: scale(0.992); }
 
 .compose-photo-grid {
   display: flex;

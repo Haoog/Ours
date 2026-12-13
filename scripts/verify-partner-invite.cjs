@@ -16,6 +16,7 @@ const pageSource = compile('miniprogram/pages/bind/bind.ts')
 const pageBootSource = compile('miniprogram/services/page-boot.ts')
 const sessionSource = compile('miniprogram/services/session.ts')
 const storeSource = compile('miniprogram/services/store.ts')
+const bindStoreSource = compile('miniprogram/pages/bind/bind-store.ts')
 const cloudSource = compile('miniprogram/services/cloud-api.ts')
 const pageTemplate = fs.readFileSync(path.join(root, 'miniprogram/pages/bind/bind.wxml'), 'utf8')
 const serverSource = fs.readFileSync(path.join(root, 'cloudfunctions/ours/index.js'), 'utf8')
@@ -263,7 +264,9 @@ function harness(source = serverSource) {
       }) }
       modules['../../services/page-boot'] = load(pageBootSource)
     }
+    modules['../../services/cloud-api'] = modules['./cloud-api']
     modules['../../services/store'] = load(storeSource)
+    modules['./bind-store'] = load(bindStoreSource)
     load(pageSource)
     return {
       async signIn(user) {
@@ -1307,7 +1310,7 @@ async function verifyShareConfirmationExpiry(t) {
   const key = 'OURS_PARTNER_INVITE_V1:owner:space'
   const invite = fixture.storage.get(key)
   const pointer = await fixture.pointer('space')
-  const expiryHint = /邀请函已过期，重新准备一份吧/g
+  const expiryHint = /发送前需要重新校验，原邀请仍有效/g
   const hintCount = () => (renderedText(renderBind(page.data)).match(expiryHint) ?? []).length
   await page[bindButton(page, '校验邀请链接').bindtap]()
 

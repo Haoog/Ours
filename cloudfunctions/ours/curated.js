@@ -21,6 +21,19 @@ function mediaSummary(row) {
   return { ...(row.images?.length || row.livePhotos?.length ? { hasPhoto: true } : {}), ...(kinds.length ? { mediaLabel: kinds.join(' · ') } : {}) }
 }
 
+// Only a single book needs playback metadata. The picker shares mediaFields and mediaSummary.
+function playbackFields(row) {
+  const firstVoice = Array.isArray(row.voices) && row.voices.find(voice =>
+    typeof voice?.fileID === 'string' && voice.fileID.trim())
+  const duration = Number.isFinite(firstVoice?.duration) && firstVoice.duration > 0 ? firstVoice.duration : 0
+  const name = typeof row.location?.name === 'string' ? row.location.name.trim() : ''
+  const address = typeof row.location?.address === 'string' ? row.location.address.trim() : ''
+  return {
+    mood: row.mood || '', voices: firstVoice ? [{ fileID: firstVoice.fileID, duration }] : [],
+    ...(name || address ? { location: { name, address } } : {}),
+  }
+}
+
 function curatedService({ db, requireMember, optionalDoc, assertSpaceWriteMember, assertTextSafe, assertReadSucceeded, momentTextPreview,
   todayKey: currentDate = todayKey }) {
   async function read(openid, { coupleId, bookId }) {
@@ -63,12 +76,13 @@ function curatedService({ db, requireMember, optionalDoc, assertSpaceWriteMember
     for (let i = 0; i < book.ids.length; i += 100) {
       const ids = book.ids.slice(i, i + 100)
       const result = await db.collection('moments').where({ coupleId, _id: db.command.in(ids) })
-        .field({ _id: true, coupleId: true, kind: true, systemKind: true, unlockDate: true, authorRole: true, content: true, momentDate: true, ...mediaFields }).limit(ids.length).get()
+        .field({ _id: true, coupleId: true, kind: true, systemKind: true, unlockDate: true, authorRole: true, content: true, momentDate: true,
+          ...mediaFields, mood: true, 'voices.duration': true, 'location.name': true, 'location.address': true }).limit(ids.length).get()
       for (const row of result.data) if (available(row, coupleId, today)) rows.set(row._id, row)
     }
     const items = book.ids.map(id => {
       const row = rows.get(id)
-      return row ? { ...momentTextPreview(row), authorRole: row.authorRole, ...mediaSummary(row) } : { id, unavailable: true }
+      return row ? { ...momentTextPreview(row), authorRole: row.authorRole, ...mediaSummary(row), ...playbackFields(row) } : { id, unavailable: true }
     })
     return { id: book.id, title: book.title, version: book.version, items }
   }

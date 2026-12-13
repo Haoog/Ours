@@ -20,7 +20,8 @@ interface IAppOption {
   resolvePendingInvite(retry: boolean): Promise<'none' | 'pending' | 'resolved'>
   waitEntryNavigation(): Promise<void>
   openJoinedHome(inviteKey: string): void
-  redirectToSetup(): void
+  setupNavigationRevision(): number
+  redirectToSetup(since?: number): Promise<EntryResult>
   takeDetailReturn(): (() => string | undefined) | undefined
 }
 
@@ -46,11 +47,21 @@ const inviteOutcomeMessages = {
   invalid: '邀请链接已失效',
   expired: '邀请链接已过期',
 }
-let entryNavigation: Promise<void> | null = null
+type EntryResult = 'success' | 'failed' | 'stale'
+let entryNavigation: { url: string; result: Promise<EntryResult> } | null = null
+let setupRevision = 0
+let lastSetupResult: Promise<EntryResult> | undefined
+let retryDetail: { id: string; target: () => string | undefined } | undefined
 let retryHomeInviteKey: string | undefined
 
 function consumedInviteKey(token: string, session = getSession()): string {
   return JSON.stringify([token, session?.openid, session?.coupleId, session?.role, session?.status])
+}
+
+function isValidDetailDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2}$/.test(value)) return false
+  const parsed = new Date(`${value}T00:00:00Z`)
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
 }
 
 function currentPage() {
@@ -63,18 +74,30 @@ function currentPage() {
   }>) | undefined
 }
 
-function relaunchEntry(url: string, onFailure?: () => void) {
-  if (entryNavigation) return
-  entryNavigation = new Promise<void>(resolve => {
+function relaunchEntry(url: string, onFinish: (result: EntryResult) => void): Promise<EntryResult> {
+  if (entryNavigation) return entryNavigation.url === url ? entryNavigation.result : Promise.resolve('stale')
+  const source = currentPage()
+  const isCurrentAccount = captureSessionAccount()
+  let settle!: (result: EntryResult) => void
+  const task = { url, result: new Promise<EntryResult>(resolve => { settle = resolve }) }
+  entryNavigation = task
+  // 先登记再调用原生接口，兼容同步异常和 fail / complete 重复回执。
+  const finish = (success: boolean) => {
+    if (entryNavigation !== task) return
+    entryNavigation = null
+    const page = currentPage()
+    const stale = !isCurrentAccount() || (!success && !!source && source !== page)
+    const result = stale ? 'stale' : success ? 'success' : 'failed'
+    settle(result)
+    onFinish(result)
+  }
+  try {
     wx.reLaunch({
-      url,
-      success: () => resolve(),
-      fail: () => {
-        onFailure?.()
-        resolve()
-      },
+      url, success: () => finish(true), fail: () => finish(false),
+      complete: result => finish(result?.errMsg === 'reLaunch:ok'),
     })
-  }).finally(() => { entryNavigation = null })
+  } catch { finish(false) }
+  return task.result
 }
 
 App<IAppOption>({
@@ -303,7 +326,7 @@ App<IAppOption>({
   },
 
   waitEntryNavigation() {
-    return entryNavigation ?? Promise.resolve()
+    return entryNavigation?.result.then(() => {}) ?? Promise.resolve()
   },
 
   openJoinedHome(inviteKey) {
@@ -311,15 +334,26 @@ App<IAppOption>({
     retryHomeInviteKey = undefined
     const route = currentPage()?.route
     if (route === 'pages/setup/setup' || route === 'pages/home/home') return
-    relaunchEntry('/pages/home/home', () => {
+    relaunchEntry('/pages/home/home', result => {
+      if (result !== 'failed') return
       retryHomeInviteKey = inviteKey
       wx.showToast({ title: '未能进入首页，可重新打开邀请卡重试', icon: 'none' })
     })
   },
 
-  redirectToSetup() {
+  // 页面可能在 waitBoot 或 syncSession 期间错过原生接口的同步回执。
+  setupNavigationRevision() {
+    return entryNavigation?.url === '/pages/setup/setup' ? setupRevision - 1 : setupRevision
+  },
+
+  redirectToSetup(since) {
+    if (since !== undefined && since < setupRevision && lastSetupResult) return lastSetupResult
     const page = currentPage()
-    if (entryNavigation || pendingDetailReturn || page?.route === 'pages/setup/setup') return
+    const setupUrl = '/pages/setup/setup'
+    if (entryNavigation) return entryNavigation.url === setupUrl ? entryNavigation.result : Promise.resolve('stale')
+    if (page?.route === 'pages/setup/setup') return Promise.resolve('success')
+    if (pendingDetailReturn?.()) return Promise.resolve('success')
+    pendingDetailReturn = undefined
 
     const query = page?.route === detailRoute ? page.options ?? launchDetailQuery
       : !page ? launchDetailQuery : undefined
@@ -328,13 +362,26 @@ App<IAppOption>({
       let url = `/${detailRoute}?id=${encodeURIComponent(id)}`
       if (query?.tag) url += `&tag=${encodeURIComponent(query.tag)}`
       if (query?.filters) url += `&filters=${encodeURIComponent(query.filters)}`
+      const sameTarget = !query?.id || id === query.id
+      if (sameTarget && query?.homeVoice === '1') url += '&homeVoice=1'
+      if (sameTarget && isValidDetailDate(query?.homeSameDay)) url += `&homeSameDay=${encodeURIComponent(query.homeSameDay)}`
       const isCurrentAccount = captureSessionAccount()
-      pendingDetailReturn = () => isCurrentAccount() ? url : undefined
+      pendingDetailReturn = retryDetail?.id === id && retryDetail.target() ? retryDetail.target
+        : () => isCurrentAccount() ? url : undefined
     }
-    relaunchEntry('/pages/setup/setup', () => {
-      pendingDetailReturn = undefined
-      currentPage()?.onEntryNavigationFailed?.()
+    retryDetail = undefined
+    const target = pendingDetailReturn
+    setupRevision++
+    lastSetupResult = relaunchEntry(setupUrl, result => {
+      if (result !== 'success' && pendingDetailReturn === target) {
+        pendingDetailReturn = undefined
+        if (result === 'failed') {
+          if (id && target) retryDetail = { id, target }
+          currentPage()?.onEntryNavigationFailed?.()
+        }
+      }
     })
+    return lastSetupResult
   },
 
   takeDetailReturn() {

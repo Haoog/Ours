@@ -65,11 +65,13 @@
       </scroll-view>
     </view>
     <view wx:if="{{!canvasError && (loading || failedCount || selectedCount < 2)}}" class="film-status" aria-role="status">
-      <text>{{loading ? '正在加载照片…' : (failedCount ? '有 ' + failedCount + ' 张照片加载失败' : '请至少选两张照片')}}{{!loading && failedCount && selectedCount - failedCount < 2 ? '，至少需两张加载成功才能保存' : ''}}</text>
-      <button wx:if="{{!loading && failedCount}}" class="film-link" bindtap="onRetryPhotos" disabled="{{busy}}">重试</button>
+      <text>{{loading ? '正在加载照片…' : (failedCount ? '第 ' + failedSlots + ' 格未冲印成功（有 ' + failedCount + ' 张照片加载失败）' : '请至少选两张照片')}}{{!loading && failedCount && selectedCount - failedCount < 2 ? '，至少需两张加载成功才能保存' : ''}}</text>
+      <button wx:if="{{!loading && failedCount}}" class="film-link" bindtap="onRetryPhotos" disabled="{{busy || previewing}}">重试失败照片</button>
+      <button wx:if="{{!loading && failureToken && selectedCount - failedCount >= 2}}" class="film-link" bindtap="onSaveWithBlanks"
+        data-token="{{failureToken}}" disabled="{{busy || previewing}}">保留空格保存</button>
     </view>
     <view class="film-actions">
-      <button class="film-link" bindtap="onPreviewLarge" disabled="{{busy || previewing || loading || filmError || canvasError}}">预览大图</button>
+      <button class="film-link" bindtap="onPreviewLarge" disabled="{{busy || previewing || loading || filmError || canvasError || selectedCount - failedCount < 2}}">{{failedCount && selectedCount - failedCount >= 2 ? '重试冲印' : '预览大图'}}</button>
       <button class="film-save" bindtap="onSave" loading="{{busy}}" disabled="{{busy || previewing || loading || filmError || canvasError || selectedCount - failedCount < 2}}"
         hover-class="u-press">{{busy ? '正在冲印…' : '保存到相册'}}</button>
     </view>

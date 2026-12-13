@@ -1,5 +1,5 @@
-// pages/profile/profile.ts —— 我们
-
+import { buildCoverRenderStyle, peekCoupleCoverUrl, resolveCoupleCoverUrl, invalidateCoupleCoverUrl } from '../../utils/couple-cover'
+import { readTodayPickedTicket } from '../../utils/picked-ticket'
 import { cancelCuratedSheet, onCuratedSheetReady, openCuratedSheet } from '../../utils/curated-sheet'
 import {
   getCouple,
@@ -17,7 +17,7 @@ import { invalidateCachedUrl, peekCachedUrl, resolveCloudUrl, resolveCloudUrls }
 import { pickLocalAvatar } from '../../utils/avatar'
 import { getAppInstance } from '../../app'
 import { lightHaptic } from '../../utils/haptics'
-import { getHomeWriteRevision } from '../../services/cloud-api'
+import { getCoupleCoverWriteRevision, getHomeWriteRevision } from '../../services/cloud-api'
 import { openMomentsContext } from '../../services/moments-list-state'
 import { getThemeId, getThemeStyle, isAutoDarkroomEnabled, setAutoDarkroomEnabled, setTheme, syncTheme, THEME_OPTIONS, ThemeId } from '../../services/theme'
 import { captureCoupleWriteSession, captureSessionAccount, getSession, getVerifiedReadySession, isReadySessionFresh, syncSession } from '../../services/session'
@@ -50,6 +50,10 @@ interface EditFailure {
 }
 
 const PROFILE_READ_TTL_MS = 15_000
+const COVER_FADE_CLEANUP_MS = 200
+function readCoverWriteRevision(): number | undefined {
+  return typeof getCoupleCoverWriteRevision === 'function' ? getCoupleCoverWriteRevision() : 0
+}
 const nicknameModalFailure = '未能打开昵称编辑，请重试'
 const nicknameSaveFailure = '昵称保存失败，点击编辑重试'
 const profileWriteFields = ['startDate', 'nickname', 'avatar'] as const
@@ -104,7 +108,15 @@ function getSpaceStats(couple: NonNullable<ReturnType<typeof getCouple>>) {
   return colophon ? { momentCount, colophon } : null
 }
 
+function coverPair() {
+  const s = getSession()
+  return s?.coupleCoverSupported === true && s.couple?.memberB ? s.couple : null
+}
+
 const emptyProfile = {
+  coupleCoverSupported: false,
+  cover: null as null | { src: string; style: string; token: number; retry: boolean; ready: boolean },
+  coverOutgoing: null as null | { src: string; style: string; token: number },
   spaceStats: null as ReturnType<typeof getSpaceStats>,
   milestoneTitle: '',
   hasProfile: false,
@@ -127,12 +139,13 @@ const emptyProfile = {
   bound: false,
   partnerWechatId: '',
   wishProgress: '',
+  pickedTicket: null as ReturnType<typeof readTodayPickedTicket>,
 }
 
 function getTogetherAnniversaryText(startDate: string, today: string, bound: boolean): string {
   if (!bound || !isAnniversaryDate(startDate) || startDate > today) return ''
 
-  // Match yearly anniversaries: clamp Feb 29 to month end and keep today's occurrence.
+  // 闰日取月末，保留当天周年。
   const [startYear, month, day] = startDate.split('-').map(Number)
   const todayEpoch = Date.parse(`${today}T00:00:00Z`)
   const year = new Date(todayEpoch).getUTCFullYear()
@@ -221,6 +234,12 @@ Page({
     todayLabel: todayKey(),
   },
 
+  sameCover: null as null | (() => boolean),
+  coverFileID: '',
+  retryingCoverToken: 0,
+  coverFadeTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  coverFadeToken: 0,
+  returningFromCover: false,
   refreshVersion: 0,
   editVersion: 0,
   visible: false,
@@ -233,9 +252,9 @@ Page({
   avatarPreviewVersion: 0,
   pendingAvatarPreview: null as (() => boolean) | null,
   pendingAvatarErrors: new Map<AvatarField, number>(),
-  avatarSequence: 0,
+  imageSeq: 0,
   profileReadIssue: null as 'offline' | 'unconfirmed' | null,
-  profileConfirmationReceipt: null as { at: number; writes: number; isSessionCurrent: () => boolean } | null,
+  profileConfirmationReceipt: null as { at: number; writes: number; coverWrites: number; isSessionCurrent: () => boolean } | null,
   profileWriteNotices: {} as Partial<Record<ProfileWriteField, ProfileWriteNotice>>,
   editFailures: {} as Partial<Record<EditFailureField, EditFailure>>,
   avatarPicker: null as (() => boolean) | null,
@@ -276,29 +295,176 @@ Page({
         this.avatarFailures.add('youAvatarSrc')
         this.setData({
           youAvatarSrc: '',
-          youAvatarToken: ++this.avatarSequence,
+          youAvatarToken: ++this.imageSeq,
           profileError: this.profileLoadError(),
         })
       }
     }
     this.syncEditControls()
     if (this.data.hasProfile) this.syncProfileError()
-    if (returningFromPostcard && this.displayedScope === getProfileScope()) return
-    if (this.canReuseProfile()) return this.openPendingPostcard()
+    if (returningFromPostcard && this.displayedScope === getProfileScope()) return this.syncCover()
+    if (this.canReuseProfile()) {
+      this.openPendingPostcard()
+      this.syncCover()
+      return
+    }
+    this.returningFromCover = false
     return this.refresh(true, false, true)
+  },
+
+  onSessionRecovered() {
+    if (!this.visible) return
+    const scope = getProfileScope()
+    this.clearOtherAccountProfile(scope)
+    if (!scope || !this.data.hasProfile) return
+    const pair = getCouple()!
+    if (this.data.bound === !!pair.memberB) this.syncCover()
+    else this.renderProfileSummary(scope, pair, this.data.profileError)
+  },
+
+  clearCoverFadeTimer() {
+    clearTimeout(this.coverFadeTimer)
+    this.coverFadeTimer = undefined
+    this.coverFadeToken = 0
+  },
+
+  clearCover(coupleCoverSupported?: boolean) {
+    const supported = coupleCoverSupported ?? this.data.coupleCoverSupported
+    this.clearCoverFadeTimer()
+    this.coverFileID = ''
+    this.retryingCoverToken = 0
+    if (this.data.cover || this.data.coverOutgoing || supported !== this.data.coupleCoverSupported) {
+      this.setData({ cover: null, coverOutgoing: null, coupleCoverSupported: supported })
+    }
+  },
+
+  finishCoverFade(token: number) {
+    if (this.coverFadeToken === token) this.clearCoverFadeTimer()
+    if (!this.visible || !this.data.coverOutgoing || this.data.cover?.token !== token || !this.data.cover.ready) return
+    this.setData({ coverOutgoing: null })
+  },
+
+  scheduleCoverFadeCleanup(token: number) {
+    this.clearCoverFadeTimer()
+    this.coverFadeToken = token
+    this.coverFadeTimer = setTimeout(() => this.finishCoverFade(token), COVER_FADE_CLEANUP_MS)
+  },
+
+  pendingCoverCandidate() {
+    if (this.sameCover?.()) return null
+    const pair = coverPair()
+    const cover = pair?.cover
+    const id = cover?.fileID
+    if (typeof id !== 'string' || !/^cloud:\/\/\S+$/.test(id)) return null
+    if (!buildCoverRenderStyle(cover, 'profile', 676, 280, 'rpx')) return null
+    if (this.data.cover && this.coverFileID === id && this.data.cover.token !== this.retryingCoverToken) return null
+    if (peekCoupleCoverUrl(cover)) return null
+    return cover
+  },
+
+  async syncCover(retry = false, cacheOnly = false, prefetched?: { fileID: string; url: string }) {
+    if (!retry && this.sameCover?.()) return
+    this.sameCover = null
+    const pair = coverPair()
+    const cover = pair?.cover
+    const id = cover?.fileID
+    const style = typeof id === 'string' && /^cloud:\/\/\S+$/.test(id)
+      ? buildCoverRenderStyle(cover, 'profile', 676, 280, 'rpx') : ''
+    if (!pair || !style || !id) {
+      this.clearCover(!!pair)
+      return
+    }
+    const version = pair.coverVersion
+    const session = this.captureSession()
+    const current = (): boolean => {
+      const next = coverPair()
+      return this.sameCover === current && session() && next?.cover?.fileID === id &&
+        next.coverVersion === version && buildCoverRenderStyle(next.cover, 'profile', 676, 280, 'rpx') === style
+    }
+    if (!retry && this.data.cover && this.coverFileID === id && this.data.cover.token !== this.retryingCoverToken) {
+      this.sameCover = current
+      const patch: WechatMiniprogram.IAnyObject = {}
+      if (this.data.coupleCoverSupported !== true) patch.coupleCoverSupported = true
+      if (this.data.cover.style !== style) patch.cover = { ...this.data.cover, style }
+      if (Object.keys(patch).length) this.setData(patch)
+      return
+    }
+    const cached = (!retry && prefetched?.fileID === id && prefetched.url) || peekCoupleCoverUrl(cover)
+    if (cacheOnly && !cached) {
+      if (this.data.coupleCoverSupported !== true) this.setData({ coupleCoverSupported: true })
+      return
+    }
+    this.sameCover = current
+    if (this.data.coupleCoverSupported !== true) this.setData({ coupleCoverSupported: true })
+    const src = cached || await resolveCoupleCoverUrl(cover).catch(() => '')
+    if (!this.visible || !current()) return
+    if (!src) {
+      if (!retry) void this.syncCover(true)
+      else this.clearCover(true)
+      return
+    }
+    const prev = this.data.cover
+    const outgoing = prev?.ready && prev.token !== this.retryingCoverToken
+      ? { src: prev.src, style: prev.style, token: prev.token }
+      : this.data.coverOutgoing
+    this.clearCoverFadeTimer()
+    this.coverFileID = id
+    this.retryingCoverToken = 0
+    this.setData({
+      cover: { src, style, token: ++this.imageSeq, retry, ready: false },
+      coverOutgoing: outgoing || null,
+      coupleCoverSupported: true,
+    })
+  },
+
+  onCoverImage(e: WechatMiniprogram.BaseEvent) {
+    const { cover } = this.data
+    const token = Number(e.currentTarget.dataset.token)
+    if (!this.visible || !cover || cover.token !== token || !this.sameCover?.()) return
+    if (e.type === 'load') {
+      if (!cover.ready) this.setData({ cover: { ...cover, ready: true } })
+      if (this.data.coverOutgoing) this.scheduleCoverFadeCleanup(token)
+      return
+    }
+    if (token === this.retryingCoverToken) return
+    this.retryingCoverToken = token
+    const photo = coverPair()?.cover
+    if (photo && peekCoupleCoverUrl(photo) === cover.src) invalidateCoupleCoverUrl(photo.fileID)
+    if (!cover.retry) void this.syncCover(true)
+    else this.clearCover(true)
+  },
+
+  onCoverLayerTransitionEnd(e: WechatMiniprogram.BaseEvent & { detail?: { propertyName?: string } }) {
+    const property = e.detail?.propertyName
+    if (property && property !== 'opacity') return
+    this.finishCoverFade(Number(e.currentTarget.dataset.token))
+  },
+
+  onTapCover() {
+    if (this.data.bound && coverPair() && this.displayedScope === getProfileScope()) {
+      this.openPage('/subpages/cover/cover', '未能打开扉页，请重试', true)
+    }
   },
 
   canReuseProfile() {
     const receipt = this.profileConfirmationReceipt
+    const writes = getHomeWriteRevision()
+    const coverWrites = readCoverWriteRevision()
     if (!receipt || !this.data.bound || !this.data.hasProfile || this.data.profileConfirmation !== 'confirmed' ||
-        this.data.profileError || !receipt.isSessionCurrent() || !getSession()?.couple?.memberB) return false
+        this.data.profileError || this.profileReadIssue || this.returningFromCover ||
+        !receipt.isSessionCurrent() || !getSession()?.couple?.memberB) return false
     const age = Date.now() - receipt.at
-    return age >= 0 && age < PROFILE_READ_TTL_MS && receipt.writes === getHomeWriteRevision() &&
+    return age >= 0 && age < PROFILE_READ_TTL_MS &&
+      writes !== undefined && receipt.writes === writes &&
+      coverWrites !== undefined && receipt.coverWrites === coverWrites &&
+      !profileWriteFields.some(field => this.profileWriteNotices[field]?.isSessionCurrent()) &&
       !this.avatarPicker && !this.avatarDraft && !this.nicknameDraft && !this.dateEdit && !this.data.dateSaveFailed &&
       !this.data.avatarPickFailureMessage && !this.data.nicknameFailureMessage
   },
 
   onPullDownRefresh() {
+    if (!this.data.cover) this.sameCover = null
+    this.returningFromCover = false
     return this.refresh(true, false, true).finally(() => wx.stopPullDownRefresh())
   },
 
@@ -309,6 +475,9 @@ Page({
     if (this.postcardPreview === 'starting') this.postcardPreview = 'hidden'
     if (this.visible) this.setData({ themeShowToken: ++themeShowSequence })
     this.visible = false
+    this.clearCoverFadeTimer()
+    if (this.data.cover?.ready && this.data.coverOutgoing) this.setData({ coverOutgoing: null })
+    if (!this.data.cover?.ready) this.sameCover = null
     clearTimeout(this.midnightTimer)
     this.refreshVersion++
     this.editVersion++
@@ -318,6 +487,7 @@ Page({
   onUnload() {
     this.onHide()
     this.unloaded = true
+    this.returningFromCover = false
     this.postcardPreview = ''
     this.discardNavigation()
     this.pendingAvatarErrors.clear()
@@ -345,12 +515,24 @@ Page({
     if (this.data.wishProgress !== wishProgress) this.setData({ wishProgress })
   },
 
+  syncPickedTicket(day: string, prepare = false) {
+    const scope = getProfileScope()
+    const session = getSession()
+    const ticket = scope && scope === this.displayedScope && session?.couple?.memberB
+      ? readTodayPickedTicket(session.coupleId || '', day, scope, prepare) : null
+    if (ticket?.subtitle !== this.data.pickedTicket?.subtitle || ticket?.mode !== this.data.pickedTicket?.mode) {
+      this.setData({ pickedTicket: ticket })
+    }
+    return ticket
+  },
+
   updateCalendar() {
     clearTimeout(this.midnightTimer)
     if (!this.visible) return
     this.clearOtherAccountProfile(getProfileScope())
     const now = new Date()
     const dateEnd = todayKey(now)
+    this.syncPickedTicket(dateEnd)
     const { startDate, bound } = this.data
     const days = startDate ? daysBetween(startDate, dateEnd) : 0
     const togetherAnniversaryText = getTogetherAnniversaryText(startDate, dateEnd, bound)
@@ -374,36 +556,24 @@ Page({
     if (this.dateFailure && !this.dateFailure()) this.dateFailure = null
     if (!this.visible) return
     const draft = this.avatarDraft
-    const avatarPicking = !!this.avatarPicker
-    const avatarSaving = draft?.saving ?? false
-    const avatarRetry = !!draft && !avatarSaving
+    const avatarRetry = !!draft && !draft.saving
     if (avatarRetry && !draft.fileID && draft.path && isLocalAvatarMissing(draft.path)) draft.path = ''
-    const avatarFailed = draft?.failed ?? false
-    const avatarUnconfirmed = !!draft?.unconfirmed
-    const avatarNeedsReselect = !!draft && !draft.fileID && !draft.path
-    const avatarNeedsRefresh = !!this.profileWriteNotices.avatar?.isSessionCurrent()
-    const dateLocked = !!this.dateEdit
-    const dateNotice = this.profileWriteNotices.startDate
-    const dateNeedsRefresh = dateNotice?.kind === 'conflict' && dateNotice.isSessionCurrent()
-    const dateSaveFailed = !!this.dateFailure
-    const avatarPickFailure = this.editFailures.avatar
-    const nicknameFailure = this.editFailures.nickname
-    const avatarPickFailureMessage = avatarPickFailure?.isSessionCurrent() ? avatarPickFailure.title : ''
-    const nicknameNeedsSubmit = !!this.nicknameDraft?.needsSubmit
+    const { avatar, nickname } = this.editFailures
+    const date = this.profileWriteNotices.startDate
     const nicknameRetry = !!this.nicknameDraft?.failed
-    const nicknameFailureMessage = nicknameFailure?.isSessionCurrent() ? nicknameFailure.title : nicknameRetry ? nicknameSaveFailure : ''
-    if (avatarPicking !== this.data.avatarPicking || avatarSaving !== this.data.avatarSaving ||
-        avatarRetry !== this.data.avatarRetry || avatarFailed !== this.data.avatarFailed ||
-        avatarUnconfirmed !== this.data.avatarUnconfirmed || avatarNeedsReselect !== this.data.avatarNeedsReselect ||
-        avatarNeedsRefresh !== this.data.avatarNeedsRefresh || avatarPickFailureMessage !== this.data.avatarPickFailureMessage ||
-        nicknameFailureMessage !== this.data.nicknameFailureMessage || nicknameRetry !== this.data.nicknameRetry ||
-        nicknameNeedsSubmit !== this.data.nicknameNeedsSubmit ||
-        dateLocked !== this.data.dateLocked || dateNeedsRefresh !== this.data.dateNeedsRefresh || dateSaveFailed !== this.data.dateSaveFailed) {
-      this.setData({
-        avatarPicking, avatarSaving, avatarRetry, avatarFailed, avatarUnconfirmed, avatarNeedsReselect, avatarNeedsRefresh,
-        avatarPickFailureMessage, nicknameFailureMessage, nicknameNeedsSubmit, nicknameRetry, dateLocked, dateNeedsRefresh, dateSaveFailed,
-      })
+    const controls = {
+      avatarRetry, avatarPicking: !!this.avatarPicker, avatarSaving: !!draft?.saving,
+      avatarFailed: !!draft?.failed, avatarUnconfirmed: !!draft?.unconfirmed,
+      avatarNeedsReselect: !!draft && !draft.fileID && !draft.path,
+      avatarNeedsRefresh: !!this.profileWriteNotices.avatar?.isSessionCurrent(),
+      avatarPickFailureMessage: avatar?.isSessionCurrent() ? avatar.title : '',
+      nicknameRetry, nicknameNeedsSubmit: !!this.nicknameDraft?.needsSubmit,
+      nicknameFailureMessage: nickname?.isSessionCurrent() ? nickname.title : nicknameRetry ? nicknameSaveFailure : '',
+      dateLocked: !!this.dateEdit, dateSaveFailed: !!this.dateFailure,
+      dateNeedsRefresh: date?.kind === 'conflict' && date.isSessionCurrent(),
     }
+    const keys = Object.keys(controls) as (keyof typeof controls)[]
+    if (keys.some(k => controls[k] !== this.data[k])) this.setData(controls)
   },
 
   setEditFailure(field: EditFailureField, failure?: EditFailure) {
@@ -426,6 +596,11 @@ Page({
   clearOtherAccountProfile(scope: string) {
     if (this.displayedScope && this.displayedScope !== scope) {
       this.displayedScope = ''
+      this.sameCover = null
+      this.clearCoverFadeTimer()
+      this.coverFileID = ''
+      this.retryingCoverToken = 0
+      this.returningFromCover = false
       this.profileConfirmationReceipt = null
       this.avatarSources = {}
       this.avatarFailures = new Set<AvatarField>()
@@ -454,7 +629,7 @@ Page({
       this.setData({ profileConfirmation: 'checking' })
       if (cachedScope) {
         const cachedCouple = getCouple()
-        if (cachedCouple) this.renderProfileSummary(cachedScope, cachedCouple, this.profileLoadError())
+        if (cachedCouple) this.renderProfileSummary(cachedScope, cachedCouple, this.profileLoadError(), true)
       }
       if (!this.data.hasProfile) this.setData({ profileLoading: true, profileError: '' })
       await getAppInstance().waitBoot()
@@ -462,7 +637,7 @@ Page({
       const notices = this.profileWriteNotices
       const draft = this.nicknameDraft?.unconfirmed ? this.nicknameDraft : null
       const avatarDraft: AvatarDraft | null = this.avatarDraft
-      // Keep an earlier read from clearing a newer attempt's pending result.
+      // 旧读取不能清除新提交。
       const avatarUnconfirmed = avatarDraft?.saving ? undefined : avatarDraft?.unconfirmed
       const cachedSession = getSession()
       const verifiedSession = typeof getVerifiedReadySession === 'function' ? getVerifiedReadySession() : null
@@ -476,16 +651,18 @@ Page({
         profileWriteFields.some(field => notices[field]?.isSessionCurrent())
       const reusedSession = !force && isReadySessionFresh() ? cachedSession : null
       const writes = getHomeWriteRevision()
+      const coverWrites = readCoverWriteRevision()
       const snapshot = await syncSession(force).catch(() => null)
       if (version !== this.refreshVersion) return
-      // A superseded read can return the same snapshot, but only a fresh read reconciles writes.
+      // 仅新快照能确认写入。
       const currentSnapshot = snapshot && snapshot === getSession() ? snapshot : null
       const freshSnapshot = currentSnapshot !== cachedSession ? currentSnapshot : null
       const confirmed = freshSnapshot || (currentSnapshot && currentSnapshot === reusedSession)
       this.profileReadIssue = !snapshot ? 'offline' : !confirmed ? 'unconfirmed' : null
       if (freshSnapshot) {
-        if (freshSnapshot.couple?.memberB && writes !== undefined && writes === getHomeWriteRevision()) {
-          confirmation = { at: Date.now(), writes, isSessionCurrent: this.captureSession() }
+        if (freshSnapshot.couple?.memberB && writes !== undefined && writes === getHomeWriteRevision() &&
+            coverWrites !== undefined && coverWrites === readCoverWriteRevision()) {
+          confirmation = { at: Date.now(), writes, coverWrites, isSessionCurrent: this.captureSession() }
         }
         const remainingNotices = { ...this.profileWriteNotices }
         const dateNotice = notices.startDate
@@ -555,31 +732,49 @@ Page({
       this.setData({ youAvatarPreviewRetry: false, themAvatarPreviewRetry: false })
     }
     this.avatarFailures = new Set<AvatarField>()
-    const { me, partner } = this.renderProfileSummary(scope, couple, this.profileLoadError())
+    const { me, partner } = this.renderProfileSummary(scope, couple, this.profileLoadError(), true)
     this.openPendingPostcard()
 
     const isSessionCurrent = this.captureSession()
-    const cloudAvatars = [me.avatarUrl, partner?.avatarUrl].filter((url): url is string => !!url?.startsWith('cloud://'))
+    const uncachedAvatars = [me.avatarUrl, partner?.avatarUrl].filter(
+      (url): url is string => !!url?.startsWith('cloud://') && !(typeof peekCachedUrl === 'function' && peekCachedUrl(url)),
+    )
+    const coverCandidate = this.pendingCoverCandidate()
     const resolveAvatarUrl = typeof resolveCloudUrl === 'function' ? resolveCloudUrl : toDisplayUrl
-    const signedAvatars = cloudAvatars.length
-      ? typeof resolveCloudUrls === 'function'
-        ? resolveCloudUrls(cloudAvatars).catch((): Record<string, string> => ({}))
-        : Promise.all([...new Set(cloudAvatars)].map(async url =>
+    let signed: Record<string, string> | null = null
+    if (uncachedAvatars.length) {
+      const cloudUrls = Array.from(new Set([...uncachedAvatars, ...(coverCandidate ? [coverCandidate.fileID] : [])]))
+      signed = typeof resolveCloudUrls === 'function'
+        ? await resolveCloudUrls(cloudUrls).catch((): Record<string, string> => ({}))
+        : Object.fromEntries(await Promise.all(cloudUrls.map(async url =>
           [url, await resolveAvatarUrl(url).catch(() => '')] as const,
-        )).then(entries => Object.fromEntries(entries))
-      : null
-    const signed = signedAvatars ? await signedAvatars : null
+        )))
+    } else if (coverCandidate) {
+      void this.syncCover()
+    }
     if (version !== this.refreshVersion) return
     this.clearOtherAccountProfile(getProfileScope())
     if (!isSessionCurrent()) return
+    if (coverCandidate && uncachedAvatars.length) {
+      const currentCover = coverPair()?.cover
+      if (currentCover?.fileID === coverCandidate.fileID) {
+        const coverUrl = signed?.[coverCandidate.fileID] || ''
+        if (coverUrl) void this.syncCover(false, false, { fileID: coverCandidate.fileID, url: coverUrl })
+        else void this.syncCover(true)
+      } else {
+        void this.syncCover()
+      }
+    }
     const patch: WechatMiniprogram.IAnyObject = {}
     for (const [field, url] of [['youAvatarSrc', me.avatarUrl], ['themAvatarSrc', partner?.avatarUrl]] as const) {
       if (!url || this.avatarPreviewRetries.has(field)) continue
-      const source = url.startsWith('cloud://') ? signed?.[url] || '' : url
+      const source = url.startsWith('cloud://')
+        ? signed?.[url] || (typeof peekCachedUrl === 'function' ? peekCachedUrl(url) : '') || ''
+        : url
       if (source) {
         if (source !== this.data[field] || this.avatarSources[field] !== url) {
           patch[field] = source
-          patch[avatarTokenFields[field]] = ++this.avatarSequence
+          patch[avatarTokenFields[field]] = ++this.imageSeq
         }
         this.avatarSources[field] = url
         this.avatarFailures.delete(field)
@@ -632,13 +827,13 @@ Page({
     if (!previewRetry) this.avatarFailures.add(field)
     this.setData({
       [field]: fallback,
-      [avatarTokenFields[field]]: ++this.avatarSequence,
+      [avatarTokenFields[field]]: ++this.imageSeq,
       ...(previewRetry ? { [avatarPreviewRetryFields[field]]: true } : {}),
       profileError: this.profileLoadError(),
     })
   },
 
-  renderProfileSummary(scope: string, couple: NonNullable<ReturnType<typeof getCouple>>, profileError = '') {
+  renderProfileSummary(scope: string, couple: NonNullable<ReturnType<typeof getCouple>>, profileError = '', deferCoverSign = false) {
     const id = getIdentity()
     const { me, partner } = getRelationshipMembers()
     const confirmed = this.confirmedAvatar
@@ -652,7 +847,7 @@ Page({
       const src = cached || (sameAvatar && this.data[field]) || local || ''
       if (src !== this.data[field] || (src && !sameAvatar)) {
         avatarPatch[field] = src
-        avatarPatch[avatarTokenFields[field]] = ++this.avatarSequence
+        avatarPatch[avatarTokenFields[field]] = ++this.imageSeq
       }
       this.avatarSources[field] = url
     }
@@ -662,6 +857,8 @@ Page({
     const youNickname = me.nickname?.trim()
     const themNickname = partner?.nickname?.trim()
     this.displayedScope = scope
+    void this.syncCover(false, deferCoverSign)
+    this.syncPickedTicket(todayKey())
     this.syncWishProgress()
     this.setData({
       hasProfile: true,
@@ -741,7 +938,7 @@ Page({
       this.avatarFailures.delete(field)
       this.setData({
         [field]: src,
-        [avatarTokenFields[field]]: ++this.avatarSequence,
+        [avatarTokenFields[field]]: ++this.imageSeq,
         [avatarPreviewRetryFields[field]]: false,
         profileError: this.profileLoadError(),
       })
@@ -887,7 +1084,7 @@ Page({
     draft.release = undefined
     if (this.avatarDraft !== draft) return
     this.avatarDraft = null
-    // Use the selected image while the saved cloud file's display URL is unavailable.
+    // 签名未就绪时保留本地图。
     if (draft.isSessionCurrent() && !isLocalAvatarMissing(draft.path)) this.confirmedAvatar = draft
   },
 
@@ -985,7 +1182,7 @@ Page({
   onEditNickname() {
     this.syncEditControls()
     const isCurrent = this.captureEdit()
-    // 同一前台期间只打开一个弹窗，返页时仍可接收同会话的旧确认以保留草稿。
+    // 弹窗防重，返页后仍接收同会话的草稿。
     if (!isCurrent() || this.nicknameModal?.()) return
     const isSessionCurrent = this.captureSession()
     this.nicknameModal = isCurrent
@@ -1062,8 +1259,7 @@ Page({
       this.setProfileWriteNotice('nickname')
       if (isCurrent()) wx.showToast({ title: '已更新', icon: 'success' })
     }
-    // A merged write invalidates any pre-write session read. Keep the saved name visible
-    // and re-read while checking so the partner's profile can still become current.
+    // 写入使旧读取失效，先显示新昵称，再补读对方资料。
     if (this.visible) {
       const nickname = getIdentity().nickname?.trim()
       const youName = nickname || '你'
@@ -1119,7 +1315,7 @@ Page({
             if (this.dateEdit !== edit || !edit.isSessionCurrent()) return
             this.setProfileWriteNotice('startDate')
             if (isCurrent()) wx.showToast({ title: '已更新', icon: 'success' })
-            // A write finished after a hide/show may need to replace the earlier read.
+            // 返页读可能早于写回。
             if (this.visible) void this.refresh()
           } catch (err) {
             if (this.dateEdit !== edit || !edit.isSessionCurrent()) return
@@ -1161,10 +1357,13 @@ Page({
       isCurrent = () => isAccountCurrent() && !getProfileScope()
     }
     const navigation = this.navigation = { isCurrent }
+    const isCoverPage = url.startsWith('/subpages/cover/cover')
+    if (isCoverPage) this.returningFromCover = true
     let opened = false
     const release = () => {
       if (opened || this.navigation !== navigation) return false
       this.navigation = null
+      if (isCoverPage) this.returningFromCover = false
       return true
     }
     const fail = () => {
@@ -1233,7 +1432,10 @@ Page({
   },
 
   onTapPicks() {
-    this.openPage('/subpages/picks/picks', '未能打开今日签筒，请重试', true, true)
+    if (!this.visible) return
+    const ticket = this.syncPickedTicket(todayKey(), true)
+    const query = ticket ? '?mode=' + ticket.mode + '&ticket=1' : ''
+    this.openPage('/subpages/picks/picks' + query, '未能打开今日签筒，请重试', true, true)
   },
 
   onTapZine() {

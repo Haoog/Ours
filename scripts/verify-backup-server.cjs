@@ -949,7 +949,7 @@ async function verifyReceipts() {
   let queryWave = []
   interactionRead = (name, ids) => new Promise(resolve => {
     assert.ok(couple.spaceGate.backup?.expiresAt > now)
-    assert.equal(ids.length, 20)
+    assert.equal(ids.length, 100)
     if (!queryWave.length) setImmediate(() => {
       const current = queryWave
       queryWave = []
@@ -965,20 +965,39 @@ async function verifyReceipts() {
     assert.equal(records.moments.length, 500)
     assert.deepEqual(records.moment_comments, commentRows)
     assert.deepEqual(records.moment_likes, likeRows)
-    for (const name of ['moment_comments', 'moment_likes']) assert.equal(interactionWaves.flat().filter(value => value === name).length, 25)
-    assert.deepEqual(interactionWaves.map(wave => wave.length), [8, 8, 8, 8, 8, 8, 2])
-    console.log('PASS: 500 selected moments, 50 interaction reads in 7 lock-held waves (previously 25), peak 8')
+    for (const name of ['moment_comments', 'moment_likes']) assert.equal(interactionWaves.flat().filter(value => value === name).length, 10)
+    assert.deepEqual(interactionWaves.map(wave => wave.length), [8, 8, 2, 2])
+    console.log('PASS S3: 500 selected moments, 20 interaction reads in 4 lock-held waves (groupSize=100, previously 50 reads/7 waves), peak 8')
   } finally {
     interactionRead = undefined
     likeRows = []
+  }
+
+  // S3: global media sign timeout/network error must short-circuit without bisecting into 99 requests.
+  {
+    let signCalls = 0
+    const timeoutCloud = {
+      async getTempFileURL() {
+        signCalls++
+        throw Object.assign(new Error('ETIMEDOUT socket hang up'), { code: 'ETIMEDOUT' })
+      },
+    }
+    const fiftyFiles = Array.from({ length: 100 }, (_, i) => file(`timeout-${i}`))
+    const plannedTimeout = await planFiles(timeoutCloud, fiftyFiles)
+    assert.equal(signCalls, 1)
+    assert.equal(plannedTimeout.flat().length, 100)
+    console.log('PASS S3: global network/timeout sign error short-circuits immediately without bisection')
   }
 
   const mediaID = name => `cloud://test.bucket/moments/space/${name}.png`
   const largeID = mediaID('large'), maybeID = mediaID('unknown')
   const tooMany = Array.from({ length: 10 }, (_, index) => mediaID(`count-${index}`))
   const rows = {
-    kind: { kind: 'checkin' }, voice: { voices: [{ fileID: mediaID('voice') }] },
-    live: { livePhotos: [{ cover: mediaID('cover'), video: mediaID('live') }] },
+    kind: { kind: 'checkin' }, voice: { content: '', voices: [{ fileID: mediaID('voice') }] },
+    live: { content: '', livePhotos: [{ cover: mediaID('cover'), video: mediaID('live') }] },
+    'voice-with-text': { content: '有文字保留', voices: [{ fileID: mediaID('voice') }] },
+    'live-with-text': { content: '有实况和文字', livePhotos: [{ cover: mediaID('cover'), video: mediaID('live') }] },
+    'image-with-voice': { content: '', images: [maybeID], voices: [{ fileID: mediaID('voice') }] },
     count: { images: tooMany }, size: { images: [largeID] }, text: { content: '长'.repeat(10001) },
     shape: { images: 42, videos: [mediaID('readable-even-with-malformed-images')] },
     'invalid-content': { content: 42 }, empty: { content: ' ' },
@@ -1003,12 +1022,17 @@ async function verifyReceipts() {
     const estimated = await invoke(first, 'startBackup', { requestId: 'migration-counts-fixture', splitBatches: true })
     assert.equal(estimated.ok, true, estimated.error)
     const { textOnly, preview, excluded } = estimated.data.migration
-    assert.equal(textOnly, 1)
-    assert.equal(preview, 1)
+    assert.equal(textOnly, 2)
+    assert.equal(preview, 4)
     assert.deepEqual(Object.fromEntries(excluded.map(({ key, count }) => [key, count])), {
-      kind: 1, voice: 1, live: 1, count: 1, size: 1, text: 1, shape: 2, empty: 1,
+      kind: 1, voice: 1, count: 1, size: 1, text: 1, shape: 2, empty: 1,
     })
     assert.equal(textOnly + preview + excluded.reduce((sum, { count }) => sum + count, 0), momentRows.length)
+    // A live-only record with no usable tracks (e.g., >100MiB live cover and no text) is excluded under 'live'.
+    const liveExcluded = backupModule.summarizeWebMigration({
+      moments: [{ _id: 'unusable-live', coupleId: 'space', kind: 'post', content: '', livePhotos: [{ cover: largeID }] }],
+    }, [{ fileID: largeID, size: 100 * 1024 ** 2 + 1 }])
+    assert.deepEqual(liveExcluded, { textOnly: 0, preview: 0, excluded: [{ key: 'live', label: '无可用实况轨道', count: 1 }] })
     const { records, files, groups } = snapshots.get(estimated.data.snapshotFileID).batches[0]
     assert.deepEqual(new Set(records.moments.map(item => item._id)), new Set(Object.keys(rows)))
     assert.equal(records.moments.find(item => item._id === 'shape').images, 42)
@@ -1398,6 +1422,99 @@ async function verifyReceipts() {
   assert.equal(safe.records.space.memberA.avatarUrl, '')
   assert.deepEqual(safe.records.space.curatedBooks[0].ids, ['owned-moment'])
   console.log('PASS B2-1: backup excludes foreign avatars/media, refuses unsafe historical snapshots and receipts, and removes orphan book IDs')
+
+  // The cover is shared by every batch but its provenance belongs only to the batch containing the source.
+  const coverID = 'cloud://test.bucket/covers/space/first.jpg'
+  const frame = { x: 0.5, y: 0.25, fit: 'fill', scale: 1 }
+  const coverContent = Buffer.from([0xff, 0xd8, 0xff, 0xd9])
+  const originalContent = syntheticPng(7)
+  couple.cover = { schemaVersion: 1, fileID: coverID, bytes: coverContent.length, width: 16, height: 16,
+    home: frame, profile: frame, source: 'moment', sourceMomentId: 'owned-moment', sourceImageFileID: owned,
+    sourceDate: '2024-01-01', sourceExcerpt: '仅限来源日期' }
+  couple.mediaCleanup = {}
+  couple.backupJobs = {}
+  momentRows = [{ _id: 'owned-moment', coupleId: 'space', kind: 'post', momentDate: '2024-01-01', images: [owned] },
+    { _id: 'next-moment', coupleId: 'space', kind: 'post', momentDate: '2024-01-02', content: '下一天' }]
+  commentRows = []; likeRows = []
+  const oldSigning = sdk.getTempFileURL
+  const oldFetch = global.fetch
+  try {
+    sdk.getTempFileURL = async ({ fileList }) => ({ fileList: fileList.map(fileID => ({
+      fileID, status: 0, tempFileURL: `https://example.test/${encodeURIComponent(fileID)}`,
+    })) })
+    global.fetch = async (url, options) => {
+      const content = decodeURIComponent(new URL(url).pathname.slice(1)) === coverID ? coverContent : originalContent
+      return new Response(options.method === 'HEAD' ? null : content, { headers: { 'content-length': String(content.length) } })
+    }
+    const full = await invoke(first, 'startBackup', { ...v6Request('cover-full') })
+    assert.equal(full.ok, true, full.error)
+    const root = snapshots.get(full.data.snapshotFileID)
+    assert.equal(root.version, 6)
+    const child = snapshots.get(root.batches[0].fileID)
+    const pins = snapshots.get(full.data.snapshotFileID.replace(/snapshot\.json$/, 'pins.json'))
+    assert.deepEqual(pins.fileIDs, [owned, coverID])
+    assert.deepEqual(child.records.space.cover, couple.cover)
+    assert.deepEqual(child.files.map(file => file.fileID), [owned, coverID])
+    const range = { from: '2024-01-02', to: '2024-01-02' }
+    const narrow = await invoke(first, 'startBackup', { requestId: 'cover-without-source', dateRange: range })
+    assert.equal(narrow.ok, true, narrow.error)
+    const limited = snapshots.get(narrow.data.snapshotFileID)
+    assert.deepEqual(limited.files.map(file => file.fileID), [coverID])
+    assert.equal(limited.records.space.cover.fileID, coverID)
+    assert.doesNotMatch(JSON.stringify(limited.records), /sourceMomentId|sourceImageFileID|sourceDate|sourceExcerpt|仅限来源日期|owned-moment/)
+    const big = Array.from({ length: 6 }, (_, index) => ({ _id: index ? `other-${index}` : 'owned-moment',
+      images: [index ? `cloud://test.bucket/moments/space/images/${index}.jpg` : owned] }))
+    const fileList = [...big.flatMap(row => row.images), coverID].map((id, i) => ({ ...mediaEntry(id, i),
+      size: id === coverID ? coverContent.length : 200 * 1024 * 1024 }))
+    const batches = await planBackupBatches(sdk, { ...child.records, moments: big }, row => row.images, fileList)
+    assert(batches.length > 1)
+    for (const batch of batches) {
+      assert.equal(batch.files.filter(file => file.fileID === coverID).length, 1)
+      const included = batch.records.moments.some(row => row._id === 'owned-moment')
+      for (const field of ['sourceMomentId', 'sourceImageFileID', 'sourceDate', 'sourceExcerpt']) {
+        assert.equal(Object.hasOwn(batch.records.space.cover, field), included)
+      }
+    }
+    console.log('PASS: cover metadata stays in scope, every split batch includes the derivative and V6 pins it')
+
+    // Isolate the V6 pins from the V4 snapshot and then change the active page.
+    for (const [key, task] of Object.entries(couple.mediaCleanup)) if (task.snapshotFileID === narrow.data.snapshotFileID) delete couple.mediaCleanup[key]
+    couple.cover = null
+    couple.mediaCleanup.retired = { fileIDs: [coverID], readyAt: now }
+    downloadLog.length = 0
+    assert.equal((await invoke(second, 'runMediaCleanup')).data.deferred, 1)
+    assertDownloads(full.data.snapshotFileID.replace(/snapshot\.json$/, 'pins.json'))
+    assert(!deleted.includes(coverID))
+    const part = { snapshotFileID: full.data.snapshotFileID, batch: 1, part: 0 }
+    const listedCover = child.files.find(row => row.fileID === coverID)
+    listedCover.fileID = coverID.replace('test.bucket', 'test.foreign')
+    assert.match((await invoke(first, 'exportBackupPart', part)).error, /非本空间/)
+    listedCover.fileID = coverID
+    const receipt = await invoke(second, 'exportBackupPart', part)
+    assert.equal(receipt.ok, true, receipt.error)
+    const parsed = await parseWxBackup([new Blob([storedZips.get(receipt.data.fileID)])])
+    assert.deepEqual(Buffer.from(await parsed.mediaByFileID.get(coverID).arrayBuffer()), coverContent)
+    const prepared = await prepareWxMemories(parsed)
+    assert.equal(prepared.omitted.spaceCover, 1)
+    assert.equal(prepared.ready.length, 2)
+    assert.equal(prepared.ready[0].memory.media.length + prepared.ready[1].memory.media.length, 1)
+    assert.deepEqual(Buffer.from(await prepared.ready.flatMap(row => row.memory.media)[0].blob.arrayBuffer()), originalContent)
+    listedCover.fileID = coverID.replace('test.bucket', 'test.foreign')
+    const replace = { ...part, replaceFileID: receipt.data.fileID }
+    assert.match((await invoke(first, 'exportBackupPart', replace)).error, /非本空间/)
+    // Reclaiming an already checked ZIP never reads the modified snapshot or regenerates the archive.
+    downloadLog.length = 0
+    assert.equal((await invoke(second, 'exportBackupPart', part)).data.fileID, receipt.data.fileID)
+    assertDownloads()
+    now += day + 16 * 60000
+    momentRows = []
+    assert.equal((await invoke(second, 'runMediaCleanup')).ok, true)
+    assert(deleted.includes(coverID))
+    console.log('PASS: cover survives replacement through ZIP export, original bytes import, foreign bucket is rejected and expired pins release')
+  } finally {
+    sdk.getTempFileURL = oldSigning
+    global.fetch = oldFetch
+  }
 }
 
 ;(async () => {

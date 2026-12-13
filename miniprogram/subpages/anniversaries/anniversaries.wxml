@@ -215,7 +215,7 @@
     <block wx:for="{{list}}" wx:key="id">
     <text wx:if="{{index === 0 || item.groupKey !== list[index - 1].groupKey}}" id="anniversary-group-{{item.groupKey}}"
       class="list__heading" aria-role="heading">{{item.groupTitle}}</text>
-    <text wx:if="{{index === 0 && item.groupKey === 'upcoming'}}" class="head__sub list__upcoming-summary">从今天起 7 天内有 {{upcomingWeekCount}} 个纪念日</text>
+    <text wx:if="{{index === 0 && item.groupKey === 'upcoming' && upcomingWeekCount > 0}}" class="head__sub list__upcoming-summary">从今天起 7 天内有 {{upcomingWeekCount}} 个纪念日</text>
     <view class="item card-soft {{index === 0 && item.groupKey === 'upcoming' && editingId !== item.id ? 'item--hero' : ''}} {{focusedCard === item.id ? 'item--focused' : ''}}"
       id="{{item.id === addedAnniversaryId ? 'anniversary-just-added' : item.cardId}}">
       <view wx:if="{{nameMatchId === item.id}}" class="item__actions">

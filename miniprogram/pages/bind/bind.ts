@@ -3,7 +3,7 @@
 import {
   createPartnerInvite, getPartnerInviteBaseline, PartnerInvite, PartnerInviteRequest, PartnerInviteResult,
   PartnerInviteValidationUnavailableError, validatePartnerInvite,
-} from '../../services/store'
+} from './bind-store'
 import { ensureCloudReady } from '../../services/page-boot'
 import { captureCoupleWriteSession, getSession, syncSession } from '../../services/session'
 import { getThemeStyle, syncTheme } from '../../services/theme'
@@ -47,7 +47,10 @@ function isUsableInvite(value: unknown): value is PartnerInvite {
     typeof invite.expiresAt === 'number' && Number.isSafeInteger(invite.expiresAt) && invite.expiresAt > Date.now()
 }
 
+const expiredInvites = new Set<string>()
+
 function saveInvite(key: string, invite: PartnerInvite | null) {
+  expiredInvites.delete(key)
   localInvites.set(key, invite)
   try {
     if (invite) wx.setStorageSync(key, invite)
@@ -65,7 +68,13 @@ function readInvite(key: string): PartnerInvite | null {
     localInvites.set(key, invite)
     return invite
   }
-  if (invite) saveInvite(key, null)
+  if (invite) {
+    const { expiresAt, token } = invite as Partial<PartnerInvite>
+    saveInvite(key, null)
+    if (token && typeof expiresAt === 'number' && Number.isSafeInteger(expiresAt) && expiresAt <= Date.now()) {
+      expiredInvites.add(key)
+    }
+  }
   return null
 }
 
@@ -166,6 +175,7 @@ function requestInvite(key: string, saved?: PartnerInviteRequest): InviteOperati
 Page({
   data: {
     themeStyle: getThemeStyle(),
+    membersReady: false,
     youName: '你',
     themName: 'TA',
     startDate: '',
@@ -173,6 +183,7 @@ Page({
     inviteReady: false,
     shareRevision: 0,
     shareConfirmationExpired: false,
+    inviteExpired: false,
     offerInviteReshare: false,
     inviteLoading: true,
     invitePending: false,
@@ -187,6 +198,7 @@ Page({
     joinedNavigating: false,
     joinedNavigationError: '',
   },
+  memberScope: '',
   inviteKey: '',
   loadVersion: 0,
   expiryTimer: 0,
@@ -204,6 +216,7 @@ Page({
 
   onLoad() {
     syncTheme(this)
+    this.updateMembers(true)
   },
 
   onShow() {
@@ -231,6 +244,7 @@ Page({
     const version = ++this.loadVersion
     this.joinedNavigation = null
     const cachedSession = getSession()
+    this.updateMembers(true)
     const joinedKey = getInviteKey(cachedSession, true)
     if (joinedKey && joinedKey === this.joinedScope?.key && this.joinedScope.getCurrent()) {
       this.setData({ joinedRevision: version, joinedRefreshing: false, joinedNavigating: false, joinedNavigationError: '' })
@@ -253,6 +267,7 @@ Page({
     const ready = await ensureCloudReady(() => version === this.loadVersion).catch(() => false)
     if (version !== this.loadVersion) return
     if (!ready) {
+      this.updateMembers(true)
       this.setData({ inviteLoading: false, inviteError: '连接失败，请重试' })
       return
     }
@@ -264,6 +279,7 @@ Page({
       await syncSession(true).catch(() => null)
       if (version !== this.loadVersion) return
       if (!getCurrent() || candidateKey !== getInviteKey(getSession(), true)) {
+        this.updateMembers(true)
         this.setData({ inviteLoading: false, inviteError: '当前空间已变化，请重试' })
         return
       }
@@ -307,16 +323,22 @@ Page({
     }
   },
 
-  updateMembers() {
+  updateMembers(preview = false) {
     const session = getSession()
     const couple = session?.couple
     const me = session?.role === 'A' ? couple?.memberA : couple?.memberB
     const partner = session?.role === 'A' ? couple?.memberB : couple?.memberA
-    this.setData({
-      youName: me?.nickname?.trim() || '你',
-      themName: partner?.nickname?.trim() || 'TA',
-      startDate: couple?.startDate ?? '',
-    })
+    const scope = session && JSON.stringify([session.openid, session.role, session.coupleId])
+    const trusted = (!preview || !this.memberScope || scope === this.memberScope) && session?.status === 'ready' && (session.role === 'A' || session.role === 'B') &&
+      !!session.openid && !!session.coupleId && session.coupleId === couple?.id && me?.openid === session.openid &&
+      !!couple.memberA?.openid && (!partner || (!!partner.openid && partner.openid !== session.openid))
+    if (trusted && scope) this.memberScope = scope
+    const name = (value?: string) => typeof value === 'string' ? value.trim() : ''
+    const youName = (trusted && name(me?.nickname)) || '你'
+    const themName = (trusted && name(partner?.nickname)) || 'TA'
+    const startDate = trusted && typeof couple.startDate === 'string' ? couple.startDate : ''
+    if (this.data.membersReady !== trusted || this.data.youName !== youName || this.data.themName !== themName ||
+        this.data.startDate !== startDate) this.setData({ membersReady: trusted, youName, themName, startDate })
   },
 
   onGenerateInvite() {
@@ -532,6 +554,7 @@ Page({
     if (lastShare && (lastShare.key !== this.inviteKey || lastShare.token !== invite?.token)) this.lastShareRequest = null
     this.setData({
       inviteReady: !!invite,
+      inviteExpired: !invite && expiredInvites.has(this.inviteKey),
       shareRevision: this.confirmedShare?.revision ?? 0,
       shareConfirmationExpired: !!this.expiredShareToken,
       offerInviteReshare: !!this.lastShareRequest,

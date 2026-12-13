@@ -76,7 +76,7 @@ function runtime() {
       clearTimeout: id => timers.delete(id),
     })
     if (!page) return exports
-    page.setData = values => Object.assign(page.data, values)
+    page.setData = (values, done) => { Object.assign(page.data, values); done?.() }
     return page
   }
 
@@ -119,7 +119,7 @@ function runtime() {
     ...shared,
     '../../utils/cloud-url-cache': load('utils/cloud-url-cache', { '../services/session': session }),
     '../../utils/moments-timeline': { buildTimelineRows: items => items.map(item => ({ key: item.id })) },
-    '../../components/footprint-map/place-labels': load('components/footprint-map/place-labels'),
+    '../../utils/place-labels': load('utils/place-labels'),
   })
 
   const nextRequest = () => {
@@ -152,10 +152,20 @@ function runtime() {
       assert.equal(routes.at(-1), '/pages/compose/compose')
       compose = load('pages/compose/compose', {
         ...shared,
+        '../../utils/picked-ticket': load('utils/picked-ticket'),
         '../../app': app, '../../services/session': session,
         '../../services/compose-draft': {
-          newPublishId: () => 'publish', waitForComposeDraftSave: async () => {},
-          readComposeDraft: () => null, saveComposeDraft: async () => {}, clearComposeDraft() {},
+          observeComposeDraftSession: () => () => {},
+          listAdditionalComposeDrafts: () => [],
+          waitForComposeDraftSave: async () => {},
+          readComposeDraft: () => null,
+        },
+        './compose-draft-writer': {
+          newPublishId: () => 'publish', saveComposeDraft: async () => {}, clearComposeDraft() {},
+          hasLegacyComposeDraft: () => false, hasUnavailableComposeDraftMedia: () => false,
+          importLegacyComposeDraft: () => null, captureLateComposeVoice() {},
+          protectComposePublishRequest: () => () => {}, queueUnchangedComposeDraftRemoval: () => {},
+          recoverComposeDraftPhoto: (_id, source) => source,
         },
         '../../services/date': { todayKey: () => '2026-11-20' },
         '../../utils/moment-time': { formatMomentDateLabel: value => value },
@@ -164,9 +174,11 @@ function runtime() {
       await compose.onLoad({})
       compose.onContentInput({ detail: { value: content } })
       beforeSubmit()
+      const toastCount = toasts.length
       await compose.onSubmit()
       assert.equal(publishes.at(-1), content)
-      assert.equal(toasts.at(-1), '已保存')
+      assert.equal(compose.data.saved, true)
+      assert.equal(toasts.length, toastCount, '保存回执不叠加提示')
       assert.equal(routes.at(-1), '/pages/compose/compose')
       const prefetch = nextRequest()
       assert.deepEqual(prefetch.options, { limit: 20, skip: 0, cursor: null, timelineListProjection: true })

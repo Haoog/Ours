@@ -8,12 +8,22 @@ interface PlaybackState {
   hidden: boolean
   retrying?: boolean
   usingCachedUrl?: boolean
+  observer?: WechatMiniprogram.IntersectionObserver
+  exitTimer?: ReturnType<typeof setTimeout>
   startupTimer?: ReturnType<typeof setTimeout>
 }
 
 // The ID ties each URL request, timer and native video event to its playback attempt.
 const playbackStates = new WeakMap<object, PlaybackState>()
 let activePlayback: { stop(preserveRetry?: boolean): void } | null = null
+
+function disconnectViewport(playback: PlaybackState) {
+  const observer = playback.observer
+  playback.observer = undefined
+  if (playback.exitTimer !== undefined) clearTimeout(playback.exitTimer)
+  playback.exitTimer = undefined
+  try { observer?.disconnect() } catch { /* The host may already have removed the node. */ }
+}
 
 function clearStartupTimer(playback: PlaybackState) {
   if (playback.startupTimer === undefined) return
@@ -76,7 +86,10 @@ Component({
       }
       if (activePlayback === this) activePlayback = null
       const playback = playbackStates.get(this)
-      if (playback) clearStartupTimer(playback)
+      if (playback) {
+        disconnectViewport(playback)
+        clearStartupTimer(playback)
+      }
       playbackStates.delete(this)
     },
   },
@@ -114,8 +127,32 @@ Component({
       return this.startPlayback(playback, video, cachedUrl)
     },
 
+    watchViewport(playback: PlaybackState) {
+      // Cached-link retries are part of the same tap and keep the same exit deadline.
+      if (playback.observer) return
+      try {
+        const options = { thresholds: [0], initialRatio: 1 }
+        const observer = this.createIntersectionObserver?.(options) ?? wx.createIntersectionObserver?.(this, options)
+        if (!observer) return
+        playback.observer = observer
+        observer.relativeToViewport().observe('.live-photo', result => {
+          if (playback.observer !== observer) return
+          if (result.intersectionRatio > 0) {
+            if (playback.exitTimer !== undefined) clearTimeout(playback.exitTimer)
+            playback.exitTimer = undefined
+          } else if (result.intersectionRatio === 0 && playback.exitTimer === undefined) {
+            const timer = setTimeout(() => {
+              if (playback.observer === observer && playback.exitTimer === timer) this.stop(true)
+            }, 200)
+            playback.exitTimer = timer
+          }
+        })
+      } catch { disconnectViewport(playback) }
+    },
+
     async startPlayback(playback: PlaybackState, video: string, cachedUrl = '') {
       const playbackId = ++playback.id
+      this.watchViewport(playback)
       const isCurrent = () => playbackStates.get(this) === playback &&
         playback.id === playbackId && this.properties.video === video
       const needsCloudUrl = video.startsWith('cloud://')
@@ -234,6 +271,7 @@ Component({
       const playbackId = ++playback.id
       const playbackFailed = preserveRetry && !!playback.retrying
       playback.retrying = false
+      disconnectViewport(playback)
       clearStartupTimer(playback)
       if (this.data.playing) {
         try { wx.createVideoContext?.('live-photo-player', this).pause() } catch { /* 节点可能已卸载 */ }

@@ -54,10 +54,11 @@ button.passport-trigger {
   align-items: center;
   justify-content: center;
   gap: 8rpx;
-  min-height: 48rpx;
+  min-height: 44px;
   white-space: nowrap;
 }
-button.station-reel { display: block; min-height: 72rpx; margin: 12rpx 0; }
+button.station-reel { display: inline-flex; align-items: center; gap: 8rpx; min-height: 44px; margin: 12rpx 0; }
+.station-volume { display: flex; flex-wrap: wrap; align-items: center; gap: 12rpx; font-size: 24rpx; color: var(--c-muted); }
 .passport-paper {
   padding: 8rpx 0 24rpx;
   color: var(--c-text);
@@ -476,6 +477,8 @@ button.place-search__result {
   box-sizing: border-box;
 }
 .place-chip:not(.is-on) { border: 1rpx solid var(--c-divider); }
+button.place-chip--more { width: auto; margin: 0; font-size: 24rpx; font-weight: 500; color: var(--c-accent-deep); }
+button.place-chip--more::after { border: 0; }
 .place-chip.is-on {
   background: var(--c-accent-soft);
   color: var(--c-accent-deep);

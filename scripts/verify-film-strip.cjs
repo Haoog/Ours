@@ -232,7 +232,8 @@ test('原生 WXML 呈现版式、片基、次序及关闭绑定，抽屉复用�
   vm.runInNewContext(sources.bottomSheet, {
     Component: value => { config = value }, getCurrentPages: () => [{ getPageId: () => 'owner', getTabBar: () => tabBar }],
   })
-  const drawer = { ...config.methods, properties: { visible: true }, getPageId: () => 'owner' }
+  const drawer = { ...config.methods, data: { ...config.data }, setData(patch) { Object.assign(this.data, patch) },
+    properties: { visible: true }, getPageId: () => 'owner' }
   config.lifetimes.attached.call(drawer)
   config.observers.visible.call(drawer, true)
   assert.equal(depth, 2)
@@ -352,9 +353,70 @@ test('照片慢加载期间快速连切只绘制最终胶片及颗粒状态', as
   assert.equal(exports[0].canvas.width, preview.width * 2)
 })
 
-test('九格完整像素缓冲只处理九个照片槽位', async t => {
-  const { instance, print, exports } = filmFixture(candidates(9), { pixelMode: 'full' })
+test('九格切组与换片基共用两路预览解码，逐格绘制，正式冲印只用原图', async () => {
+  const photos = candidates(18).map((photo, i) => ({ ...photo, thumbnail: `https://media.test/thumb-${i}.jpg` }))
+  const f = filmFixture(photos)
+  const pending = []
+  let peak = 0
+  f.preview.createImage = () => ({ width: 600, height: 400,
+    set src(value) {
+      this.path = value
+      pending.push(() => this.onload())
+      peak = Math.max(peak, pending.length)
+    }, get src() { return this.path },
+  })
   await tick()
+  assert.equal(pending.length, 2)
+  f.instance.onNextGroup()
+  f.instance.onStock(tap({ stock: 'warm' }))
+  await tick()
+  for (let n = 0; n < 20 && pending.length; n++) {
+    pending.shift()()
+    await tick()
+  }
+  assert.equal(peak, 2)
+  assert.equal(f.instance.data.loading, false)
+  const drawn = canvas => canvas.ops.filter(([op]) => op === 'image').map(op => op[1]).sort()
+  const paths = prefix => Array.from({ length: 9 }, (_, i) => `/local/${prefix}${9 + i}.jpg`).sort()
+  assert.deepEqual(drawn(f.preview), paths('thumb-'))
+  await f.instance.onSave()
+  assert.deepEqual(drawn(f.print), paths(''))
+})
+
+test('大图预览降采样，压缩失败回退本地原件，存图不复用小图', async () => {
+  const f = filmFixture(candidates(2), { wx: {
+    getImageInfo({ src, success }) { success({ path: '/local/' + src.split('/').at(-1), width: 3024, height: 4032 }) },
+    compressImage({ src, compressedHeight, success, fail }) {
+      if (src.endsWith('1.jpg')) return fail()
+      success({ tempFilePath: `/local/small-${compressedHeight}.jpg` })
+    },
+  } })
+  await tick()
+  const images = canvas => canvas.ops.filter(([op]) => op === 'image').map(op => op[1]).sort()
+  assert.deepEqual(images(f.preview), ['/local/1.jpg', '/local/small-900.jpg'])
+  await f.instance.onSave()
+  assert.deepEqual(images(f.print), ['/local/0.jpg', '/local/1.jpg'])
+})
+
+test('高清坏格直接指明格号，普通保存不复用已确认的残片', async () => {
+  const f = filmFixture(candidates(3), { failDraw: image => image.src.endsWith('/1.jpg') })
+  await tick()
+  await f.instance.onPreviewLarge()
+  assert.ok(f.notes.includes('第 2 格未冲印成功，请重试或确认保留空格'))
+  const button = nodes(renderFixture()(film)(f.instance.data)).find(node => node.attr?.bindtap === 'onPreviewLarge')
+  assert.match(JSON.stringify(button), /重试冲印/)
+  assert.equal(f.exports.length, 0)
+  await f.instance.onSaveWithBlanks(tap({ token: f.instance.data.failureToken }))
+  await f.instance.onSave()
+  assert.equal(f.calls.filter(([op]) => op === 'save').length, 1)
+  assert.equal(f.exports.length, 1)
+  assert.ok(f.instance.data.failureToken)
+})
+
+test('九格完整像素缓冲只处理九个照片槽位', async t => {
+  const { instance, preview, print, exports } = filmFixture(candidates(9), { pixelMode: 'full' })
+  await tick()
+  assert.equal(preview.ops.filter(([op]) => op === 'image').length, 9, '同批冷加载只重绘九格')
   instance.onFilmStock(tap({ filmStock: 'cinestill' }))
   instance.onToggleGrain()
   await tick()
@@ -372,6 +434,14 @@ test('九格完整像素缓冲只处理九个照片槽位', async t => {
 
 test('双版式与双片基重绘预览，同一照片只查一次本地路径', async () => {
   const { instance, preview, print, calls, exports } = filmFixture(candidates(4))
+  const selected = (a, b, place = '北海') => instance.inscription([{ date: a, location: '北海' }, { date: b, location: place }])
+  assert.equal(selected('2026-12-11', '2026-12-11').dateLabel, '26 12 11')
+  assert.equal(selected('2026-12-11', '2026-12-01').dateLabel, 'DEC 2026')
+  assert.equal(selected('2026-12-11', '2026-01-01').dateLabel, 'JAN — DEC 2026')
+  assert.equal(selected('2026-12-11', '2025-01-01').dateLabel, '2025 — 2026')
+  assert.equal(selected('', '2026-02-30').dateLabel, 'OURS FILM')
+  assert.equal(selected('', '').location, '北海')
+  assert.equal(selected('', '', '上海').location, '')
   await tick()
   assert.deepEqual([preview.width, preview.height], [360, 1080])
   assert.ok(preview.ops.some(op => op[0] === 'rect' && op[1] === '#161413'))
@@ -454,8 +524,8 @@ test('超过四张可取消、补选、前移和换组，20 张上限与末组�
   assert.deepEqual(plain(shorter.data.selected), [4, 5, 0, 1])
 })
 
-test('两张照片可冲印，坏图留白，网络与云原图下载路径可回退', async () => {
-  const { instance, calls, print, notes, haptics } = filmFixture([
+test('两张照片可冲印，坏图需明确确认留白，网络与云原图下载路径可回退', async () => {
+  const { instance, calls, print, notes, haptics, exports } = filmFixture([
     { url: 'https://media.test/bad-decode.jpg' }, { url: 'cloud://bucket/original.jpg' },
     { url: 'https://media.test/download-only.jpg' },
   ], { signed: 'https://media.test/unavailable.jpg' })
@@ -466,8 +536,36 @@ test('两张照片可冲印，坏图留白，网络与云原图下载路径可�
   assert.ok(print.ops.some(op => op[0] === 'rect' && op[1] === '#E7D4BF' && op[3] === 46))
   assert.ok(calls.some(([type]) => type === 'invalidate'))
   assert.equal(calls.filter(([type]) => type === 'cloud-download').length, 1)
+  assert.equal(calls.filter(([kind]) => kind === 'save').length, 0)
+  assert.equal(exports.length, 0, '未确认的残片不得导出或缓存')
+  const blocked = nodes(renderFixture()(film)(instance.data))
+  assert.match(JSON.stringify(blocked), /第 1 格未冲印成功/)
+  assert.match(JSON.stringify(blocked), /重试失败照片/)
+  const keep = blocked.find(node => node.attr?.bindtap === 'onSaveWithBlanks')
+  assert.match(JSON.stringify(keep), /保留空格保存/)
+  const oldToken = keep.attr['data-token']
+  instance.onRetryPhotos()
+  await tick()
+  await instance.onSaveWithBlanks(tap({ token: oldToken }))
+  assert.equal(exports.length, 0)
+  await instance.onSave()
+  assert.equal(exports.length, 0)
+  await instance.onSaveWithBlanks(tap({ token: instance.data.failureToken }))
+  assert.equal(exports.length, 1)
+  assert.equal(calls.filter(([kind]) => kind === 'save').length, 1)
   assert.ok(notes.includes('已保存，1 张未冲印'))
   assert.equal(haptics(), 1)
+  const broken = new Set(['/local/2.jpg', '/local/6.jpg'])
+  const grid = filmFixture(candidates(9), { failDraw: image => broken.has(image.src) })
+  grid.instance.select([0, -1, 2, 3, 4, 5, 6, 7, 8])
+  await tick()
+  await grid.instance.onPreviewLarge()
+  assert.equal(grid.instance.data.failedSlots, '3、7')
+  broken.add('/local/4.jpg')
+  await grid.instance.onSaveWithBlanks(tap({ token: grid.instance.data.failureToken }))
+  assert.equal(grid.instance.data.failedSlots, '3、5、7')
+  assert.equal(grid.exports.length, 0, '新增失败格位后旧授权不得生成残片')
+  assert.ok(!grid.calls.some(([kind]) => kind === 'save'))
   const two = filmFixture([{ url: '/assets/share-cover.png' }, { url: '/assets/footprint-pin.png' }])
   assert.deepEqual(plain(two.instance.data.selected), [0, 1])
   await two.instance.onSave()
@@ -630,8 +728,8 @@ test('合辑需两条照片回忆才显示冲印，入口使用高清原图并�
   assert.deepEqual(covers, [['one', 7], ['two', 7]])
   assert.deepEqual(plain(page.data.filmDraft), {
     photos: [
-      { id: 'one', fileID: 'cloud://bucket/one.jpg', url: 'cloud://bucket/one.jpg', caption: '旧路', date: '2026-10-01' },
-      { id: 'two', fileID: 'cloud://bucket/two.jpg', url: 'https://media.test/two.jpg', caption: '去看海', date: '2026-10-02' },
+      { id: 'one', fileID: 'cloud://bucket/one.jpg', url: 'cloud://bucket/one.jpg', caption: '旧路', date: '2026-10-01', location: '北海' },
+      { id: 'two', fileID: 'cloud://bucket/two.jpg', url: 'https://media.test/two.jpg', caption: '去看海', date: '2026-10-02', location: '北海' },
     ],
     title: '我们的秋天', dateLabel: '2026-10-01', location: '北海', authorLine: '小雨 与 阿禾',
   })
@@ -752,6 +850,8 @@ test('两张全坏、只成功一张、以及导出画布绘制失败都不创�
     assert.match(JSON.stringify(tree), new RegExp(`有 ${failures} 张照片加载失败`))
     assert.ok(tree.some(node => node.attr?.bindtap === 'onRetryPhotos'))
     assert.equal(tree.find(node => node.attr?.bindtap === 'onSave').attr.disabled, true)
+    assert.equal(tree.find(node => node.attr?.bindtap === 'onPreviewLarge').attr.disabled, true)
+    assert.ok(!tree.some(node => node.attr?.bindtap === 'onSaveWithBlanks'))
   }
 })
 

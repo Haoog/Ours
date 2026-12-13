@@ -182,11 +182,17 @@ try {
     moments: [record('m1', { kind: undefined, images: [photo], voices: [{ fileID: voice, duration: 2 }] }), record('m2', { momentDate: '2024-01-02', livePhotos: [{ cover, video: movie }] }), record('voice', { content: '', voices: [{ fileID: voice, duration: 2 }] }), record('many', { images: Array(10).fill(photo) }), record('unknown-source', { coupleId: '' }), record('bad-count', { images: [photo], mediaItems: 2 }), record('bad-bytes', { images: [photo], mediaBytes: imageBytes.length + 1 })],
     moment_comments: [{ _id: 'comment', coupleId: 'space-synthetic', content: '不会导入的评论' }],
   };
-  const files = await makeVolumes(records, manifest, [[manifest[0], manifest[3]], [manifest[1], manifest[2]]], contents, 'complete');
+  const page = { fileID: 'cloud://synthetic.bucket/covers/space-synthetic/first.jpg', path: 'media/00005.jpg', size: imageBytes.length };
+  const withPage = { ...records, space: { ...records.space, cover: { fileID: page.fileID, source: 'album' } } };
+  const files = await makeVolumes(withPage, [...manifest, page], [[manifest[0], manifest[3]], [manifest[1], manifest[2], page]],
+    new Map([...contents, [page.fileID, imageBytes]]), 'complete');
   const originalVolumes = await Promise.all(files.map(file => readFile(file)));
-  const missingMedia = new Map(contents);
-  missingMedia.delete(movie);
-  const incompleteFiles = await makeVolumes(records, manifest, [[manifest[0], manifest[3]], [manifest[1], manifest[2]]], missingMedia, 'missing-media');
+  const missingRequiredMedia = new Map(contents);
+  missingRequiredMedia.delete(photo);
+  const incompleteFiles = await makeVolumes(records, manifest, [[manifest[0], manifest[3]], [manifest[1], manifest[2]]], missingRequiredMedia, 'missing-required');
+  const missingLiveMedia = new Map(contents);
+  missingLiveMedia.delete(movie);
+  const degradedLiveFiles = await makeVolumes(records, manifest, [[manifest[0], manifest[3]], [manifest[1], manifest[2]]], missingLiveMedia, 'missing-live');
   await click('[data-open-backup]');
   await evaluate(`document.querySelector('#wx-import-input').focus()`);
   assert.equal(await evaluate(`document.activeElement.id`), 'wx-import-input', 'file picker must remain keyboard-focusable');
@@ -196,11 +202,19 @@ try {
   assert.equal((await database()).length, 0);
 
   await selectFiles('#wx-import-input', incompleteFiles);
-  await waitFor(`document.querySelector('#backup-status').textContent.includes('第 2 卷有 1 个媒体缺失') && !document.querySelector('#wx-import-input').disabled`, 'missing media rejection');
+  await waitFor(`document.querySelector('#backup-status').textContent.includes('第 1 卷有 1 个媒体缺失') && !document.querySelector('#wx-import-input').disabled`, 'missing media rejection');
   assert.match(await text('#backup-status'), /backup-status\.json/);
   assert.equal(await evaluate(`document.querySelector('#wx-preview').hidden`), true);
   assert.equal((await database()).length, 0);
-  console.log('Browser: both ZIP volumes selected, volume 2 reported one missing media file, and IndexedDB still held zero records.');
+  console.log('Browser: both ZIP volumes selected, volume 1 reported one missing required photo, and IndexedDB still held zero records.');
+
+  await selectFiles('#wx-import-input', degradedLiveFiles);
+  await waitFor(`!document.querySelector('#wx-preview').hidden && !document.querySelector('#wx-confirm').disabled`, 'degraded live-photo preview');
+  assert.match(await text('#wx-preview-summary'), /拟新增 2 条，跳过 5 条/);
+  assert.match(await text('#wx-preview-warnings'), /1 个实况照片媒体文件.*跳过/);
+  await click('#wx-cancel');
+  assert.equal(await evaluate(`document.querySelector('#wx-preview').hidden`), true);
+  assert.equal((await database()).length, 0, 'cancel degraded preview must not write');
 
   await selectFiles('#wx-import-input', [files[1], files[0]]);
   await waitFor(`!document.querySelector('#wx-preview').hidden && !document.querySelector('#wx-confirm').disabled`, 'read-only preview');
@@ -209,6 +223,7 @@ try {
   assert.match(await text('#wx-preview-warnings'), /不能证明媒体内容真实或未被篡改/);
   assert.match(await text('#wx-preview-warnings'), /跳过 2 条语音轨/);
   assert.match(await text('#wx-preview-warnings'), /共编合辑 1 个/);
+  assert.match(await text('#wx-preview-warnings'), /跳过空间扉页封面/);
   assert.match(await text('#wx-skipped-list'), /语音/);
   assert.match(await text('#wx-skipped-list'), /9 个/);
   assert.match(await text('#wx-skipped-list'), /来源空间/);

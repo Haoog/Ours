@@ -19,8 +19,8 @@
   <view wx:if="{{connection === 'needsInviteCode' && !activated}}" class="form card-soft">
     <view class="field">
       <text class="field__label">邀请码</text>
-      <input class="field__input field__input--code" cursor-spacing="24" confirm-type="next" aria-label="邀请码" placeholder="例如：OURS-7K9P-X2QD" placeholder-class="u-placeholder" value="{{accessCode}}" disabled="{{submitting || activated}}" bindinput="onCodeInput" />
-      <text wx:if="{{submissionError && submissionError.field !== 'date' && submissionError.field !== 'nickname'}}" class="field__error">{{submissionError.message}}</text>
+      <input class="field__input field__input--code" cursor-spacing="24" confirm-type="next" aria-label="邀请码" placeholder="例如：OURS-7K9P-X2QD" placeholder-class="u-placeholder" value="{{accessCode}}" disabled="{{submitting || activated || activationChecking}}" bindinput="onCodeInput" />
+      <text wx:if="{{submissionError && submissionError.field === 'code'}}" class="field__error">{{submissionError.message}}</text>
     </view>
 
     <view class="field field--avatar">
@@ -48,14 +48,14 @@
     <text wx:if="{{submissionError && submissionError.field === 'date'}}" class="field__error">{{submissionError.message}}</text>
   </view>
 
-  <view wx:if="{{activated || connection === 'needsInviteCode'}}" class="setup-tip {{statusMessage || (submissionError && !submissionError.uncertain) ? 'setup-tip--alert' : ''}}">
+  <view wx:if="{{!activated && submissionError && submissionError.field === 'submit'}}" class="setup-submit-error" aria-role="status">{{submissionError.message}}</view>
+  <view wx:elif="{{activated || connection === 'needsInviteCode'}}" class="setup-tip {{statusMessage ? 'setup-tip--alert' : ''}}">
     <text wx:if="{{statusMessage}}">{{statusMessage}}</text>
     <text wx:elif="{{!activated}}">口令仅可使用一次。开启后，可在「我们」页邀请 TA 一起加入。</text>
     <text wx:else>空间已连接。</text>
   </view>
-  <view wx:else class="setup-tip {{statusMessage || (submissionError && !submissionError.uncertain) ? 'setup-tip--alert' : ''}}" aria-role="status">
-    <text wx:if="{{submissionError && !submissionError.uncertain}}">{{submissionError.message}}</text>
-    <text wx:elif="{{connection === 'connecting'}}">正在连接，请稍候…</text>
+  <view wx:else class="setup-tip" aria-role="status">
+    <text wx:if="{{connection === 'connecting'}}">正在连接，请稍候…</text>
     <text wx:elif="{{connection === 'unavailable'}}">空间暂未开启，稍后再试</text>
     <text wx:else>暂时无法确认空间状态，请重试连接。</text>
   </view>

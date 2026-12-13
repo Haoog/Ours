@@ -41,34 +41,29 @@ const render = data => (compiledHomeView ??= compileHomeView())(data)
 const nodes = node => node && typeof node === 'object' ? [node, ...(node.children ?? []).flatMap(nodes)] : []
 const byClass = (node, name) => nodes(node).filter(n => n.attr?.class?.split(/\s+/).includes(name))
 const text = node => typeof node === 'string' ? node.trim() : (node?.children ?? []).map(text).join('')
+function assertLoadingCover(node) {
+  const [paper] = byClass(node, 'recent-card__placeholder--loading')
+  assert.equal(paper?.attr.ariaLabel, '正在加载封面')
+  assert.equal(paper.attr.ariaRole, 'status')
+  assert.match(paper.attr.class, /skeleton-shimmer/)
+  assert.doesNotMatch(text(node), /正在加载封面/)
+}
 function dispatch(page, node, binding, detail) {
   const handler = node?.attr?.[binding]
   assert.equal(typeof page[handler], 'function', `编译模板应绑定 ${binding}`)
   const dataset = Object.fromEntries(Object.entries(node.attr)
     .filter(([key]) => key.startsWith('data-')).map(([key, value]) => [key.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value]))
-  return page[handler]({ currentTarget: { dataset }, detail })
+  return page[handler]({ type: binding.replace(/^(?:bind|catch)/, ''), currentTarget: { dataset }, detail })
 }
 const emptyComposeEntry = tree => nodes(tree).find(node => node.tag === 'wx-empty-state')
 const newComposeEntry = tree => emptyComposeEntry(tree) ?? byClass(tree, 'memory-prompt--new')[0]
 const primaryComposeEntry = tree => byClass(tree, 'memory-prompt')[0] ?? emptyComposeEntry(tree)
 const composeBinding = entry => entry?.tag === 'wx-empty-state' ? 'bind:action' : 'bindtap'
-// Exercise the home navigation handler with the button available before the first feed result.
-const loadingComposeEntry = page => newComposeEntry(render({ ...page.data, recentLoaded: false }))
-// Retired shortcuts still have handlers for stale-event and state regressions.
-const retiredAuthorEvent = (page, author) => page.data.recentAuthorToken ? { attr: {
-  bindtap: 'onTapRecentAuthor', 'data-author': author, 'data-token': page.data.recentAuthorToken,
-} } : undefined
-const retiredLatestEvent = page => page.data.recentAuthorLatestEntry ? { attr: {
-  bindtap: 'onTapRecentAuthorLatest', 'data-token': page.data.recentAuthorLatestEntry.token,
-} } : undefined
-const recapTarget = page => page.data.recentRecapMonth ?? page.data.currentRecapMonth
-const recapLabelFor = page => {
-  const { year, month } = recapTarget(page) ?? {}
-  return year && month ? `${year} 年 ${month} 月回顾` : ''
-}
-const retiredRecapEvent = page => {
-  const { year, month } = recapTarget(page)
-  return { attr: { bindtap: 'onTapHomeRecap', 'data-year': year, 'data-month': month } }
+// 首次读取失败后仍能创建回忆，借此入口验证导航保护。
+const loadingComposeEntry = page => newComposeEntry(render({ ...page.data, recentLoaded: false, recentError: '加载失败' }))
+const refreshRecent = page => {
+  page.homeCache = null
+  return page.refreshRecent(page.currentHomeRequest())
 }
 const compile = file => ts.transpileModule(fs.readFileSync(file, 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -136,7 +131,7 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
   resolvePendingInvite = async () => 'none', clock = beijingClock(), realApp = false, partnerInvite, getTempFileURL,
   anniversaryCloud, detailCloud, navigate, relaunch, switchTab, throughCloud = false, allowHomeCache = true,
   listAnn = async () => [], realHomeView = false, draftIO = {}, previewImage, pageScrollTo = () => {}, onCloudRequest,
-  createInnerAudioContext, randomOldMoments, ritualCloud, sheetWx } = {}) {
+  createInnerAudioContext, randomOldMoments, ritualCloud, sheetWx, getMoment } = {}) {
   const calls = { bootstrap: 0, moments: 0, ann: 0, stop: 0 }
   const invalidatedCovers = []
   const cachedCovers = new Map()
@@ -267,6 +262,9 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
   }
   const date = load(dateSource, {})
   const drafts = load(draftSource, { './session': session, './date': date })
+  const draftWriter = load(miniSource('pages/compose/compose-draft-writer'), {
+    '../../services/date': date, '../../services/compose-draft': drafts,
+  })
   const app = realApp ? load(miniSource('app'), {
     './config/env': { CLOUD_ENV_ID: 'fixture-only' }, './services/session': session, './services/compose-draft': drafts,
     './services/theme': theme, './services/upload-cleanup': { retryUploadCleanup: async () => {} },
@@ -312,6 +310,16 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
     './upload-cleanup': storeCleanup, './media-upload': mediaUpload,
     '../utils/cloud-url-cache': coverCache, '../utils/async-pool': {}, '../utils/truncate-text': truncate,
   })
+  const serviceDeps = { '../../services/cloud-api': storeCloud, '../../services/session': session, '../../services/store': store }
+  const detailStore = store && load(miniSource('pages/moment-detail/detail-store'), {
+    ...serviceDeps, '../../utils/cloud-url-cache': coverCache,
+  })
+  const mapStore = store && load(miniSource('subpages/map/map-store'), {
+    ...serviceDeps,
+    '../../services/date': date,
+    '../../utils/cloud-url-cache': coverCache,
+    '../../utils/truncate-text': truncate,
+  })
   const anniversaryStore = store && load(miniSource('subpages/anniversaries/anniversary-store'), {
     '../../services/cloud-api': storeCloud, '../../services/session': session,
   })
@@ -321,7 +329,11 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
     '../../services/upload-cleanup': storeCleanup, '../../utils/async-pool': {},
   })
   const listState = load(listStateSource, { './moments-feed-cache': { invalidateMomentsFeedPrefetch() {} } })
+  const pickedTicket = load(miniSource('utils/picked-ticket'), {})
+  const coupleCover = load(miniSource('utils/couple-cover'), { './cloud-url-cache': coverCache })
   load(homeSource, {
+    '../../utils/couple-cover': coupleCover,
+    '../../utils/picked-ticket': pickedTicket,
     '../../app': app,
     '../../services/date': date,
     '../../services/session': session,
@@ -346,6 +358,7 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
       },
       getIdentity: () => session.requireSession(),
       daysBetween: date.daysBetween,
+      getMoment,
       async listHomeRecentMoments(limit) {
         assert.equal(limit, 5)
         const rows = await moments(++calls.moments, session.getSession()?.coupleId)
@@ -381,7 +394,7 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
       { momentDateOf: () => '2026-01-10', momentDisplayAt: () => 1, UNKNOWN_MOMENT_DATE: '0000-00-00' },
   })
   const home = page
-  home.setData = values => {
+  home.setData = (values, rendered) => {
     patchBytes.push(Buffer.byteLength(JSON.stringify(values), 'utf8'))
     patches.push({ ...values })
     for (const [key, value] of Object.entries(values)) {
@@ -389,9 +402,12 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
       if (match) home.data.recent[Number(match[1])][match[2]] = value
       else home.data[key] = value
     }
+    rendered?.()
   }
   function loadProfilePage() {
     load(miniSource('pages/profile/profile'), {
+      '../../utils/couple-cover': coupleCover,
+      '../../utils/picked-ticket': pickedTicket,
       '../../app': app, '../../services/date': date, '../../services/session': session,
       '../../services/theme': theme, '../../services/store': store,
       '../../utils/media-url': media, '../../utils/cloud-url-cache': coverCache, '../../utils/avatar': {},
@@ -406,9 +422,10 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
     if (draftIO.navigateBack) wx.navigateBack = draftIO.navigateBack
     if (draftIO.showModal) wx.showModal = draftIO.showModal
     load(miniSource('pages/compose/compose'), {
+      '../../utils/picked-ticket': pickedTicket,
       './compose-store': composeStore,
       '../../app': app, '../../services/date': date, '../../services/session': session,
-      '../../services/compose-draft': drafts, '../../services/page-boot': boot,
+      '../../services/compose-draft': drafts, './compose-draft-writer': draftWriter, '../../services/page-boot': boot,
       '../../services/theme': theme, '../../services/store': store,
       '../../services/moments-list-state': listState, '../../services/moments-feed-cache': {},
       '../../utils/cloud-url-cache': coverCache,
@@ -421,44 +438,99 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
     compose.setData = values => Object.assign(compose.data, values)
     return compose
   }
-  function loadMomentsTimeline(store) {
-    const format = load(miniSource('services/format'), {})
-    const tags = load(miniSource('utils/tags'), {})
-    const time = load(miniSource('utils/moment-time'), { '../services/date': date })
-    const timeline = load(miniSource('utils/moments-timeline'), {
-      '../services/date': date, '../services/format': format, './tags': tags, './moment-time': time,
-    })
-    load(miniSource('pages/moments/moments'), {
-      '../../services/store': {
-        getCouple: () => session.getSession()?.couple,
-        getIdentity: session.requireSession,
-        getMomentsBriefStats: async () => ({ total: 1, countA: 0, countB: 1 }),
-        ...store,
-      },
-      '../../utils/tags': tags, '../../utils/moment-time': time, '../../utils/moments-timeline': timeline,
-      '../../components/footprint-map/place-labels': load(miniSource('components/footprint-map/place-labels'), {}),
-      '../../utils/cloud-url-cache': coverCache,
-      '../../services/page-boot': boot, '../../services/session': session,
-      '../../services/cloud-api': cloudApi || { getHomeWriteRevision: () => undefined },
-      '../../services/date': date, '../../services/moments-list-state': listState,
-      '../../services/theme': { getThemeStyle: () => '', getThemeId: () => '', syncTheme() {} },
-      '../../services/moments-feed-cache': {
-        feedCacheKey: () => '', takePrefetchedFeed: async () => null, invalidateMomentsFeedPrefetch() {},
-      },
-    })
-    const timelinePage = page
-    timelinePage.setData = (values, done) => {
-      Object.assign(timelinePage.data, values)
-      if (done) queueMicrotask(done)
+    function loadMomentsTimeline(store, embeddedMapContainer) {
+      const format = load(miniSource('services/format'), {})
+      const tags = load(miniSource('utils/tags'), {})
+      const time = load(miniSource('utils/moment-time'), { '../services/date': date })
+      const timeline = load(miniSource('utils/moments-timeline'), {
+        '../services/date': date, '../services/format': format, './tags': tags, './moment-time': time,
+      })
+      const placeLabels = load(miniSource('utils/place-labels'), {})
+      load(miniSource('pages/moments/moments'), {
+        '../../services/store': {
+          getCouple: () => session.getSession()?.couple,
+          getIdentity: session.requireSession,
+          getMomentsBriefStats: async () => ({ total: 1, countA: 0, countB: 1 }),
+          ...store,
+        },
+        '../../utils/tags': tags, '../../utils/moment-time': time, '../../utils/moments-timeline': timeline,
+        '../../utils/place-labels': placeLabels,
+        '../../utils/cloud-url-cache': coverCache,
+        '../../services/page-boot': boot, '../../services/session': session,
+        '../../services/cloud-api': cloudApi || { getHomeWriteRevision: () => undefined },
+        '../../services/date': date, '../../services/moments-list-state': listState,
+        '../../services/theme': { getThemeStyle: () => '', getThemeId: () => '', syncTheme() {} },
+        '../../services/moments-feed-cache': {
+          feedCacheKey: () => '', takePrefetchedFeed: async () => null, invalidateMomentsFeedPrefetch() {},
+        },
+      })
+      const timelinePage = page
+      let embeddedComp = null
+      timelinePage.selectComponent = selector => selector === '#embedded-map' ? embeddedComp : null
+      timelinePage.setData = (values, done) => {
+        Object.assign(timelinePage.data, values)
+        if (embeddedComp) embeddedComp.syncFromHost()
+        if (done) queueMicrotask(done)
+      }
+      if (embeddedMapContainer) {
+        let compDef
+        vm.runInNewContext(miniSource('subpages/map/components/embedded-map/embedded-map'), {
+          exports: {}, wx, Error, Component: def => { compDef = def },
+          Date: clock.Date, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+          require(id) {
+            if (id === '../../../../services/session') return session
+            if (id === '../../../../utils/haptics') return haptics
+            if (id === '../../../../utils/place-labels') return placeLabels
+            if (id === '../../map-store') return store
+            assert.ok(false, `unexpected embedded-map dep ${id}`)
+          },
+        })
+        const host = {
+          properties: Object.fromEntries(Object.entries(compDef.properties).map(([k, v]) => [k, structuredClone(v.value)])),
+          data: structuredClone(compDef.data),
+          setData(values, done) { Object.assign(this.data, values); if (done) queueMicrotask(done) },
+          triggerEvent(name, detail) {
+            const map = { ready: 'onEmbeddedMapReady', placeselect: 'onEmbeddedMapPlaceSelect', openfootprint: 'onEmbeddedMapOpenFootprint',
+              openplace: 'onEmbeddedMapOpenPlace', openstory: 'onEmbeddedMapOpenStory', recordvisit: 'onEmbeddedMapRecordVisit', compose: 'onTapCompose' }
+            if (map[name]) timelinePage[map[name]]?.({ detail })
+          },
+          ...compDef.methods,
+          syncFromHost() {
+            const prev = { ...this.properties }
+            this.properties.active = timelinePage.data.bootState === 'ready' && timelinePage.data.viewMode === 'map'
+            this.properties.themeId = timelinePage.data.themeId
+            this.properties.refreshToken = timelinePage.data.embeddedMapRefreshToken
+            this.properties.invalidateToken = timelinePage.data.embeddedMapInvalidateToken
+            this.properties.checkToken = timelinePage.data.embeddedMapCheckToken
+            this.properties.resetToken = timelinePage.data.embeddedMapResetToken
+            this.properties.hideToken = timelinePage.data.embeddedMapHideToken
+            this.properties.mountAttempt = timelinePage.data.embeddedMapAttempt
+            if (!this._attached && timelinePage.data.embeddedMapActivated) {
+              this._attached = true
+              compDef.lifetimes.attached.call(this)
+            } else if (this._attached) {
+              if (this.properties.mountAttempt !== prev.mountAttempt) compDef.observers.mountAttempt.call(this, this.properties.mountAttempt)
+              if (this.properties.active !== prev.active) compDef.observers.active.call(this, this.properties.active)
+              if (this.properties.resetToken !== prev.resetToken) compDef.observers.resetToken.call(this, this.properties.resetToken)
+              if (this.properties.invalidateToken !== prev.invalidateToken) compDef.observers.invalidateToken.call(this, this.properties.invalidateToken)
+              if (this.properties.checkToken !== prev.checkToken) compDef.observers.checkToken.call(this, this.properties.checkToken)
+              if (this.properties.refreshToken !== prev.refreshToken) compDef.observers.refreshToken.call(this, this.properties.refreshToken)
+              if (this.properties.hideToken !== prev.hideToken) compDef.observers.hideToken.call(this, this.properties.hideToken)
+            }
+          },
+        }
+        embeddedComp = host
+        embeddedMapContainer.embeddedMap = host
+      }
+      return timelinePage
     }
-    return timelinePage
-  }
   function loadMomentDetail(channel, navigateBack) {
     assert.ok(throughCloud)
     wx.navigateBack = navigateBack
     const modals = []
     wx.showModal = options => modals.push(options)
     load(miniSource('pages/moment-detail/moment-detail'), {
+      './detail-store': detailStore,
       '../../services/store': store,
       '../../services/session': session, '../../services/page-boot': boot,
       '../../services/format': load(miniSource('services/format'), {}),
@@ -481,7 +553,7 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
   }
   function loadBindPage(validatePartnerInvite) {
     load(miniSource('pages/bind/bind'), {
-      '../../services/store': { validatePartnerInvite }, '../../services/page-boot': boot,
+      './bind-store': { validatePartnerInvite }, '../../services/page-boot': boot,
       '../../services/session': session, '../../services/theme': theme,
     })
     const bindPage = page
@@ -504,16 +576,16 @@ function fixture({ initial = cached, bootstrap = async () => ready, waitBoot = a
     return anniversaries
   }
   return { page: home, application, pageStack, session, calls, actions, redirects, navigations, toasts, patches, patchBytes,
-    themeChrome, storage, drafts, cachedCovers, invalidatedCovers, loadProfilePage, loadComposePage, loadMomentsTimeline, loadBindPage, loadAnniversariesPage, loadMomentDetail,
+    themeChrome, storage, drafts: { ...drafts, ...draftWriter }, cachedCovers, invalidatedCovers, loadProfilePage, loadComposePage, loadMomentsTimeline, loadBindPage, loadAnniversariesPage, loadMomentDetail,
     space: () => session.getSession()?.coupleId,
-    syncExternalSession: () => session.syncSession(true), deleteMoment: id => store.deleteMoment(id),
+    syncExternalSession: () => session.syncSession(true), deleteMoment: id => detailStore.deleteMoment(id),
     readWishes: () => store.listWishes({ fresh: true }),
     peekWishCounts: () => store.peekWishCounts(),
     writeWish: (action, input) => store.writeWish(action, input),
     loadCollectionCovers: () => load(miniSource('services/collection-covers'), {
       './cloud-api': cloudApi, './session': session, '../utils/cloud-url-cache': coverCache,
     }),
-    cloudApi, store,
+    cloudApi, store, mapStore,
     publishMoment: input => composeStore.addMoment(input),
     updateMoment: (id, input) => composeStore.updateMoment(id, input), truncateText: truncate.truncateText }
 }
@@ -632,11 +704,12 @@ async function verifyWishWritesInvalidateHomeCache() {
 
 async function verifyRelationshipTimeSlip() {
   for (const [startDate, date, expected] of [
-    ['2024-01-31', '2024-03-01', '1 个月零 1 天 · 约 720 小时 · 走过 0 个四季'],
-    ['2023-01-31', '2024-03-01', '1 年 1 个月零 1 天 · 约 9480 小时 · 走过 1 个四季'],
-    ['2024-02-29', '2025-02-27', '11 个月零 29 天 · 约 8736 小时 · 走过 0 个四季'],
-    ['2024-02-29', '2025-02-28', '1 年 0 个月零 0 天 · 约 8760 小时 · 走过 1 个四季'],
-    ['2024-02-29', '2024-02-29', '0 个月零 0 天 · 约 0 小时 · 走过 0 个四季'],
+    ['2024-01-31', '2024-02-29', '1 个月 · 约 696 小时'],
+    ['2024-01-31', '2024-03-01', '1 个月零 1 天 · 约 720 小时'],
+    ['2023-01-31', '2024-03-01', '1 年 1 个月零 1 天 · 约 9480 小时'],
+    ['2024-02-29', '2025-02-27', '11 个月零 29 天 · 约 8736 小时'],
+    ['2024-02-29', '2025-02-28', '1 年 · 约 8760 小时'],
+    ['2024-02-29', '2024-02-29', '今天，是我们在一起的第一天'],
     ['2025-02-29', '2025-03-01', ''],
     ['2024-03-02', '2024-03-01', ''],
     ['', '2024-03-01', ''],
@@ -663,7 +736,7 @@ async function verifyRelationshipTimeSlip() {
       if (date === '2025-02-27') {
         page.scheduleMidnightUpdate()
         clock.advanceTo('2025-02-28T00:00:00')
-        assert.equal(text(find('hero__time-slip')), '1 年 0 个月零 0 天 · 约 8760 小时 · 走过 1 个四季')
+        assert.equal(text(find('hero__time-slip')), '1 年 · 约 8760 小时')
       }
       dispatch(page, find('hero__time-toggle'), 'bindtap')
       assert.equal(find('hero__time-slip'), undefined)
@@ -783,7 +856,10 @@ async function verifyDeskRecovery() {
     await page.onOpenDesk()
     assert.equal(find('desk-sheet__history').tag, 'wx-scroll-view')
     assert.equal(byClass(find('desk-sheet__history'), 'desk-sheet__input').length, 0)
+    dispatch(page, find('desk-sheet__input'), 'bindinput', { value: '　 ' })
+    assert.equal(find('desk-sheet__send').attr.disabled, true)
     dispatch(page, find('desk-sheet__input'), 'bindinput', { value: '写给你' })
+    assert.equal(find('desk-sheet__send').attr.disabled, false)
     const sending = dispatch(page, find('desk-sheet__send'), 'bindtap')
     assert.equal(page.data.deskInput, '')
     assert.match(text(find('desk-sheet__row--pending')), /写给你.*投递中/)
@@ -994,6 +1070,11 @@ async function verifyHomeRituals() {
   assert.equal(page.postcardHistory.length, 2)
   assert.equal(actions.length, before)
   const story = byClass(render(page.data), 'home-postcard__story')[0]
+  const buttons = byClass(render(page.data), 'home-postcard__actions')[0].children
+  assert.deepEqual(Array.from(buttons, text), ['再拾一张', '存明信片'])
+  dispatch(page, buttons[1], 'bindtap')
+  assert.equal(page.data.postcardExport.id, page.data.postcard.id)
+  page.onClosePostcardExport()
   dispatch(page, story, 'bindlongpress')
   assert.equal(page.data.postcardExport.id, page.data.postcard.id)
   dispatch(page, story, 'bindtap')
@@ -1069,6 +1150,14 @@ async function verifyCapsuleAndUnreadQueue() {
   clock.advanceTo('2026-02-20T12:00:01')
   assert.equal(page.data.deskUnread.content, '第二张纸条')
   assert.equal(page.data.unreadCount, 1)
+  clock.advanceTo('2026-02-21T00:00:01')
+  assert.match(text(byClass(view(), 'recent-capsule')[0]), /还有 2 天拆封/)
+  assert.match(text(byClass(view(), 'capsule-next')[0]), /最近一封 2 天后拆封/)
+  clock.advanceTo('2026-02-23T00:00:01')
+  assert.match(text(byClass(view(), 'recent-capsule')[0]), /已到拆封日/)
+  assert.doesNotMatch(text(view()), /封内内容|还有 0 天/)
+  dispatch(page, byClass(view(), 'recent-card--sealed')[0], 'bindtap')
+  assert.equal(run.navigations.at(-1), '/pages/moment-detail/moment-detail?id=locked')
   page.onHide()
   await page.applyRecentDeletion(locked.id, { isCurrent: () => true })
   assert.equal(page.data.nextLockedCapsule, null)
@@ -1302,7 +1391,7 @@ async function verifyCloudRevisionAndRetryPolicies() {
 async function verifyVersionedReadsSendBusinessDate() {
   const clock = beijingClock('2026-02-20T23:59:59')
   const requests = []
-  const { store } = fixture({ clock, throughCloud: true,
+  const { store, mapStore } = fixture({ clock, throughCloud: true,
     onCloudRequest: request => requests.push(request),
     detailCloud: async (action, payload) => {
       const date = new clock.Date(clock.Date.now() + 8 * 3_600_000).toISOString().slice(0, 10)
@@ -1324,16 +1413,16 @@ async function verifyVersionedReadsSendBusinessDate() {
   assert.equal(cachedDate, '2026-02-20')
   assert.equal((await store.listMomentsPage({ cursor: null, expectedTimelineVersion: 0, expectedDate: cachedDate })).timelineUnchanged, true)
   assert.equal((await store.listMomentCollections(0, cachedDate)).timelineUnchanged, true)
-  const beforeMidnight = await store.listMapPlaces({ deferCoverUrls: true })
-  assert.equal(await store.listMapPlaces({ deferCoverUrls: true }), beforeMidnight)
-  await store.assertMapTimelineVersion(0, beforeMidnight.cachedDate)
+  const beforeMidnight = await mapStore.listMapPlaces({ deferCoverUrls: true })
+  assert.equal(await mapStore.listMapPlaces({ deferCoverUrls: true }), beforeMidnight)
+  await mapStore.assertMapTimelineVersion(0, beforeMidnight.cachedDate)
   assert.deepEqual(requests.map(({ action, payload }) => [action, payload.expectedTimelineVersion, payload.expectedDate]), [
     ['listMoments', 0, undefined], ['listMomentCollections', 0, undefined],
     ['listMoments', 0, cachedDate], ['listMomentCollections', 0, cachedDate],
     ['listMapPlaces', undefined, undefined], ['listMapPlaces', 0, cachedDate], ['listMapPlaces', 0, cachedDate],
   ])
   clock.advanceTo('2026-02-21T00:00:00')
-  const afterMidnight = await store.listMapPlaces({ deferCoverUrls: true })
+  const afterMidnight = await mapStore.listMapPlaces({ deferCoverUrls: true })
   assert.notEqual(afterMidnight, beforeMidnight)
   assert.equal(afterMidnight.cachedDate, '2026-02-21')
   assert.equal(requests.at(-1).payload.expectedTimelineVersion, 0)
@@ -1550,20 +1639,9 @@ async function verifyHomeNormalRefreshSubmissions(foreground) {
 
 async function verifyHomeRefreshSessionFailure() {
   const clock = beijingClock()
-  const { page, view, calls, navigations, setServer, measureRefresh, readActions } = await homeReturnFixture(clock)
-  const authorEntries = () => ['me', 'partner'].map(author => retiredAuthorEvent(page, author)).filter(Boolean)
-  const snapshot = () => JSON.stringify(view(), function (key, value) {
-    if (key === 'data-token' && this.class === 'recent__partner-latest') return undefined
-    if (key === 'data-token' && this.class === 'recent__author' && this.bindtap === 'onTapRecentAuthor') return '<author token>'
-    return value
-  })
+  const { page, view, calls, setServer, measureRefresh, readActions } = await homeReturnFixture(clock)
+  const snapshot = () => JSON.stringify(view())
   const before = snapshot()
-  const partnerToken = () => page.data.recentAuthorLatestEntry?.token
-  const beforeToken = partnerToken()
-  const beforeAuthorEntries = authorEntries()
-  const beforeAuthorToken = page.data.recentAuthorToken
-  assert.ok(Number.isInteger(beforeAuthorToken) && beforeAuthorToken > 0)
-  assert.deepEqual(beforeAuthorEntries.map(node => node.attr['data-token']), [beforeAuthorToken, beforeAuthorToken])
   const status = () => byClass(view(), 'home-status')[0]
   const failure = deferred()
   setServer(failure.promise)
@@ -1580,8 +1658,6 @@ async function verifyHomeRefreshSessionFailure() {
   assert.deepEqual(pull.cloud, ['bootstrap', ...readActions])
   assert.equal(calls.stop, 1)
   assert.match(text(status()), /轻触重新连线/)
-  assert.equal(authorEntries().length, 0)
-  assert.equal(page.data.recentAuthorToken, 0)
 
   const recovery = deferred()
   setServer(recovery.promise)
@@ -1594,12 +1670,6 @@ async function verifyHomeRefreshSessionFailure() {
   })
   assert.deepEqual(retry.cloud, ['bootstrap'])
   assert.equal(snapshot(), before, '关系恢复后回到原卡片和纪念日')
-  assert.ok(Number.isInteger(beforeToken) && partnerToken() > beforeToken, '关系重核后换用新入口令牌')
-  const authorToken = page.data.recentAuthorToken
-  assert.ok(Number.isInteger(authorToken) && authorToken > beforeAuthorToken)
-  assert.deepEqual(authorEntries().map(node => node.attr['data-token']), [authorToken, authorToken])
-  for (const entry of beforeAuthorEntries) dispatch(page, entry, 'bindtap')
-  assert.deepEqual(navigations, [], '关系重核前的作者事件不能切页')
   page.onUnload()
 }
 
@@ -2233,10 +2303,10 @@ async function verifyRecentTextAndCoverFeedback() {
 
   const textPreview = { preview: rows[0].content, src: undefined, retry: false }
   const failedPreview = { preview: '封面加载失败 · 点击重试', src: undefined, retry: true }
-  const pendingPreview = { preview: '正在加载封面…', src: '/fixture-pending.jpg', retry: false }
+  const pendingPreview = { preview: '', src: '/fixture-pending.jpg', retry: false }
   assert.deepEqual(first, [textPreview, failedPreview, pendingPreview])
   assert.deepEqual(returned, first)
-  assert.deepEqual(retryBeforeAddress, { preview: '正在加载封面…', src: undefined, retry: false })
+  assert.deepEqual(retryBeforeAddress, { preview: '', src: undefined, retry: false })
   assert.deepEqual(retryBeforeLoad, { ...pendingPreview, src: '/fixture-recovered.jpg' })
   assert.equal(pendingImage?.attr.bindload, 'onRecentCoverLoad')
   assert.equal(recoveredImage?.attr.bindload, 'onRecentCoverLoad')
@@ -2313,7 +2383,7 @@ async function verifyCoverContinuityAndRetry() {
   assert.deepEqual(navigations, [])
   assert.deepEqual(toasts, [])
   assert.match(markup, /<image [^>]*src="{{item.cover}}"[^>]*binderror="onRecentCoverError"/)
-  assert.match(markup, /wx:else class="recent-card__placeholder[^>]*>[\s\S]*?catchtap="onRetryRecentCover"/)
+  assert.match(markup, /wx:elif="{{item.coverState !== 'loading'}}" class="recent-card__placeholder[^>]*>[\s\S]*?catchtap="onRetryRecentCover"/)
 
   const renewed = deferred()
   let resolutions = 0
@@ -2389,7 +2459,7 @@ async function verifyPreviewOriginalFallback() {
 
   const brokenPreview = image('broken')
   const fallback = dispatch(page, brokenPreview, 'binderror')
-  assert.match(text(card('broken')), /正在加载封面/)
+  assertLoadingCover(card('broken'))
   await fallback
   const original = image('broken')
   assert.equal(original.attr.src, '/broken-original.jpg')
@@ -2468,7 +2538,7 @@ async function verifyCoverIdentityAcrossSignatures() {
   row = { coverUrl: 'cloud://new-preview', coverFileID: 'cloud://new-preview', coverOriginalSource: 'cloud://new-original' }
   await page.onPullDownRefresh()
   assert.equal(image(), undefined)
-  assert.match(text(media()), /正在加载封面/)
+  assertLoadingCover(media())
   assert.equal(page.data.recent[0].coverUsingOriginal, false)
   replacement.resolve('/new-preview.jpg')
   await turn()
@@ -2592,8 +2662,12 @@ async function verifyRecentNicknameReceipt(switchSession) {
   assert.match(text(status()), /轻触重新连线/)
   const before = labels()
   assert.deepEqual(before, ['缓存昵称', '自己的旧昵称'])
-  const loadedCover = image().attr
+  const initialCover = image().attr
   dispatch(page, image(), 'bindload')
+  const loadedCover = image().attr
+  assert.equal(loadedCover.src, initialCover.src)
+  assert.equal(loadedCover['data-token'], initialCover['data-token'])
+  assert.doesNotMatch(loadedCover.class, /--loading/)
   assert.equal(coverReads, 1)
 
   const actionStart = actions.length
@@ -3994,7 +4068,7 @@ async function verifyCoverWhenReturnListFails(destination, useOriginal) {
   const fallback = dispatch(page, broken, 'binderror')
   const coverRequest = useOriginal ? fallback : dispatch(page, retry(), 'catchtap')
   assert.deepEqual(reads, [source])
-  assert.match(text(first('recent-card')), /正在加载封面/)
+  assertLoadingCover(first('recent-card'))
 
   const opensDetail = destination === 'recent-card'
   dispatch(page, first(destination), 'bindtap')
@@ -4064,7 +4138,7 @@ async function verifyNativeCoverEventAfterLifecycle(scenario) {
   await turn()
   const oldImage = image()
   assert.equal(oldImage.attr.src, urls[preview])
-  assert.match(text(card()), /正在加载封面/)
+  assertLoadingCover(card())
   if (scenario !== 'unloaded-load') dispatch(page, oldImage, 'bindload')
 
   if (scenario === 'replacement') {
@@ -4171,7 +4245,7 @@ async function verifyCoverRetryAcrossReturn() {
   dispatch(page, currentRetry, 'catchtap')
   dispatch(page, oldImage, 'bindload')
   await dispatch(page, oldImage, 'binderror')
-  assert.match(text(find('recent-card')), /正在加载封面/)
+  assertLoadingCover(find('recent-card'))
   assert.deepEqual(reads, [fileID, fileID])
   renewal.resolve(recovered)
   await pending
@@ -4227,9 +4301,11 @@ async function verifyJoinedSpaceRefresh() {
   const view = vm.createContext({ window: {}, console })
   const bindTemplate = 'pages/bind/bind.wxml'
   const momentsTemplate = 'pages/moments/moments.wxml'
-  vm.runInContext(execFileSync(compiler(), ['-d', '-cc', '0', bindTemplate, momentsTemplate], { cwd: mini, encoding: 'utf8' }), view)
+  const embeddedMapTemplate = 'subpages/map/components/embedded-map/embedded-map.wxml'
+  vm.runInContext(execFileSync(compiler(), ['-d', '-cc', '0', bindTemplate, momentsTemplate, embeddedMapTemplate], { cwd: mini, encoding: 'utf8' }), view)
   const renderBind = view.$gwx(bindTemplate)
   const renderMoments = view.$gwx(momentsTemplate)
+  const renderEmbeddedMap = view.$gwx(embeddedMapTemplate)
   const tap = (page, node) => {
     assert.ok(node?.attr?.bindtap, '必须使用渲染出来的 WXML 入口')
     const dataset = Object.fromEntries(Object.entries(node.attr).filter(([key]) => key.startsWith('data-'))
@@ -4294,6 +4370,7 @@ async function verifyJoinedSpaceRefresh() {
   const firstFeed = deferred()
   const mapSpaces = []
   let failMap = false
+  const mapHolder = {}
   const timeline = run.loadMomentsTimeline({
     listMomentsPage: () => firstFeed.promise,
     getOnThisDayMoments: async () => [],
@@ -4305,7 +4382,7 @@ async function verifyJoinedSpaceRefresh() {
     getSelectedMapPlaceStory: async place => place,
     mapPlaceCoverUrl: () => '',
     resolveMapPlaceCover: async () => '',
-  })
+  }, mapHolder)
   tap(page, byClass(firstHome, 'recent__more')[0])
   assert.deepEqual(run.navigations, ['/pages/moments/moments'])
   page.onHide()
@@ -4314,22 +4391,22 @@ async function verifyJoinedSpaceRefresh() {
   const mapTab = nodes(renderMoments(timeline.data)).find(node => node.attr?.['data-mode'] === 'map')
   tap(timeline, mapTab)
   await turn()
-  assert.match(text(renderMoments(timeline.data)), /新空间的第一站/)
+  assert.match(text(renderEmbeddedMap({ ...mapHolder.embeddedMap.properties, ...mapHolder.embeddedMap.data })), /新空间的第一站/)
   firstFeed.resolve({ total: 0, items: [], hasMore: false })
   await showingTimeline
   const openingMapReads = mapSpaces.length
 
   failMap = true
   await timeline.onPullDownRefresh()
-  const failedMap = renderMoments(timeline.data)
+  const failedMap = renderEmbeddedMap({ ...mapHolder.embeddedMap.properties, ...mapHolder.embeddedMap.data })
   const mapRetry = byClass(failedMap, 'err-banner')[0]
   assert.match(text(mapRetry), /足迹上次更新失败/)
   assert.match(text(failedMap), /新空间的第一站/)
   failMap = false
   const beforeMapRetry = mapSpaces.length
-  tap(timeline, mapRetry)
+  tap(mapHolder.embeddedMap, mapRetry)
   await turn()
-  const recoveredMap = renderMoments(timeline.data)
+  const recoveredMap = renderEmbeddedMap({ ...mapHolder.embeddedMap.properties, ...mapHolder.embeddedMap.data })
   assert.equal(mapSpaces.length - beforeMapRetry, 1)
   assert.doesNotMatch(text(recoveredMap), /足迹上次更新失败/)
   assert.match(text(recoveredMap), /新空间的第一站/)
@@ -4627,228 +4704,6 @@ async function verifyNavigationSwitchUnloadHandoff(stale) {
   })
 }
 
-async function openHomeRecap(useShortcut, { rows = [moment('合成记录')], clock, advanceTo, selection, expectedMonth,
-  throughCloud, expectedIds } = {}) {
-  const run = fixture({ moments: async () => rows, clock, realHomeView: true, throughCloud })
-  const { page } = run
-  await page.onShow()
-  if (advanceTo) clock.advanceTo(advanceTo)
-  const shortcut = useShortcut ? retiredRecapEvent(page) : undefined
-  assert.equal(byClass(render(page.data), 'recent__recap').length, 0)
-  const reads = []
-  const timeline = run.loadMomentsTimeline({
-    listMomentsPage: async ({ year, month, recapPreview }) => {
-      reads.push(recapPreview ? ['preview', year, month] : ['timeline'])
-      return { items: [], total: 0, hasMore: false }
-    },
-    getOnThisDayMoments: async () => [],
-    getOldestRecapYear: async () => null,
-    getMomentsStats: async (year, month) => {
-      reads.push(['stats', year, month])
-      return { year, month, total: 0, countA: 0, countB: 0, placeCount: 0, sameDay: [], topTags: [] }
-    },
-  })
-  try {
-    if (selection) timeline.setData({ recapYear: selection[0], recapMonth: selection[1] })
-    if (expectedIds) {
-      assert.deepEqual(byClass(render(page.data), 'recent-card').map(node => node.attr['data-id']), expectedIds)
-    }
-    dispatch(page, shortcut ?? byClass(render(page.data), 'recent__more')[0], 'bindtap')
-    page.onHide()
-    await timeline.onShow()
-    if (!shortcut) timeline.onSwitchView({ currentTarget: { dataset: { mode: 'recap' } } })
-    await turn()
-    assert.equal(timeline.data.viewMode, 'recap')
-    assert.deepEqual(run.navigations, ['/pages/moments/moments'])
-    assert.ok(reads.some(([type]) => type === 'stats'))
-    assert.ok(reads.some(([type]) => type === 'preview'))
-    if (expectedMonth) {
-      assert.deepEqual([recapLabelFor(page), timeline.data.recapYear, timeline.data.recapMonth],
-        [`${expectedMonth[0]} 年 ${expectedMonth[1]} 月回顾`, ...expectedMonth])
-      for (const part of ['stats', 'preview']) {
-      assert.ok(reads.some(([type, year, month]) => type === part && year === expectedMonth[0] && month === expectedMonth[1]))
-    }
-    }
-    return { taps: shortcut ? 1 : 2, reads: reads.map(read => JSON.stringify(read)).sort() }
-  } finally {
-    timeline.onUnload()
-    page.onUnload()
-  }
-}
-
-async function verifyHomeRecapJump() {
-  const existing = await openHomeRecap(false)
-  const direct = await openHomeRecap(true)
-  assert.deepEqual([existing.taps, direct.taps], [2, 1])
-  assert.deepEqual(existing.reads.filter(read => read === '["timeline"]'), ['["timeline"]'])
-  assert.deepEqual(direct.reads, existing.reads.filter(read => read !== '["timeline"]'))
-  console.log(`第 290 轮：从首页到月回顾 ${existing.taps}→${direct.taps} 次点击，读取 ${existing.reads.length}→${direct.reads.length} 次`)
-}
-
-async function verifyHomeRecapMonth(rows, expectedMonth) {
-  const result = await openHomeRecap(true, {
-    rows, expectedMonth, selection: [2025, 11], clock: beijingClock('2026-01-02T12:00:00'),
-  })
-  assert.equal(result.taps, 1)
-  console.log(`  ${expectedMonth.join('-')}：首页标注与回顾月份一致，${result.taps} 次点击，${result.reads.length} 次列表及统计读取`)
-  assert.ok(result.reads.length <= 7)
-}
-
-async function verifyHomeRecapOccurrence() {
-  const items = Array.from({ length: 5 }, (_, index) => moment(`backfill-${index}`, {
-    momentDate: `2021-05-0${5 - index}`, createdAt: Date.UTC(2026, 11, 1, 4, 0, 5 - index),
-  }))
-  const options = {
-    throughCloud: true, clock: beijingClock('2026-12-01T12:00:00'),
-    expectedIds: items.map(row => row.id), selection: [2025, 11],
-  }
-  const reply = { items, recentPreviewOrder: 'published' }
-  await openHomeRecap(true, { ...options, rows: reply, expectedMonth: [2021, 5] })
-  await openHomeRecap(true, { ...options, rows: {
-    ...reply, latestOccurrence: { id: 'bad-day', momentDate: '2026-11-31' },
-  }, expectedMonth: [2021, 5] })
-  await openHomeRecap(true, { ...options, rows: {
-    ...reply, latestOccurrence: { id: 'november', momentDate: '2026-11-30' },
-  }, expectedMonth: [2026, 11] })
-  console.log('  同一组发布前五卡片：缺少或无效投影进 2021-05，有效发生日投影进 2026-11')
-}
-
-async function verifyHomeRecapDeletion() {
-  const kept = moment('kept', { momentDate: '2021-05-03' })
-  const unrelated = moment('unrelated', { momentDate: '2021-03-03' })
-  const target = { id: 'neighbor-outside-home-cards', momentDate: '2026-11-30' }
-  const initial = { items: [kept, unrelated], recentPreviewOrder: 'published', latestOccurrence: target }
-  const oldRead = deferred()
-  const failure = deferred()
-  const recovered = { ...initial, items: [kept], latestOccurrence: { id: 'next-neighbor', momentDate: '2026-10-31' } }
-  let navigation
-  const { page, calls } = fixture({ throughCloud: true, realHomeView: true, allowHomeCache: false,
-    clock: beijingClock('2026-12-01T12:00:00'),
-    moments: attempt => [initial, oldRead.promise, failure.promise, recovered][attempt - 1],
-    navigate(options) {
-      navigation = options
-      options.success()
-      options.complete()
-    },
-  })
-  const recapLabel = () => recapLabelFor(page)
-  try {
-    await page.onShow()
-    assert.equal(recapLabel(), '2026 年 11 月回顾')
-    dispatch(page, byClass(render(page.data), 'recent-card')[0], 'bindtap')
-    page.onHide()
-    navigation.events.momentDeleted(unrelated.id)
-    assert.equal(recapLabel(), '2026 年 11 月回顾', '删除无关卡片保留独立发生日目标')
-
-    const showing = page.onShow()
-    await turn()
-    assert.equal(calls.moments, 2)
-    navigation.events.momentDeleted(target.id)
-    assert.equal(recapLabel(), '2021 年 5 月回顾', '确认删除投影目标时即时退回剩余卡片')
-    oldRead.resolve(initial)
-    await showing
-    await turn()
-    assert.equal(calls.moments, 3)
-    assert.equal(recapLabel(), '2021 年 5 月回顾', '在途回包无法恢复被删目标')
-    failure.resolve(new Error('offline after delete'))
-    await turn()
-    assert.equal(recapLabel(), '2021 年 5 月回顾', '补读失败仍不恢复被删目标')
-
-    page.onRefreshRecent()
-    await turn()
-    assert.equal(calls.moments, 4)
-    assert.equal(recapLabel(), '2026 年 10 月回顾', '相同的卡片也能更新为下一发生月')
-    assert.deepEqual(ids(page), [kept.id])
-  } finally {
-    page.onUnload()
-  }
-}
-
-async function verifyHomeRecapRefreshRace() {
-  const november = moment('november', { momentDate: '2026-11-30' })
-  const december = moment('december', { momentDate: '2026-12-01' })
-  const refresh = deferred()
-  const pending = []
-  const clock = beijingClock('2026-12-02T12:00:00')
-  const run = fixture({ realHomeView: true, allowHomeCache: false, clock,
-    moments: attempt => attempt === 1 ? [november] : refresh.promise,
-    switchTab: options => pending.push(options),
-  })
-  const { page, navigations, toasts, calls } = run
-  const recapReads = []
-  const timeline = run.loadMomentsTimeline({
-    listMomentsPage: async ({ year, month, recapPreview }) => {
-      if (recapPreview) recapReads.push(['preview', year, month])
-      return { items: [], total: 0, hasMore: false }
-    },
-    getOnThisDayMoments: async () => [],
-    getOldestRecapYear: async () => null,
-    getMomentsStats: async (year, month) => {
-      recapReads.push(['stats', year, month])
-      return { year, month, total: 0, countA: 0, countB: 0, placeCount: 0, sameDay: [], topTags: [] }
-    },
-  })
-  try {
-    await page.onShow()
-    const oldButton = retiredRecapEvent(page)
-    assert.equal(recapLabelFor(page), '2026 年 11 月回顾')
-    page.onRefreshRecent()
-    await turn()
-    refresh.resolve([december, november])
-    await turn()
-    assert.equal(recapLabelFor(page), '2026 年 12 月回顾')
-    dispatch(page, oldButton, 'bindtap')
-    assert.deepEqual(navigations, [], '旧 11 月按钮不可误开当前的 12 月')
-
-    const currentButton = retiredRecapEvent(page)
-    dispatch(page, currentButton, 'bindtap')
-    assert.equal(page.data.navigating, true)
-    dispatch(page, currentButton, 'bindtap')
-    assert.equal(navigations.length, 1, '在途重复点击只发一次切页')
-    pending[0].fail({ errMsg: 'switchTab:fail fixture offline' })
-    assert.equal(page.data.navigating, false)
-    assert.deepEqual(toasts, ['未能打开月回顾，请重试'])
-    assert.deepEqual(recapReads, [])
-    dispatch(page, oldButton, 'bindtap')
-    assert.equal(navigations.length, 1, '解锁后旧月份仍不可打开')
-
-    dispatch(page, retiredRecapEvent(page), 'bindtap')
-    pending[1].success({ errMsg: 'switchTab:ok' })
-    page.onHide()
-    await timeline.onShow()
-    await turn()
-    assert.deepEqual([timeline.data.viewMode, timeline.data.recapYear, timeline.data.recapMonth], ['recap', 2026, 12])
-    assert.deepEqual(recapReads.slice(0, 2).sort(), [['preview', 2026, 12], ['stats', 2026, 12]])
-    clock.advanceTo('2026-12-02T12:00:01.499')
-    assert.equal(recapReads.length, 2, '1.5 秒前没有相邻月预热')
-    clock.advanceTo('2026-12-02T12:00:01.500')
-    await turn()
-    assert.deepEqual(recapReads.slice(2).sort(), [['preview', 2026, 11], ['stats', 2026, 11]], '保留原有相邻月预热')
-    assert.deepEqual(navigations, Array(2).fill('/pages/moments/moments'))
-
-    timeline.onHide()
-    await page.onShow()
-    assert.equal(calls.moments, 3, '回首页仅按原路径读取一次最近记录')
-    assert.equal(page.data.navigating, false)
-    assert.equal(recapLabelFor(page), '2026 年 12 月回顾')
-    assert.deepEqual(ids(page), [december.id, november.id])
-    dispatch(page, byClass(render(page.data), 'recent-card')[1], 'bindtap')
-    assert.equal(navigations[2], '/pages/moment-detail/moment-detail?id=november')
-    console.log('  旧 11 月按钮切页 0 次；12 月导航失败可重试，只读 12 月预览和统计；回首页可继续打开 11 月原文')
-  } finally {
-    timeline.onUnload()
-    page.onUnload()
-  }
-}
-
-async function verifyHomeRecapMonthAtMidnight() {
-  const clock = beijingClock('2025-12-31T23:59:58')
-  const result = await openHomeRecap(true, {
-    rows: [], clock, advanceTo: '2026-01-01T00:00:00', expectedMonth: [2026, 1],
-  })
-  assert.equal(result.taps, 1)
-}
-
 async function verifyHomeSearchJump() {
   const file = 'moments.wxml'
   const context = vm.createContext({ window: {}, console })
@@ -4856,82 +4711,46 @@ async function verifyHomeSearchJump() {
     cwd: path.join(root, 'miniprogram/pages/moments'), encoding: 'utf8',
   }), context)
   const renderTarget = context.$gwx(file)
-  for (const entry of ['timeline', 'search', 'browse']) {
-    const direct = entry !== 'timeline'
-    const clock = beijingClock()
-    const scrolls = []
-    const target = moment('round468-memory', { content: '合成回忆', momentDate: '2025-07-15' })
-    const run = fixture({ moments: async () => [target], clock, pageScrollTo: options => scrolls.push(options),
-      navigate: options => options.success?.({ errMsg: 'navigateTo:ok' }) })
-    const { page } = run
-    await page.onShow()
-    const reads = []
-    const timeline = run.loadMomentsTimeline({
-      listMomentsPage: async ({ keyword }) => {
-        reads.push(keyword ?? '')
-        return { items: [target], total: 1, hasMore: false }
-      },
-      getOnThisDayMoments: async () => [],
-    })
-    const view = () => renderTarget(timeline.data)
-    const input = () => byClass(view(), 'search-bar__input')[0]
-    const button = handler => nodes(view()).find(node => node.tag === 'wx-button' && node.attr?.bindtap === handler)
-    try {
-      if (direct) timeline.onPageScroll({ scrollTop: 1200 })
-      const home = render(page.data)
-      assert.equal(byClass(home, 'recent__find').length, 0)
-      if (direct) page.onTapHomeSearch()
-      else dispatch(page, byClass(home, 'recent__more')[0], 'bindtap')
-      page.onHide()
-      await timeline.onShow()
-      assert.equal(Boolean(input().attr.focus), direct)
-      assert.deepEqual(run.navigations, ['/pages/moments/moments'])
-      assert.deepEqual(reads, direct ? [] : [''])
-      if (direct) {
-        clock.advanceTo('2026-02-20T12:00:01')
-        assert.deepEqual(scrolls.map(({ scrollTop, duration }) => [scrollTop, duration]), [[0, 0]])
-        timeline[input().attr.bindblur]()
-        assert.equal(Boolean(input().attr.focus), false)
-        assert.equal(byClass(view(), 'scene').length, 0, '等候输入期间不显示旧列表')
-      }
-      console.log(`  ${direct ? '首页找回忆' : '全部回忆'}：开始输入所需点击 ${direct ? 1 : 2} 次，打开读取 ${reads.length} 次`)
-      if (entry === 'browse') {
-        const browse = button('onBrowseFromSearch')
-        assert.equal(text(browse), '查看全部回忆')
-        await dispatch(timeline, browse, 'bindtap')
-        await dispatch(timeline, browse, 'bindtap')
-        assert.deepEqual(reads, [''])
-        assert.equal(button('onBrowseFromSearch'), undefined)
-        assert.equal(byClass(view(), 'scene')[0].attr['data-id'], target.id)
-        console.log('  改去浏览全部：1 次点击，1 次列表读取')
-        continue
-      }
-      if (direct) {
-        dispatch(timeline, input(), 'bindinput', { value: '上一个词' })
-        dispatch(timeline, input(), 'bindinput', { value: target.content })
-        await turn()
-        assert.equal(button('onSearchConfirm'), undefined, '键盘搜索是唯一提交入口')
-        assert.deepEqual(reads, [], '编辑关键词时不提交')
-        dispatch(timeline, input(), 'bindconfirm', { value: target.content })
-      } else {
-        timeline[input().attr.bindconfirm]({ detail: { value: target.content } })
-      }
-      await turn()
-      const expectedReads = direct ? [target.content] : ['', target.content]
-      assert.deepEqual(reads, expectedReads)
-      assert.equal(Boolean(input().attr.focus), false)
-      dispatch(timeline, byClass(view(), 'scene')[0], 'bindtap')
-      assert.equal(run.navigations.length, 2)
-      assert.match(run.navigations[1], /\/pages\/moment-detail\/moment-detail\?id=round468-memory(?:&|$)/)
-      timeline.onHide()
-      await timeline.onShow()
-      assert.deepEqual(reads, expectedReads, '从原文返回复用搜索列表')
-      assert.equal(byClass(view(), 'scene')[0].attr['data-id'], target.id)
-      console.log(`  提交至原文再返回：列表共读 ${reads.length} 次，返页追加 0 次`)
-    } finally {
-      timeline.onUnload()
-      page.onUnload()
-    }
+  const clock = beijingClock()
+  const target = moment('round468-memory', { content: '合成回忆', momentDate: '2025-07-15' })
+  const run = fixture({ moments: async () => [target], clock,
+    navigate: options => options.success?.({ errMsg: 'navigateTo:ok' }) })
+  const { page } = run
+  await page.onShow()
+  const reads = []
+  const timeline = run.loadMomentsTimeline({
+    listMomentsPage: async ({ keyword }) => {
+      reads.push(keyword ?? '')
+      return { items: [target], total: 1, hasMore: false }
+    },
+    getOnThisDayMoments: async () => [],
+  })
+  const view = () => renderTarget(timeline.data)
+  const input = () => byClass(view(), 'search-bar__input')[0]
+  try {
+    const home = render(page.data)
+    assert.equal(byClass(home, 'recent__find').length, 0)
+    assert.equal(byClass(home, 'recent__recap').length, 0)
+    dispatch(page, byClass(home, 'recent__more')[0], 'bindtap')
+    page.onHide()
+    await timeline.onShow()
+    assert.equal(Boolean(input().attr.focus), false)
+    assert.deepEqual(run.navigations, ['/pages/moments/moments'])
+    assert.deepEqual(reads, [''])
+    timeline[input().attr.bindconfirm]({ detail: { value: target.content } })
+    await turn()
+    assert.deepEqual(reads, ['', target.content])
+    assert.equal(Boolean(input().attr.focus), false)
+    dispatch(timeline, byClass(view(), 'scene')[0], 'bindtap')
+    assert.equal(run.navigations.length, 2)
+    assert.match(run.navigations[1], /\/pages\/moment-detail\/moment-detail\?id=round468-memory(?:&|$)/)
+    timeline.onHide()
+    await timeline.onShow()
+    assert.deepEqual(reads, ['', target.content], '从原文返回复用搜索列表')
+    assert.equal(byClass(view(), 'scene')[0].attr['data-id'], target.id)
+  } finally {
+    timeline.onUnload()
+    page.onUnload()
   }
 }
 
@@ -4994,15 +4813,15 @@ async function verifySpaceSearch(fromTab) {
       assert.equal(list.find(tab => tab.text === '回忆')?.pagePath, 'pages/moments/moments')
       taps.push('切到回忆')
     } else {
-      taps.push('切到首页', '首页找回忆')
+      taps.push('切到首页', '全部回忆')
       await run.page.onShow()
-      run.page.onTapHomeSearch()
+      dispatch(run.page, byClass(render(run.page.data), 'recent__more')[0], 'bindtap')
       run.page.onHide()
     }
     await timeline.onShow()
     assert.deepEqual(run.navigations, fromTab ? [] : ['/pages/moments/moments'])
-    assert.equal(Boolean(input().attr.focus), !fromTab)
-    assert.equal(reads.length, fromTab ? 1 : 0)
+    assert.equal(Boolean(input().attr.focus), false)
+    assert.equal(reads.length, 1)
     taps.push('提交地点', '展开筛选', '选日期', '选作者', '查看回忆', '打开原文')
     dispatch(timeline, input(), 'bindinput', { value: place })
     dispatch(timeline, input(), 'bindconfirm', { value: place })
@@ -5017,11 +4836,10 @@ async function verifySpaceSearch(fromTab) {
     await turn()
     assert.equal(timeline.data.filterDraft.dateDay, date)
     assert.equal(timeline.data.filterDraft.authorFilter, 'partner')
-    assert.equal(reads.length, fromTab ? 2 : 1, '暂选日期、作者时不提前请求')
+    assert.equal(reads.length, 2, '暂选日期、作者时不提前请求')
     await dispatch(timeline, control('bindtap', 'onApplyTimelineFilters'), 'bindtap')
     assert.equal(timeline.data.timelineFiltersOpen, false)
-    const expectedReads = [[place, '', ''], [place, date, 'partner']]
-    if (fromTab) expectedReads.unshift(['', '', ''])
+    const expectedReads = [['', '', ''], [place, '', ''], [place, date, 'partner']]
     assert.deepEqual(reads.map(read => read.map(value => value || '')), expectedReads)
     const cards = () => byClass(renderTimeline(timeline.data), 'scene')
     assert.deepEqual(cards().map(node => node.attr['data-id']), [target.id])
@@ -5135,6 +4953,8 @@ async function verifyBootNavigationFailure() {
 
 const newDraftKey = 'OURS_DRAFT_V2_fixture-space_B_new'
 const accountDraftKey = (slot, openid = ready.openid) => `${slot}:account:${openid}`
+const draftIndexKey = (spaceId = couple.id, role = ready.role, openid = ready.openid) =>
+  `OURS_DRAFT_INDEX_V1_${spaceId}_${role}_${encodeURIComponent(openid)}`
 const composeUrl = '/pages/compose/compose'
 const resumeDraftUrl = draft => `${composeUrl}?draftRequest=${encodeURIComponent(draft.requestId)}`
 const savedNewDraft = (fields = {}) => ({
@@ -5193,7 +5013,7 @@ async function verifyHomeDraftFirstShow() {
     feed.resolve([])
     await showing
     assert.deepEqual(actions, ['bootstrap', 'listMoments', 'getNextAnniversary'])
-    assert.deepEqual(reads, [accountDraftKey(newDraftKey), newDraftKey])
+    assert.deepEqual(reads, [accountDraftKey(newDraftKey), newDraftKey, draftIndexKey(), draftIndexKey()])
     assert.deepEqual(storage.get(newDraftKey), draft)
     page.onUnload()
   }
@@ -5248,7 +5068,7 @@ async function verifyHomeDraftIgnoresOtherSlots() {
   const entry = homeComposeEntry(page)
   assert.equal(entry.action(), '记第一条回忆')
   assert.equal(entry.label(), '记录一条回忆')
-  assert.deepEqual(reads, [accountDraftKey(newDraftKey), newDraftKey], '只读取当前空间、角色和账号的新稿槽')
+  assert.deepEqual(reads, [accountDraftKey(newDraftKey), newDraftKey, draftIndexKey(), draftIndexKey()], '只读取当前空间、角色和账号的新稿槽')
   entry.tap('memory-prompt')
   assert.deepEqual(navigations, [composeUrl])
   page.onUnload()
@@ -5312,7 +5132,8 @@ async function verifyHomeDraftSessionIsolation() {
   cold.storage.set(newDraftKey, savedNewDraft())
   await cold.page.onShow()
   assert.equal(homeComposeEntry(cold.page).action(), '记第一条回忆', '启动校准发现同一槽位已换账号，不显示缓存账号的新稿')
-  assert.deepEqual(coldReads, [accountDraftKey(newDraftKey, 'other-account'), newDraftKey])
+  assert.deepEqual(coldReads, [accountDraftKey(newDraftKey, 'other-account'), newDraftKey,
+    draftIndexKey(couple.id, ready.role, 'other-account'), draftIndexKey(couple.id, ready.role, 'other-account')])
   cold.page.onUnload()
 
   let server = ready
@@ -5332,7 +5153,9 @@ async function verifyHomeDraftSessionIsolation() {
   }
   await showAs({ ...ready, openid: 'other-account' })
   assert.equal(entry.action(), '记第一条回忆', '同空间同角色的不同身份不沿用已观察到的旧归属')
-  assert.deepEqual(reads, [accountDraftKey(newDraftKey), newDraftKey, accountDraftKey(newDraftKey, 'other-account'), newDraftKey])
+  assert.deepEqual(reads, [accountDraftKey(newDraftKey), newDraftKey, draftIndexKey(), draftIndexKey(),
+    accountDraftKey(newDraftKey, 'other-account'), newDraftKey,
+    draftIndexKey(couple.id, ready.role, 'other-account'), draftIndexKey(couple.id, ready.role, 'other-account')])
   await showAs({ ...ready, openid: 'other-account', role: 'A' })
   assert.equal(entry.action(), '记第一条回忆')
   storage.set('OURS_DRAFT_V2_other-space_A_new', savedNewDraft({ requestId: 'other-new' }))
@@ -5344,8 +5167,11 @@ async function verifyHomeDraftSessionIsolation() {
   assert.equal(entry.action(), '继续未发布的草稿')
   const roleSlot = 'OURS_DRAFT_V2_fixture-space_A_new'
   const spaceSlot = 'OURS_DRAFT_V2_other-space_A_new'
-  assert.deepEqual(reads.slice(4), [accountDraftKey(roleSlot, 'other-account'), roleSlot,
-    accountDraftKey(spaceSlot, 'other-account'), spaceSlot, accountDraftKey(newDraftKey), newDraftKey])
+  assert.deepEqual(reads.slice(8), [accountDraftKey(roleSlot, 'other-account'), roleSlot,
+    draftIndexKey(couple.id, 'A', 'other-account'), draftIndexKey(couple.id, 'A', 'other-account'),
+    accountDraftKey(spaceSlot, 'other-account'), spaceSlot,
+    draftIndexKey('other-space', 'A', 'other-account'), draftIndexKey('other-space', 'A', 'other-account'),
+    accountDraftKey(newDraftKey), newDraftKey, draftIndexKey()])
   page.onUnload()
 }
 
@@ -5386,7 +5212,7 @@ async function verifyHomeDraftLateSave(disposition) {
     assert.equal(entry.action(), '记第一条回忆')
     await page.onPullDownRefresh()
     assert.equal(entry.action(), '记第一条回忆')
-    assert.equal(reads.at(-1), 'OURS_DRAFT_V2_other-space_B_new')
+    assert.deepEqual(reads.slice(-3), ['OURS_DRAFT_V2_other-space_B_new', draftIndexKey('other-space'), draftIndexKey('other-space')])
   }
   page.onUnload()
 }
@@ -5591,8 +5417,8 @@ async function verifyManualRecentRefresh() {
   assert.equal(find('recent-card').attr['data-id'], previous.id)
   assert.equal(find('recent__refresh'), undefined)
 
-  const first = page.onRefreshRecent()
-  const duplicate = page.onRefreshRecent()
+  const first = refreshRecent(page)
+  const duplicate = refreshRecent(page)
   assert.equal(page.data.recentLoading, true)
   assert.equal(find('recent-card').attr['data-id'], previous.id)
   assert.match(text(find('recent__status')), /正在翻新记忆/)
@@ -5664,7 +5490,7 @@ async function verifyHomeWithoutCheckins(role) {
   await turn()
   verify('回前台', 'listMoments')
 
-  await page.onRefreshRecent()
+  await refreshRecent(page)
   verify('更新最近记录', 'listMoments')
 
   clock.advanceTo('2026-02-21T00:00:00')
@@ -5791,7 +5617,7 @@ async function verifyHomePhotoPartialSigning() {
     beforeReplace.success({ errMsg: 'previewImage:ok' })
     assert.match(status(), /1 张照片未加载/)
     replace = true
-    await page.onRefreshRecent()
+    await refreshRecent(page)
     assert.equal(byClass(root(), 'recent-card__photo-status').length, 0)
   } finally {
     page.onUnload()
@@ -6086,8 +5912,8 @@ async function verifyHomeWritingPromptOrder(kind) {
   await page.onLoad({})
   const showing = page.onShow()
   await turn()
-  const loadingPrompt = assertMarkup(['hero', 'recent', 'recent__skeleton', 'memory-prompt', ...(hasDraft ? ['memory-prompt'] : [])]).prompt
-  assert.ok(loadingPrompt)
+  const loadingPrompt = assertMarkup(['hero', 'recent', 'recent__skeleton', ...(hasDraft ? ['memory-prompt'] : [])]).prompt
+  assert.equal(Boolean(loadingPrompt), hasDraft)
   const note = moment('round217-note', { content: '晚饭后一起散步' })
   feed.resolve(kind === 'empty' ? [] : [note])
   await showing
@@ -6110,7 +5936,8 @@ async function verifyHomeWritingPromptOrder(kind) {
     assert.equal(byClass(recent, 'recent-card')[0].attr['data-id'], note.id)
     if (!hasDraft) assert.equal(prompt, undefined)
   }
-  dispatch(page, prompt ?? loadingPrompt, composeBinding(prompt ?? loadingPrompt))
+  const entry = prompt ?? loadingComposeEntry(page)
+  dispatch(page, entry, composeBinding(entry))
   assert.deepEqual(selectedTabs, [0])
   assert.deepEqual(navigations, [hasDraft ? resumeDraftUrl(savedNewDraft()) : composeUrl])
   assert.deepEqual(actions, ['bootstrap', 'listMoments', 'getNextAnniversary'])
@@ -6173,7 +6000,7 @@ async function verifyHomeJournalHierarchy(kind) {
     assert.deepEqual(navigations, [`/pages/moment-detail/moment-detail?id=${rows[0].id}`])
   }
 
-  const refreshing = page.onRefreshRecent()
+  const refreshing = refreshRecent(page)
   await turn()
   const during = render(page.data)
   assert.ok(node('recent__status', during))
@@ -6201,9 +6028,10 @@ async function verifyHomeJournalFirstRead() {
   await turn()
   assert.ok(node('recent__skeleton'))
   assert.equal(node('empty-stage'), undefined)
-  assert.equal(node('memory-prompt').attr.ariaLabel, '记录一条回忆')
+  assert.equal(node('memory-prompt'), undefined)
   firstRead.reject(new Error('合成首读断线'))
   await showing
+  assert.equal(node('memory-prompt').attr.ariaLabel, '记录一条回忆')
   assert.equal(node('empty-stage'), undefined)
   assert.match(text(node('recent__error')), /^加载失败.*合成首读断线/)
   const failed = render(page.data)
@@ -6474,7 +6302,7 @@ async function verifyRecentCardPositions() {
   await page.onLoad({})
   await page.onShow()
   assert.deepEqual(cards(), [[first.id, undefined], [second.id, undefined], [third.id, undefined]])
-  await page.onRefreshRecent()
+  await refreshRecent(page)
   assert.deepEqual(cards(), [[second.id, undefined], [first.id, undefined]])
   const reordered = byClass(render(page.data), 'recent-card')[1]
   dispatch(page, byClass(reordered, 'recent-card__open')[0], 'catchtap')
@@ -6570,7 +6398,7 @@ async function verifyRecentLocationBeforeCover() {
     assert.ok(media && order.indexOf(location) > order.indexOf(media))
     return text(location)
   })
-  const refresh = () => page.onRefreshRecent()
+  const refresh = () => refreshRecent(page)
   await page.onLoad({})
   await page.onShow()
   await turn()
@@ -6590,7 +6418,8 @@ async function verifyRecentLocationBeforeCover() {
   const reads = requests.filter(request => request.action === 'listMoments')
   assert.equal(reads.length, 4)
   for (const { payload } of reads) {
-    assert.deepEqual(Object.keys(payload).sort(), ['coupleId', 'limit', 'recentPreview', 'recentPreviewOrder', 'skip'])
+    assert.deepEqual(Object.keys(payload).sort(), ['coupleId', 'limit', 'recentPreview', 'recentPreviewOrder', 'skip', 'skipLatestOccurrence'])
+    assert.equal(payload.skipLatestOccurrence, true)
   }
   console.log('第357轮 地点 2/2；单改名称、移除字段与旧普通回包均通过；每次读取 1 次摘要')
   page.onUnload()
@@ -6674,7 +6503,7 @@ async function verifyPublishedCardOpensDuringCoverResolution() {
     const pressed = open()
     const pressedCard = card()
     const loadingMedia = byClass(pressedCard, 'recent-card__media')[0]
-    assert.match(text(loadingMedia), /正在加载封面/)
+    assertLoadingCover(loadingMedia)
     const initialToken = page.data.recent[0].coverToken
     signing.resolve('https://fixture.test/round361-photo.jpg')
     await turn()
@@ -6710,7 +6539,7 @@ async function verifyRecentPublicationOrder() {
   const { page, calls } = fixture({ throughCloud: true, realHomeView: true,
     clock: beijingClock('2026-12-01T12:00:00'), moments: async attempt => replies[attempt - 1] })
   const section = name => byClass(byClass(render(page.data), 'recent')[0], name)[0]
-  const refresh = () => page.onRefreshRecent()
+  const refresh = () => refreshRecent(page)
   const title = () => text(section('recent__title'))
 
   await page.onLoad({})
@@ -6722,7 +6551,6 @@ async function verifyRecentPublicationOrder() {
   assert.equal(title(), '最近发布')
   assert.equal(ids(page)[0], 'backdated')
   assert.match(text(section('recent-card__date')), /^2021\.05\.03 · MON$/)
-  assert.match(recapLabelFor(page), /2026 年 11 月回顾/)
   await refresh()
   assert.equal(title(), '最近发布')
   assert.match(text(section('recent__error')), /暂时没刷新成功，轻触重试/)
@@ -6760,7 +6588,7 @@ async function verifyRecentBackfillBadge() {
   const tree = () => render(page.data)
   const cards = () => byClass(tree(), 'recent-card')
   const find = (card, part) => byClass(card, `recent-card__${part}`)[0]
-  const refresh = () => page.onRefreshRecent()
+  const refresh = () => refreshRecent(page)
   const check = (rows, markedIds) => {
     const rendered = cards()
     assert.deepEqual(rendered.map(card => card.attr['data-id']), rows.map(row => row.id))
@@ -6827,7 +6655,7 @@ async function verifyRecentFullDates() {
   const labelsWithYear = initial.filter(label => /^\d{4}\./.test(label)).length
 
   rows[2] = { ...rows[2], momentDate: '2007-02-28' } // Same month, day and weekday.
-  await page.onRefreshRecent()
+  await refreshRecent(page)
   const refreshed = cards().map(labelFor)
   console.log(`  年份可辨 ${labelsWithYear}/3；初读 ${initial.join(' / ')}；只改年份后 ${refreshed[2]}；最近记录读取 ${calls.moments} 次`)
   assert.deepEqual(Array.from(initial), ['2026.02.28 · SAT', '2024.02.28 · WED', '2018.02.28 · WED', '日期未知'])
@@ -6846,139 +6674,6 @@ function compileTimelineView() {
   const view = vm.createContext({ window: {}, console })
   vm.runInContext(execFileSync(compiler(), [template], { cwd: mini, encoding: 'utf8' }), view)
   return view.$gwx(template)
-}
-
-async function verifyRecentAuthorRoute(role, author) {
-  const baseline = process.argv.includes('--round447-before')
-  const rows = partnerRecentBatch(role)
-  const selectedRole = author === 'me' ? role : role === 'A' ? 'B' : 'A'
-  const history = moment(`older-${selectedRole}`, { authorRole: selectedRole, momentDate: '2025-01-01' })
-  const pair = { ...couple, memberA: { openid: 'fixture-A' }, memberB: { openid: 'fixture-B' } }
-  const account = { ...ready, role, openid: `fixture-${role}`, couple: pair }
-  const run = fixture({ throughCloud: true, realHomeView: true,
-    initial: { ...account, coupleId: pair.id }, bootstrap: async () => account, moments: async () => rows,
-  })
-  const { page, calls, navigations, patches } = run
-  const reads = []
-  const timeline = run.loadMomentsTimeline({
-    listMomentsPage: async query => {
-      reads.push([query.authorFilter ?? '', query.year, query.month, query.momentDate])
-      const items = [...rows, history].filter(row => !query.authorFilter || row.authorRole === selectedRole)
-      return { items, total: items.length, hasMore: false }
-    },
-    getOnThisDayMoments: async () => [],
-  })
-  const find = name => byClass(render(page.data), name)[0]
-  const entries = () => baseline ? [] : ['me', 'partner'].map(author => retiredAuthorEvent(page, author)).filter(Boolean)
-  const renderTimeline = compileTimelineView()
-  try {
-    await page.onShow()
-    const scroller = () => find('recent__scroller')
-    page[scroller().attr.bindscroll]({ detail: { scrollLeft: 420 } })
-    const beforeNavigation = calls.moments
-    const entry = entries().find(node => node.attr['data-author'] === author)
-    if (baseline) {
-      assert.equal(entries().length, 0)
-      dispatch(page, find('recent__more'), 'bindtap')
-    } else {
-      assert.equal(entries().length, 2)
-      const patchStart = patches.length
-      dispatch(page, entry, 'bindtap')
-      dispatch(page, entry, 'bindtap')
-      assert.ok(page.data.recentAuthorToken > entry.attr['data-token'])
-      assert.deepEqual(patches.slice(patchStart), [{ navigating: true, recentAuthorToken: page.data.recentAuthorToken }])
-    }
-    assert.equal(calls.moments, beforeNavigation)
-    page.onHide()
-    await timeline.onShow()
-    if (baseline) {
-      const filter = nodes(renderTimeline(timeline.data)).find(node =>
-        node.attr?.bindtap === 'onPickTimelineAuthor' && node.attr['data-author'] === author)
-      await dispatch(timeline, filter, 'bindtap')
-    }
-    assert.deepEqual(reads, (baseline ? ['', author] : [author]).map(value => [value, undefined, undefined, undefined]))
-    assert.equal(timeline.data.authorFilter, author)
-    assert.ok(timeline.data.rows.some(row => row.key === history.id), '统计属于首页本批，筛选包括更早回忆')
-    assert.deepEqual(navigations, ['/pages/moments/moments'])
-    timeline.onHide()
-    await page.onShow()
-    assert.equal(page.data.recentScroll, 'away')
-    assert.equal(scroller().attr.scrollIntoView || '', '')
-    assert.equal(calls.moments, beforeNavigation + 1)
-    if (!baseline) {
-      dispatch(page, entry, 'bindtap')
-      assert.equal(navigations.length, 1, '返页拒绝离开前的旧事件')
-    }
-    console.log(`  ${role}/${author}：编译直达 ${entries().length} 个，点击 ${baseline ? 2 : 1} 次，时间线读取 ${reads.length} 次，打开时额外首页读 0 次，回程未发横滑复位命令`)
-  } finally {
-    timeline.onUnload()
-    page.onUnload()
-  }
-}
-
-async function verifyRecentAuthorRecovery() {
-  const rows = partnerRecentBatch('B')
-  const switches = []
-  let active = ready
-  const run = fixture({ throughCloud: true, initial: { ...ready, coupleId: couple.id },
-    bootstrap: async () => active, moments: async () => rows, switchTab: request => switches.push(request),
-  })
-  const { page, toasts } = run
-  const button = () => retiredAuthorEvent(page, 'partner')
-  const reads = []
-  const timeline = run.loadMomentsTimeline({
-    listMomentsPage: async query => {
-      reads.push([active.couple.id, query.authorFilter ?? ''])
-      if (reads.length === 1) throw new Error('synthetic offline')
-      return { items: [moment('recovered', { authorRole: 'A' })], total: 1, hasMore: false }
-    },
-    getOnThisDayMoments: async () => [],
-  })
-  const renderTimeline = compileTimelineView()
-  try {
-    assert.equal(button(), undefined, '缓存会话未确认时无作者入口')
-    await page.onShow()
-    const oldEntry = button()
-    dispatch(page, oldEntry, 'bindtap')
-    switches[0].fail()
-    assert.deepEqual(toasts, ['未能打开作者回忆，请重试'])
-    dispatch(page, button(), 'bindtap')
-    switches[0].complete({ errMsg: 'switchTab:fail old' })
-    dispatch(page, oldEntry, 'bindtap')
-    assert.equal(switches.length, 2)
-    page.onHide()
-    switches[1].success()
-    await timeline.onShow()
-    assert.equal(timeline.data.authorFilter, 'partner')
-    const retry = nodes(renderTimeline(timeline.data)).find(node => node.attr?.bindtap === 'onRetry')
-    assert.match(text(retry), /重试/)
-    await dispatch(timeline, retry, 'bindtap')
-    assert.ok(timeline.data.rows.some(row => row.key === 'recovered'))
-    assert.deepEqual(reads, [[couple.id, 'partner'], [couple.id, 'partner']])
-    timeline.onHide()
-    await page.onShow()
-    dispatch(page, oldEntry, 'bindtap')
-    assert.equal(switches.length, 2)
-
-    const priorSpaceEntry = button()
-    dispatch(page, priorSpaceEntry, 'bindtap')
-    page.onHide()
-    active = { ...ready, role: 'A', openid: 'fixture-new', couple: { ...couple, id: 'new-space' } }
-    await run.syncExternalSession()
-    const showing = timeline.onShow()
-    switches[2].success()
-    await showing
-    assert.equal(timeline.data.authorFilter, '')
-    assert.deepEqual(reads.at(-1), ['new-space', ''])
-    timeline.onHide()
-    await page.onShow()
-    dispatch(page, priorSpaceEntry, 'bindtap')
-    assert.equal(switches.length, 3)
-    console.log('  作者切页失败可重试，时间线按原作者重读，旧空间事件和回执失效')
-  } finally {
-    timeline.onUnload()
-    page.onUnload()
-  }
 }
 
 async function verifyHomeSwitchCompleteOnly() {
@@ -7044,7 +6739,7 @@ async function verifyRecentContributors() {
     const cards = () => byClass(tree(), 'recent-card')
     const heading = () => byClass(tree(), 'recent__heading')[0]
     const summary = () => text(byClass(heading(), 'recent__contributors')[0])
-    const refresh = () => page.onRefreshRecent()
+    const refresh = () => refreshRecent(page)
     await page.onLoad({})
     await page.onShow()
 
@@ -7109,8 +6804,7 @@ async function verifyOwnRecentPublishedRoundTrip() {
   const { page, application, pageStack, actions, calls } = run
   const tree = () => render(page.data)
   const find = name => byClass(tree(), name)[0]
-  const shortcut = () => page.data.recentAuthorLatestEntry?.author === 'me' ? retiredLatestEvent(page) : undefined
-  const refresh = () => page.onRefreshRecent()
+  const refresh = () => refreshRecent(page)
   page.route = 'pages/home/home'
   pageStack.push(page)
   application.onShow({})
@@ -7127,28 +6821,16 @@ async function verifyOwnRecentPublishedRoundTrip() {
     await page.onShow()
     const cards = byClass(tree(), 'recent-card')
     const ownIndex = cards.findIndex(card => card.attr['data-id'] === published.id)
-    const entry = shortcut()
     const listReads = calls.moments
     assert.equal(ownIndex, 2)
-    if (!entry) {
-      const scroller = find('recent__scroller')
-      page[scroller.attr.bindscroll]({ detail: { scrollLeft: 280 } })
-      dispatch(page, byClass(cards[ownIndex], 'recent-card__open')[0], 'catchtap')
-    } else {
-      dispatch(page, entry, 'bindtap')
-    }
+    const scroller = find('recent__scroller')
+    page[scroller.attr.bindscroll]({ detail: { scrollLeft: 280 } })
+    dispatch(page, byClass(cards[ownIndex], 'recent-card__open')[0], 'catchtap')
     const expectedUrl = `/pages/moment-detail/moment-detail?id=${published.id}`
     assert.equal(requests[1].url, expectedUrl)
     assert.equal(calls.moments, listReads)
     assert.equal(detailReads, 0)
-    console.log(`  自己刚发的旧日补记在第 ${ownIndex + 1} 卡，打开原文：横滑 ${Number(!entry)}、点按 1、额外首页读取 0`)
-    assert.ok(entry, '按发布时间返回首页后应能从区头点开自己的最新条目')
-    dispatch(page, entry, 'bindtap')
-    assert.equal(requests.length, 2, '原生导航待定时只提交一次')
-    requests[1].fail({ errMsg: 'navigateTo:fail fixture' })
-    dispatch(page, shortcut(), 'bindtap')
-    assert.equal(requests[2].url, expectedUrl)
-    requests[2].success({ errMsg: 'navigateTo:ok' })
+    requests[1].success({ errMsg: 'navigateTo:ok' })
     page.onHide()
     const { detail } = run.loadMomentDetail(new EventEmitter())
     await Promise.all([detail.onLoad({ id: published.id }), detail.onShow()])
@@ -7160,20 +6842,12 @@ async function verifyOwnRecentPublishedRoundTrip() {
     assert.equal(calls.moments, listReads + 1)
     assert.equal(detailReads, 1)
     assert.equal(actions.filter(action => action === 'addMoment').length, 1)
-    const old = shortcut()
     order = 'occurred'
     await refresh()
-    assert.equal(shortcut(), undefined, '同样的卡片降级到发生日排序后无发布时间入口')
-    dispatch(page, old, 'bindtap')
-    assert.equal(requests.length, 3, '降级前的旧点击无导航')
+    assert.equal(page.data.recentOrder, 'occurred')
     order = 'published'
     await refresh()
-    assert.ok(shortcut(), '恢复发布时间排序时应重建入口')
-    dispatch(page, old, 'bindtap')
-    assert.equal(requests.length, 3, '恢复后不接收更旧的点击')
-    rows = [published, ...partnerRows, original]
-    await refresh()
-    assert.equal(shortcut(), undefined, '自己的最新条目已是首卡时保留首卡入口')
+    assert.equal(page.data.recentOrder, 'published')
     assert.equal(byClass(tree(), 'recent__partner-latest').length, 0)
   } finally {
     page.onUnload()
@@ -7190,7 +6864,7 @@ async function verifyPartnerShortcutReturnAfterReorder() {
   try {
     await page.onLoad({})
     await page.onShow()
-    dispatch(page, retiredLatestEvent(page), 'bindtap')
+    dispatch(page, byClass(byClass(render(page.data), 'recent-card')[2], 'recent-card__open')[0], 'catchtap')
     assert.equal(requests[0].url, `/pages/moment-detail/moment-detail?id=${encodeURIComponent(featured.id)}`)
     requests[0].success({ errMsg: 'navigateTo:ok' })
     page.onHide()
@@ -7229,19 +6903,11 @@ async function verifyPartnerRecentShortcut() {
       const heading = byClass(tree, 'recent__heading')[0]
       assert.equal(byClass(heading, 'recent__contributors').length, 0)
       const shortcuts = byClass(heading, 'recent__partner-latest')
-      console.log(`  ${firstRole} 首卡批次 / ${role} 端：对方最新在第 ${targetIndex + 1} 卡，区头直达入口 ${shortcuts.length} 个`)
       observed.push(shortcuts.length)
       const beforeActions = actions.slice()
       const beforeStorage = [...storage]
       dispatch(page, cardOpen, 'catchtap')
       assert.deepEqual(navigations, [url])
-      const previousShortcut = retiredLatestEvent(page)
-      if (previousShortcut) {
-        dispatch(page, previousShortcut, 'bindtap')
-        assert.deepEqual(navigations, [url, url])
-        assert.deepEqual(Object.keys(requests[1].events), Object.keys(requests[0].events))
-        assert.equal(typeof requests[1].events.momentDeleted, 'function')
-      }
       assert.deepEqual(actions, beforeActions)
       assert.deepEqual([...storage], beforeStorage)
       assert.equal(calls.moments, 1)
@@ -7249,111 +6915,6 @@ async function verifyPartnerRecentShortcut() {
     }
   }
   assert.deepEqual(observed, [0, 0, 0, 0])
-}
-
-async function verifyPartnerRecentBoundaries() {
-  const rows = partnerRecentBatch('A')
-  const account = { ...ready, role: 'A', openid: 'fixture-a' }
-  const replacement = { ...account, openid: 'fixture-a-new' }
-  const confirmation = deferred()
-  const clock = beijingClock()
-  let active = account
-  let recent = rows
-  let boot = 'pending'
-  const { page, application, pageStack, session, actions, navigations, calls } = fixture({
-    realApp: true, throughCloud: true, clock, initial: { ...account, coupleId: couple.id },
-    bootstrap: async () => {
-      if (boot === 'failed') throw new Error('身份未确认')
-      return boot === 'pending' ? confirmation.promise : active
-    },
-    moments: async () => recent,
-  })
-  const tree = () => render(page.data)
-  const entry = () => retiredLatestEvent(page)
-  const tap = node => dispatch(page, node, 'bindtap')
-  const refresh = () => page.onRefreshRecent()
-  page.route = 'pages/home/home'
-  pageStack.push(page)
-  application.onLaunch({})
-  application.onShow({})
-  const loading = page.onLoad({})
-  const showing = page.onShow()
-  await turn()
-  assert.deepEqual(actions, ['bootstrap'], '首次确认待定期间只发身份请求')
-  assert.equal(page.data.ready, true, '启动校验仍待定时先展示缓存关系')
-  assert.equal(session.getVerifiedReadySession(), null)
-  assert.equal(entry(), undefined, '缓存身份等待首次确认期间无入口')
-  boot = 'ready'
-  confirmation.resolve(account)
-  await loading
-  await showing
-  assert.deepEqual(actions, ['bootstrap', 'listMoments', 'getNextAnniversary'])
-  const old = entry()
-  assert.ok(old)
-
-  page.onHide()
-  tap(old)
-  assert.deepEqual(navigations, [], '隐藏时忽略按钮')
-  const cachedActions = actions.slice()
-  await page.onShow()
-  assert.deepEqual(actions, cachedActions, '命中首页缓存时继续展示入口')
-  const cachedEntry = entry()
-  assert.equal(cachedEntry.attr['data-token'], old.attr['data-token'], '未变的缓存目标无需重新提交入口')
-  recent = [...rows.slice(0, 2), rows[4], rows[3], rows[2]]
-  await refresh()
-  const reordered = entry()
-  tap(cachedEntry)
-  assert.deepEqual(navigations, [], '目标换位后，仍存在的原目标不能由旧入口打开')
-  tap(reordered)
-  assert.deepEqual(navigations, [`/pages/moment-detail/moment-detail?id=${encodeURIComponent(rows[4].id)}`])
-  navigations.length = 0
-
-  recent = rows.filter(row => row.authorRole === 'A')
-  await refresh()
-  assert.equal(entry(), undefined, '当前列表没有对方记录')
-  tap(reordered)
-  assert.deepEqual(navigations, [])
-  recent = rows
-  await refresh()
-  const beforeFailure = entry()
-  boot = 'failed'
-  const beforeFailureActions = actions.length
-  const failedRefresh = page.onPullDownRefresh()
-  await turn()
-  assert.deepEqual(actions.slice(beforeFailureActions), ['bootstrap'])
-  assert.ok(page.sessionTask, '网络异常后会话仍在等待重试')
-  // 真实云 API 在网络异常后等待 400 ms，再重试一次 bootstrap。
-  clock.advanceTo('2026-02-20T12:00:00.400')
-  await failedRefresh
-  assert.equal(page.sessionTask, null)
-  assert.deepEqual(actions.slice(beforeFailureActions), ['bootstrap', 'bootstrap', 'listMoments', 'getNextAnniversary'])
-  assert.equal(entry(), undefined, '身份更新失败时保留原卡，隐藏直达入口')
-  assert.equal(byClass(tree(), 'recent-card').length, rows.length)
-  tap(beforeFailure)
-  boot = 'ready'
-  await page.onPullDownRefresh()
-  assert.ok(entry())
-  tap(beforeFailure)
-  assert.deepEqual(navigations, [])
-
-  const beforeSwitch = entry()
-  active = replacement
-  await session.bootstrapSession()
-  const readsBeforeOld = calls.moments
-  tap(beforeSwitch)
-  assert.equal(calls.moments, readsBeforeOld)
-  assert.equal(entry(), undefined)
-  await page.onShow()
-  const replacementEntry = entry()
-  assert.ok(replacementEntry)
-  tap(beforeSwitch)
-  assert.deepEqual(navigations, [], '切换账号即使重现相同记录 ID 也忽略旧入口')
-  active = { ...replacement, couple: { ...couple, memberB: null } }
-  await page.onPullDownRefresh()
-  assert.equal(entry(), undefined, '关系无对方时即使混有对方旧记录也不显示入口')
-  tap(replacementEntry)
-  assert.deepEqual(navigations, [])
-  page.onUnload()
 }
 
 async function verifyHomeDraftDate() {
@@ -7418,7 +6979,7 @@ async function verifySameDayDraftLocations() {
     .filter(card => byClass(card, 'memory-prompt__preview').length)
   const locations = () => byClass(render(page.data), 'memory-prompt__location').map(text)
   const card = binding => byClass(render(page.data), 'memory-prompt').find(node => node.attr.bindtap === binding)
-  const draftEntries = () => [...storage].filter(([key]) => key.startsWith('OURS_DRAFT_'))
+  const draftEntries = () => [...storage].filter(([key]) => key.startsWith('OURS_DRAFT_V2_'))
   try {
     await page.onLoad({})
     storage.set(newDraftKey, first)
@@ -7433,7 +6994,7 @@ async function verifySameDayDraftLocations() {
     for (const className of ['sub', 'preview', 'attachment']) {
       assert.equal(...cards().map(node => text(byClass(node, `memory-prompt__${className}`)[0])))
     }
-    assert.deepEqual(reads, [accountDraftKey(newDraftKey), newDraftKey, slot])
+    assert.deepEqual(reads, [accountDraftKey(newDraftKey), newDraftKey, draftIndexKey(), draftIndexKey(), slot])
     assert.deepEqual(draftEntries(), saved)
     console.log(`  编译首页地点 ${locations().length}/2，草稿读取 ${reads.length}，云动作 ${actions.length - cloudBefore}`)
     assert.equal(actions.length - cloudBefore, 3)
@@ -7467,6 +7028,7 @@ async function verifySameDayDraftLocations() {
       await page.onShow()
       assert.deepEqual(locations(), [])
     }
+    storage.delete(draftIndexKey())
     storage.set(newDraftKey, first)
     storage.set(slot, { ...second, ownerOpenid: undefined })
     await page.onShow()
@@ -7576,7 +7138,7 @@ async function verifySameDayDraftPreviews() {
     assert.deepEqual([...compose.data.images], expected.images)
     await page.onShow()
   }
-  assert.deepEqual([...storage].filter(([key]) => key.startsWith('OURS_DRAFT_')), stored)
+  assert.deepEqual([...storage].filter(([key]) => key.startsWith('OURS_DRAFT_V2_')), stored)
   page.onHide()
   storage.set(slot, { ...second, pendingResult: true })
   storage.set(newDraftKey, { ...first, content: ' \n ' })
@@ -7631,7 +7193,7 @@ async function verifyHomeDraftAttachmentSummary() {
         const recentContent = byClass(recent, contentClass)[0]
         const order = nodes(tree)
         assert.ok(recentContent && card && order.indexOf(recentContent) < order.indexOf(card))
-        assert.equal(newComposeEntry(tree)?.attr.ariaLabel, '记录一条回忆')
+        assert.equal(newComposeEntry(tree)?.attr.ariaLabel, placement === '加载中' ? undefined : '记录一条回忆')
         assert.equal(text(byClass(card, 'memory-prompt__sub')[0]), `回忆日期 ${date}`)
         assert.equal(text(byClass(card, 'memory-prompt__title')[0]), '继续未发布的草稿')
         const actual = text(byClass(card, 'memory-prompt__attachment')[0])
@@ -7652,7 +7214,9 @@ async function verifyHomeDraftAttachmentSummary() {
       const taken = hasRecent ? [loaded] : [loading, loaded]
       labels.push(...taken.map(({ actual, placement }) => `${placement}=${actual || '—'}`))
       observed.push(...taken.map(({ actual }) => [actual, label]))
-      assert.deepEqual(reads, slot === newDraftKey ? [accountDraftKey(newDraftKey), newDraftKey] : [slot])
+      assert.deepEqual(reads, slot === newDraftKey
+        ? [accountDraftKey(newDraftKey), newDraftKey, draftIndexKey(), draftIndexKey()]
+        : [slot, draftIndexKey(), draftIndexKey()])
       assert.deepEqual(actions, ['bootstrap', 'listMoments', 'getNextAnniversary'])
       dispatch(page, index === 0 && !hasRecent ? loading.card : loaded.card, 'bindtap')
       assert.deepEqual(navigations, [resumeDraftUrl(draft)])
@@ -7751,7 +7315,8 @@ async function verifyHomeDraftAttachmentScope() {
   await forced
   assert.equal(homeComposeEntry(page).action(), '记第一条回忆')
   assert.equal(renderedDraftAttachment(page), '', '同空间同角色换号后兼容槽旧稿不显示类型')
-  assert.deepEqual(reads.slice(before), [nextSlot, newDraftKey])
+  assert.deepEqual(reads.slice(before), [nextSlot, newDraftKey,
+    draftIndexKey(couple.id, ready.role, nextAccount.openid), draftIndexKey(couple.id, ready.role, nextAccount.openid)])
 
   storage.set(nextSlot, nextDraft)
   await page.onPullDownRefresh()
@@ -7767,7 +7332,8 @@ async function verifyHomeDraftAttachmentScope() {
   assert.deepEqual(actions.slice(beforeForegroundSwitch), ['bootstrap'])
   const beforeSpace = reads.length
   await page.onPullDownRefresh()
-  assert.deepEqual(reads.slice(beforeSpace), [accountDraftKey(spaceSlot, nextAccount.openid), spaceSlot])
+  assert.deepEqual(reads.slice(beforeSpace), [accountDraftKey(spaceSlot, nextAccount.openid), spaceSlot,
+    draftIndexKey(nextSpace.couple.id, nextAccount.role, nextAccount.openid), draftIndexKey(nextSpace.couple.id, nextAccount.role, nextAccount.openid)])
   assert.equal(renderedDraftAttachment(page), '视频')
   page.onHide()
   assert.equal(renderedDraftAttachment(page), '')
@@ -7861,7 +7427,7 @@ async function verifyReturnToNewestRecent() {
   scroll(800)
   rows.unshift(moment('recent-scroll-new', { momentDate: '2026-02-21', content: '沿河散步' }))
   rows.pop()
-  await page.onRefreshRecent()
+  await refreshRecent(page)
   assert.ok(!scroller().attr.scrollIntoView, '刷新列表保留当前横滑位置')
   dispatch(page, returnButton(), 'bindtap')
   assert.equal(scroller().attr.scrollIntoView, byClass(tree(), 'recent__track')[0].attr.id)
@@ -7873,10 +7439,10 @@ async function verifyReturnToNewestRecent() {
 
   scroll(400)
   rows.splice(1)
-  await page.onRefreshRecent()
+  await refreshRecent(page)
   assert.equal(returnButton(), undefined)
   rows.push(moment('recent-scroll-second'))
-  await page.onRefreshRecent()
+  await refreshRecent(page)
   assert.equal(returnButton(), undefined, '从单条恢复多条时在起点开始翻看')
   assert.equal(scroller().attr.scrollX, true)
   assert.equal(scroller().attr.scrollWithAnimation, false)
@@ -7948,11 +7514,11 @@ async function verifyRecentDayLink() {
       }
       const old = date()
       rows[1] = { ...origin, momentDate: '2025-12-30' }
-      await page.onRefreshRecent()
+      await refreshRecent(page)
       dispatch(page, old, 'catchtap')
       assert.equal(pending.length, 0, '改期后旧日期不能打开旧日或新日')
       rows[1] = origin
-      await page.onRefreshRecent()
+      await refreshRecent(page)
     }
     page[scroller().attr.bindscroll]({ detail: { scrollLeft: 420 } })
     const readsBeforeTap = calls.moments
@@ -8148,7 +7714,7 @@ async function verifyRecentTopicRoundTrip() {
     recent = [{ ...origin, tag: 'rant' }, { ...other, tag: undefined }].map(({ id, tag, content, momentDate, authorRole }) => ({
       id, tag, content, momentDate, authorRole, coverSource: '', imageCount: 0, livePhotoCount: 0, hasVideo: false, hasVoice: false,
     }))
-    await page.onRefreshRecent()
+    await refreshRecent(page)
     assert.equal(text(topic()), '吐槽')
     assert.equal(byClass(card(other.id), 'recent-card__topic-link').length, 0)
     dispatch(page, stale, 'catchtap')
@@ -8263,7 +7829,7 @@ async function verifyRecentPlaceLink() {
     assert.ok(original.slice(0, 2).every(link => text(link).includes('合成公园')))
     const scroller = () => byClass(render(page.data), 'recent__scroller')[0]
     page[scroller().attr.bindscroll]({ detail: { scrollLeft: 420 } })
-    await page.onRefreshRecent()
+    await refreshRecent(page)
     dispatch(page, original[0], 'catchtap')
     assert.equal(switches.length, 0, '地点变更后旧按钮不能打开旧站或新站')
     const current = links()[1]
@@ -8336,7 +7902,7 @@ async function verifyRecentTimelineTail(scenario) {
     assert.ok(byClass(cards.at(-1), 'recent-card__open')[0])
     assert.equal(text(heading()), '全部回忆')
     if (scenario === 'offline') {
-      await page.onRefreshRecent()
+      await refreshRecent(page)
       assert.match(text(byClass(tree(), 'recent__error')[0]), /暂时没刷新成功，轻触重试/)
     }
     const budget = calls.moments
@@ -8502,7 +8068,7 @@ async function verifyRecentPhotoReturnReorder(scenario) {
     let refreshing
     if (failure) {
       previews[0].fail({ errMsg: 'previewImage:fail offline' })
-      refreshing = page.onRefreshRecent()
+      refreshing = refreshRecent(page)
     } else {
       page.onHide()
       previews[0].success({ errMsg: 'previewImage:ok' })
@@ -9025,7 +8591,7 @@ async function verifyT1OriginalPublishRecovery(mode) {
     assert.equal(storage.get(disk).pendingResult, true)
     if (late) await deliver('addMoment', original)
     const retry = button(form, 'onRetryOriginalPublish')
-    assert.equal(text(retry), '重新确认发布')
+    assert.equal(text(retry), '重新提交这份回忆')
     await Promise.all([dispatch(form, retry, 'bindtap'), dispatch(form, retry, 'bindtap')])
     assert.deepEqual(requests.filter(([action]) => action === 'getPublishedMoment'), [
       ['getPublishedMoment', requestId], ['getPublishedMoment', requestId],
@@ -9144,7 +8710,7 @@ async function verifyPrimaryDraftExitAndStaleEntry() {
     assert.equal(confirming.requestId, replacement.requestId)
     assert.equal(confirming.data.pendingResult, true)
     const beforeConfirm = requests.length
-    await composeTap(confirming, 'onSubmit', '重试确认')
+    await composeTap(confirming, 'onSubmit', '查询保存结果')
     assert.deepEqual(requests.slice(beforeConfirm), [['getPublishedMoment', replacement.requestId]])
     assert.equal(storage.get(slot).pendingResult, true)
     await back(confirming)
@@ -9528,6 +9094,76 @@ async function verifyLazyCoverReturnAndRefreshCancellation() {
   page.onUnload()
 }
 
+async function verifyPublishedWishTicket() {
+  const run = fixture({ throughCloud: true })
+  await startAnniversaryHome(run)
+  const space = run.space()
+  const key = 'ours_picked_ticket_v1'
+  const draw = pickedAt => run.storage.set(key, { [space]: { id: 'one', mode: 'wishes', pickedAt, title: '看海' } })
+  const compose = run.loadComposePage()
+  compose.isSyncFormCurrent = compose.isDraftIdentityCurrent = () => true
+  compose.draftIdentity = { coupleId: space }
+  compose.wishFulfill = { coupleId: space, wishId: 'one', pickedAt: 41 }
+  compose.pageHidden = true
+  for (const redraw of [true, false]) {
+    draw(41)
+    const reply = deferred()
+    run.store.listWishes = () => reply.promise
+    compose.setData({ savedPublishId: 'published', saved: true, wishReceipt: true, wishSyncFailed: true })
+    const pending = compose.retryWishLink()
+    if (redraw) draw(42)
+    reply.resolve({ items: [{ id: 'one', fulfilled: true, momentId: 'published' }] })
+    await pending
+    assert.equal(compose.data.wishSyncFailed, false)
+    assert.equal(run.storage.get(key)[space]?.pickedAt, redraw ? 42 : undefined)
+  }
+  run.page.onUnload()
+}
+
+async function verifyPublicationSources() {
+  const reads = []
+  const run = fixture({ moments: async () => [moment('local', { images: ['small.jpg'], coverFileID: 'cloud://thumb' })],
+    getMoment: async id => { reads.push(id); return { id, images: ['cloud://found'], location: { name: '海边' } } } })
+  await startAnniversaryHome(run)
+  const { page } = run
+  const preview = { content: '一张旧照', authorRole: 'A', imageCount: 1, coverSource: 'small.jpg', coverOriginalSource: 'cloud://large' }
+  const cards = page.homePostcardPool([{ ...preview, id: 'local' }, { ...preview, id: 'old', locationName: '湖畔' },
+    { ...preview, id: 'missing', coverFileID: 'cloud://fallback', coverOriginalSource: '' }])
+  const byId = id => cards.find(item => item.id === id)
+  assert.equal(byId('local').coverOriginalSource, 'cloud://large')
+  assert.equal(byId('old').cover, 'small.jpg')
+  page.postcardHistory = ['old', 'local', 'missing'].map(byId)
+  page.postcardWriteRevision = undefined
+  page.postcardCursor = 1
+  const save = () => page.onSavePostcard({ currentTarget: { dataset: { id: page.data.postcard.id } } })
+  const image = () => {
+    const { attr } = nodes(render(page.data)).find(n => n.tag === 'wx-postcard-sheet')
+    return attr.imageUrl ?? attr['image-url']
+  }
+  await page.turnPostcard(-1)
+  save()
+  assert.equal(image(), 'cloud://large')
+  page.onClosePostcardExport()
+  await page.turnPostcard(1)
+  save()
+  assert.equal(image(), 'cloud://large')
+  assert.deepEqual(reads, [])
+  page.onClosePostcardExport()
+  await page.turnPostcard(1)
+  save()
+  assert.equal(image(), 'cloud://fallback')
+  await turn()
+  assert.equal(image(), 'cloud://fallback', '补读不得重置当前裁切')
+  page.onClosePostcardExport()
+  await page.turnPostcard(-1)
+  await page.turnPostcard(1)
+  save()
+  assert.equal(image(), 'cloud://found')
+  assert.deepEqual(reads, ['missing'])
+  page.onClosePostcardExport()
+  page.onUnload()
+}
+
 async function verifyPartnerNoteAcknowledgesNavigation() {
   let server = ready
   let navigation
@@ -9537,6 +9173,17 @@ async function verifyPartnerNoteAcknowledgesNavigation() {
   })
   await startAnniversaryHome(run)
   const { page, storage } = run
+  for (const [fields, expected] of [
+    [{ content: '海边   日落', imageCount: 1 }, '写下了『海边 日落』'],
+    [{ imageCount: 1 }, '留下了一张照片'], [{ imageCount: 1, livePhotoCount: 1 }, '留下了一组照片'],
+    [{ hasVoice: true }, '留了一段声音'],
+    [{ capsuleLocked: true, content: '不能展示', imageCount: 3 }, '寄来一封时光胶囊'],
+  ]) {
+    page.rememberPartnerMemories([{ id: 'week-old', authorRole: 'A', createdAt: 1, content: '', ...fields }], page.currentHomeRequest())
+    const note = text(byClass(render(page.data), 'partner-note__copy')[0])
+    assert.equal(note, page.data.themName + expected)
+    assert.doesNotMatch(note, /刚刚|点击翻看|不能展示/)
+  }
   feed = [
     moment('partner-new', { authorRole: 'A', createdAt: 20, momentDate: '2026-02-19' }),
     moment('partner-older', { authorRole: 'A', createdAt: 10, momentDate: '2026-02-19' }),
@@ -9560,7 +9207,7 @@ async function verifyPartnerNoteAcknowledgesNavigation() {
   assert.equal(page.data.partnerNote.count, 2)
   assert.equal(storage.get(page.partnerWatermarkKey()), 0)
   assert.deepEqual(Array.from(storage.get(page.partnerSeenIdsKey())), ['partner-new'])
-  assert.match(JSON.stringify(render(page.data)), /留下了 2 段新回忆 · 点击翻看/)
+  assert.match(JSON.stringify(render(page.data)), /又写了 2 页/)
 
   page.onHide()
   page.setHomeScope(page.accountScope, true)
@@ -9607,14 +9254,762 @@ async function verifyPartnerNoteAcknowledgesNavigation() {
   page.onUnload()
 }
 
+const homeCss = fs.readFileSync(path.join(sourceDir, 'home.wxss'), 'utf8')
+const coverLine = 'TA 把这张照片放上了扉页'
+const frontSession = (version = 1, props = {}) => ({
+  ...cached, capabilities: { coupleCover: true }, couple: {
+    ...couple, memberA: { openid: 'other', nickname: '同名' }, memberB: { openid: ready.openid, nickname: '同名' },
+    coverVersion: version, coverPhotoVersion: version, coverUpdatedByRole: 'A',
+    cover: { schemaVersion: 1, fileID: `cloud://fixture/covers/${couple.id}/${version}.jpg`, source: 'album', bytes: 200,
+      width: 400, height: 800, home: { x: 0, y: 1, fit: 'contain', scale: 2 }, profile: { x: 1, y: 0, fit: 'fill', scale: 2 } },
+    ...props,
+  },
+})
+const plates = page => byClass(render(page.data), 'plate')
+const seenCovers = run => [...run.storage].filter(([key]) => key.startsWith('OURS_COVER_SEEN_'))
+const homeGreetingText = page => text(byClass(render(page.data), 'home-greeting')[0])
+
+async function verifyFrontCold() {
+  const start = frontSession(), boot = deferred(), ann = deferred()
+  const run = fixture({ initial: start, realHomeView: true, bootstrap: () => boot.promise, nextAnn: () => ann.promise })
+  const { page, storage, cachedCovers } = run
+  storage.set('OURS_THEME_ID', 'darkroom')
+  cachedCovers.set(start.couple.cover.fileID, 'https://fixture.test/cached')
+  const shown = page.onShow()
+  const [photo] = plates(page)
+  assert.equal(photo.attr.src, 'https://fixture.test/cached', '首个同步渲染直接挂载已缓存封面')
+  assert.equal(photo.attr.lazyLoad, false)
+  assert.match(photo.attr.style, /^width:100rpx;height:200rpx;transform:translate3d\(167rpx,0rpx,0\)/)
+  assert.equal(byClass(render(page.data), 'lit').length, 0)
+  assert.equal(byClass(render(page.data), 'hero').length, 1)
+  assert.match(page.data.themeStyle, /--c-cover-dim:0\.12/)
+  assert.match(page.data.themeStyle, /--c-bg-rgb:\d+,\d+,\d+/)
+  dispatch(page, photo, 'bindload')
+  assert.equal(byClass(render(page.data), 'lit').length, 1)
+  assert.notEqual(homeGreetingText(page), coverLine)
+  boot.resolve(start)
+  await turn()
+  assert.equal(run.calls.ann, 1)
+  assert.notEqual(homeGreetingText(page), coverLine)
+  assert.deepEqual(seenCovers(run), [])
+  let painted
+  const submit = page.setData
+  page.setData = (patch, done) => {
+    if (patch.coverNotice) { submit(patch); painted = done }
+    else submit(patch, done)
+  }
+  ann.resolve(null)
+  await shown
+  assert.equal(homeGreetingText(page), coverLine)
+  assert.deepEqual(seenCovers(run), [], '渲染回调前不写入已读')
+  painted()
+  assert.deepEqual(seenCovers(run), [['OURS_COVER_SEEN_' + JSON.stringify([ready.openid, couple.id, 'B']), 1]])
+  assert.equal(page.onShareAppMessage().imageUrl, '/assets/share-cover.png')
+  assert.ok(!JSON.stringify(page.onShareAppMessage()).includes('fixture.test'))
+  page.onHide()
+  await page.onShow()
+  assert.notEqual(homeGreetingText(page), coverLine)
+  assert.equal(plates(page)[0].attr['data-id'], photo.attr['data-id'])
+  page.onUnload()
+}
+
+async function verifyFrontPriority() {
+  const today = { id: 'special', title: '纪念日'.repeat(25), daysLeft: 0, label: '今天' }
+  for (const obstacle of ['ann', 'milestone', 'failed', 'mine', 'hidden']) {
+    let block = true
+    const server = () => frontSession(2, { startDate: obstacle === 'milestone' && block ? '2025-02-20' : couple.startDate,
+      coverUpdatedByRole: obstacle === 'mine' ? 'B' : 'A' })
+    const run = fixture({ initial: server(), bootstrap: async () => server(), nextAnn: async () => {
+      if (block && obstacle === 'failed') throw Error('纪念日未确认')
+      return block && obstacle === 'ann' ? today : null
+    } })
+    const { page } = run
+    run.cachedCovers.set(server().couple.cover.fileID, 'https://fixture.test/cover')
+    await page.onShow()
+    if (obstacle === 'hidden') page.onHide()
+    assert.notEqual(homeGreetingText(page), coverLine)
+    assert.deepEqual(seenCovers(run), [])
+    dispatch(page, plates(page)[0], 'bindload')
+    if (obstacle === 'ann') assert.ok(homeGreetingText(page).includes(today.title))
+    if (obstacle === 'milestone') assert.match(homeGreetingText(page), /周年/)
+    assert.notEqual(homeGreetingText(page), coverLine, obstacle)
+    assert.deepEqual(seenCovers(run), [], obstacle)
+    block = false
+    if (obstacle === 'hidden') await page.onShow()
+    else await page.onPullDownRefresh()
+    assert.equal(homeGreetingText(page) === coverLine, obstacle !== 'mine', obstacle)
+    assert.equal(seenCovers(run).length, Number(obstacle !== 'mine'))
+    page.onUnload()
+  }
+}
+
+async function verifyFrontSwap() {
+  let server = frontSession(1, { coverUpdatedByRole: 'B' })
+  const pending = deferred(), signs = []
+  const run = fixture({ initial: server, bootstrap: async () => server, throughCloud: true, realApp: true,
+    detailCloud: async (action, payload) => {
+      assert.equal(action, 'updateCoupleCover')
+      assert.equal(payload.coupleId, couple.id)
+      return { couple: server.couple }
+    },
+    moments: async () => [moment('past', { momentDate: '2026-02-14' })],
+    randomOldMoments: async () => ({ items: [], total: 0, remaining: 0 }),
+    resolveCover: id => { signs.push(id); return pending.promise },
+  })
+  const { page, session, cloudApi, cachedCovers } = run
+  run.application.onShow({})
+  cachedCovers.set(server.couple.cover.fileID, 'https://fixture.test/1')
+  await page.onLoad({})
+  await page.onShow()
+  const old = plates(page)[0]
+  dispatch(page, old, 'bindload')
+  await page.onDrawPostcard()
+  assert.equal(page.data.postcard.id, 'past')
+  const history = page.postcardHistory, revision = cloudApi.getHomeWriteRevision()
+  const change = async next => {
+    page.onHide()
+    server = next
+    const version = cloudApi.getCoupleCoverWriteRevision()
+    const result = cloudApi.callOurs('updateCoupleCover', { coupleId: couple.id })
+    assert.equal(cloudApi.getCoupleCoverWriteRevision(), undefined)
+    assert.equal(cloudApi.getHomeWriteRevision(), revision, '写封面期间也不能使抽卡历史失效')
+    assert.equal(session.applyCoupleCoverUpdate((await result).couple), true)
+    assert.equal(cloudApi.getCoupleCoverWriteRevision(), version + 1)
+    const reads = run.actions.length
+    await page.onShow()
+    assert.equal(run.actions.length, reads, '命中会话时封面单独更新，无需重拉其他首页数据')
+    assert.equal(cloudApi.getHomeWriteRevision(), revision)
+    assert.equal(page.postcardHistory, history)
+    assert.equal(page.data.postcard.id, 'past')
+  }
+  await change(frontSession(2))
+  assert.equal(plates(page)[0].attr.src, old.attr.src)
+  assert.deepEqual(signs, [server.couple.cover.fileID])
+  const wide = frontSession(3)
+  wide.couple.cover = { ...wide.couple.cover, width: 868, height: 400, home: wide.couple.cover.profile, profile: wide.couple.cover.home }
+  cachedCovers.set(wide.couple.cover.fileID, 'https://fixture.test/3')
+  await change(wide)
+  pending.resolve('https://fixture.test/late')
+  await turn()
+  const [kept, incoming] = plates(page)
+  assert.equal(kept.attr.src, old.attr.src)
+  assert.match(kept.attr.class, /lit/)
+  assert.equal(incoming.attr.src, 'https://fixture.test/3')
+  assert.match(incoming.attr.style, /^width:868rpx;height:400rpx;transform:translate3d\(-434rpx,0rpx,0\)/)
+  assert.deepEqual(seenCovers(run), [])
+  dispatch(page, old, 'binderror')
+  dispatch(page, old, 'bindload')
+  assert.equal(plates(page).length, 2)
+  dispatch(page, incoming, 'bindload')
+  assert.equal(plates(page).at(-1).attr.src, incoming.attr.src)
+  assert.equal(plates(page).length, 2, '淡入第一帧仍保留上一张，避免短暂白屏')
+  dispatch(page, plates(page).at(-1), 'bindtransitionend')
+  assert.equal(plates(page).length, 1, '淡入结束释放旧图')
+  assert.equal(homeGreetingText(page), coverLine)
+  assert.equal(seenCovers(run)[0][1], 3)
+  const at = run.patches.length, calls = run.actions.length
+  await page.onShow()
+  assert.equal(run.actions.length, calls)
+  assert.deepEqual(run.patches.slice(at), [], '同一版本复用不重挂也不发补丁')
+  await change(frontSession(4, { cover: null }))
+  dispatch(page, incoming, 'bindload')
+  assert.equal(plates(page).length, 0)
+  assert.equal(byClass(render(page.data), 'jacket').length, 0)
+  assert.notEqual(homeGreetingText(page), coverLine)
+  page.onUnload()
+}
+
+async function verifyFrontFallback() {
+  const start = frontSession(), signed = deferred()
+  let calls = 0
+  const run = fixture({ initial: start, bootstrap: async () => start, realHomeView: true,
+    resolveCover: () => { calls++; return signed.promise } })
+  run.cachedCovers.set(start.couple.cover.fileID, 'https://fixture.test/expired')
+  const { page } = run
+  await page.onShow()
+  const glow = page.data.daylightGlow
+  const expired = plates(page)[0]
+  dispatch(page, expired, 'binderror')
+  dispatch(page, expired, 'binderror')
+  dispatch(page, expired, 'bindload')
+  assert.equal(calls, 1)
+  assert.equal(plates(page).length, 0)
+  signed.resolve('https://fixture.test/new')
+  await turn()
+  const renewed = plates(page)[0]
+  assert.equal(renewed.attr.src, 'https://fixture.test/new')
+  dispatch(page, expired, 'bindload')
+  dispatch(page, renewed, 'binderror')
+  dispatch(page, renewed, 'bindload')
+  await turn()
+  assert.equal(calls, 1)
+  assert.equal(byClass(render(page.data), 'jacket').length, 0)
+  assert.equal(plates(page).length, 0)
+  assert.ok(glow && page.data.daylightGlow === glow)
+  assert.deepEqual(run.toasts, [])
+  assert.deepEqual(seenCovers(run), [])
+  page.onUnload()
+  for (const props of [{ memberB: null }, { cover: undefined }, { cover: { ...start.couple.cover, fileID: ' ' } },
+    { cover: { ...start.couple.cover, width: 0 } }]) {
+    const other = frontSession(1, props)
+    const f = fixture({ initial: other, bootstrap: async () => other, resolveCover: () => { calls++; return '' } })
+    await f.page.onShow()
+    assert.equal(plates(f.page).length, 0)
+    assert.equal(calls, 1)
+    f.page.onUnload()
+  }
+}
+
+async function verifyFrontIdentity() {
+  for (const axis of ['openid', 'role', 'coupleId', 'coverVersion']) {
+    let server = frontSession()
+    const run = fixture({ initial: server, bootstrap: async () => server })
+    run.cachedCovers.set(server.couple.cover.fileID, 'https://fixture.test/same')
+    const { page } = run
+    await page.onShow()
+    const stale = plates(page)[0]
+    let receipt
+    const set = page.setData
+    page.setData = (data, done) => { set(data); if (data.coverNotice) receipt = done; else done?.() }
+    dispatch(page, stale, 'bindload')
+    assert.equal(typeof receipt, 'function')
+    server = frontSession()
+    if (axis === 'openid') server.openid = 'alt'
+    if (axis === 'role') server.role = 'A'
+    if (axis === 'coupleId') server.couple.id = 'alt'
+    if (axis === 'coverVersion') server.couple.coverVersion++
+    await run.syncExternalSession()
+    receipt()
+    assert.deepEqual(seenCovers(run), [], axis)
+    page.onHide()
+    await page.onShow()
+    const now = plates(page).at(-1)
+    assert.notEqual(now.attr['data-id'], stale.attr['data-id'])
+    if (axis !== 'coverVersion') assert.equal(plates(page).length, 1, '换身份后不可保留旧图')
+    dispatch(page, stale, 'binderror')
+    dispatch(page, stale, 'bindload')
+    assert.equal(byClass(render(page.data), 'lit').length, axis === 'coverVersion' ? 1 : 0)
+    assert.deepEqual(seenCovers(run), [])
+    page.onUnload()
+    const count = run.patches.length
+    dispatch(page, now, 'bindload')
+    assert.equal(run.patches.length, count)
+  }
+}
+
+async function verifyStampMotion() {
+  const clock = beijingClock(), reply = deferred()
+  const note = { id: 'new', content: '一起吃饭', fromRole: 'A', toRole: 'B', createdAt: clock.Date.now() }
+  const writes = []
+  const run = fixture({ throughCloud: true, clock, async ritualCloud(action, payload) {
+    if (action === 'getLatestNote') return { unread: note, latest: note, unreadCount: 1 }
+    if (action === 'getCapsuleSummary') return { unlockedToday: [] }
+    if (action === 'listNotes') return [{ ...note, id: 'prior', readAt: 1 }]
+    assert.equal(action, 'markNoteRead')
+    writes.push(payload.noteId)
+    return writes.length === 1 ? reply.promise : { ok: true }
+  } })
+  const { page } = run
+  await page.onShow()
+  await turn()
+  await page.onOpenDesk()
+  const find = name => byClass(render(page.data), name)[0]
+  const history = () => byClass(find('desk-sheet'), 'desk-note__receipt')[0].attr.class
+  const tap = () => dispatch(page, find('desk-note__action'), 'bindtap')
+  const first = tap()
+  await tap()
+  assert.deepEqual(writes, ['new'])
+  assert.equal(find('stamped'), undefined)
+  reply.resolve(new Error('本次写入失败'))
+  await first
+  assert.equal(find('stamped'), undefined)
+  assert.equal(byClass(find('desk-note__paper'), 'desk-note__receipt').length, 0)
+  assert.equal(history(), 'desk-note__receipt')
+  await tap()
+  assert.deepEqual(writes, ['new', 'new'])
+  assert.equal(text(byClass(find('stamped'), 'desk-note__receipt')[0]), '已阅 ✓')
+  assert.equal(byClass(find('desk-sheet'), 'stamped').length, 0)
+  assert.equal(history(), 'desk-note__receipt')
+  clock.advanceTo(clock.Date.now() + 649)
+  assert.ok(find('stamped'))
+  clock.advanceTo(clock.Date.now() + 1)
+  assert.equal(find('stamped'), undefined)
+  assert.equal(history(), 'desk-note__receipt')
+  page.onUnload()
+  assert.equal(clock.pending(), 0)
+}
+
+async function verifyDrawMotion() {
+  const next = deferred(), pulses = []
+  const record = id => moment(id, { momentDate: '2026-02-15' })
+  let calls = 0
+  const run = fixture({ throughCloud: true, realHomeView: true, moments: async () => [record('one')],
+    randomOldMoments: () => ++calls === 1 ? { items: [], total: 1, remaining: 1 } : next.promise,
+    sheetWx: { vibrateShort: ({ type }) => pulses.push(type) } })
+  const { page } = run
+  await page.onShow()
+  const find = name => byClass(render(page.data), name)[0]
+  const touch = x => ({ identifier: 8, clientX: x, clientY: 8 })
+  const swipe = x => {
+    page.onPostcardTouchStart({ touches: [touch(80)] })
+    return page.onPostcardTouchEnd({ changedTouches: [touch(x)] })
+  }
+  await page.onDrawPostcard()
+  assert.equal(page.data.postcard.id, 'one')
+  const pending = swipe(0)
+  await turn()
+  assert.equal(page.data.postcardLoading, true)
+  assert.equal(page.data.postcard.id, 'one')
+  assert.equal(find('draw'), undefined)
+  assert.deepEqual(pulses, ['light'])
+  next.resolve({ items: [record('two')], total: 1, remaining: 0 })
+  await pending
+  assert.equal(page.data.postcard.id, 'two')
+  assert.ok(find('draw'))
+  assert.equal(find('back'), undefined)
+  await swipe(160)
+  assert.equal(page.data.postcard.id, 'one')
+  assert.ok(find('back'))
+  await swipe(160)
+  assert.equal(pulses.length, 3, '没有更早的一张时不震动')
+  await dispatch(page, find('home-postcard__again'), 'bindtap')
+  assert.equal(page.data.postcard.id, 'two')
+  assert.ok(find('draw'))
+  assert.equal(find('back'), undefined)
+  assert.deepEqual(pulses, Array(4).fill('light'))
+  page.onUnload()
+  const solo = fixture({ moments: async () => [record('only')], sheetWx: { vibrateShort: () => pulses.push('solo') } })
+  await solo.page.onShow()
+  await solo.page.onDrawPostcard()
+  const before = solo.patches.length
+  await solo.page.onDrawPostcard()
+  assert.equal(solo.page.data.postcard.id, 'only')
+  assert.equal(pulses.length, 5)
+  assert.ok(!solo.patches.slice(before).some(p => 'postcardFade' in p || 'postcard' in p))
+  solo.page.onUnload()
+}
+
+async function verifyFocusAndEntry() {
+  const feed = deferred(), ann = deferred(), pulses = []
+  const run = fixture({ moments: () => feed.promise, nextAnn: () => ann.promise,
+    sheetWx: { vibrateShort: ({ type }) => pulses.push(type) } })
+  const { page, patches } = run
+  const find = name => byClass(render(page.data), name)
+  const pending = page.onShow()
+  await turn()
+  assert.equal(find('enter').length, 2, 'Bento 首屏渲染即挂入场类，不在请求回包后再二次闪隐重播')
+  feed.resolve([1, 2, 3, 4].map(i => moment('row' + i, { images: ['/photo' + i] })))
+  await turn()
+  assert.equal(find('enter').length, 2)
+  assert.equal(find('pan').length, 4, '多图照片加载前即预留稳定缩放，完成时仅淡入不突跳')
+  ann.resolve(null)
+  await pending
+  assert.equal(find('enter').length, 2)
+  for (const image of find('recent-card__image')) dispatch(page, image, 'bindload', { width: 1024, height: 900 })
+  assert.equal(find('pan').length, 4)
+  assert.equal(find('anim-card-rise').length, 1)
+  assert.equal(find('recent-slot')[0].attr.hoverClass, 'u-press--photo')
+  assert.equal(find('recent-card')[0].attr.hoverClass, undefined)
+  assert.equal(find('focus')[0].attr['data-id'], 'row1')
+  assert.deepEqual(find('away').map(n => n.attr['data-id']), ['row2', 'row3', 'row4'])
+  const scroll = scrollLeft => dispatch(page, find('recent__scroller')[0], 'bindscroll', { scrollWidth: 1360, scrollLeft })
+  scroll(339)
+  const count = patches.length
+  scroll(341)
+  scroll(352)
+  assert.equal(patches.length, count)
+  assert.equal(page.data.recentPosition, 2)
+  for (const [name, id] of [['prior', 'row1'], ['focus', 'row2'], ['later', 'row3']]) {
+    assert.deepEqual(find(name).map(n => n.attr['data-id']), [id])
+  }
+  assert.deepEqual(find('away').map(n => n.attr['data-id']), ['row1', 'row3', 'row4'])
+  scroll(680)
+  assert.equal(page.data.recentPosition, 3)
+  assert.equal(find('focus')[0].attr['data-id'], 'row3')
+  assert.deepEqual(find('away').map(n => n.attr['data-id']), ['row1', 'row2', 'row4'], '滑到第 3 张时第 1 张仍保持 .away 缩放类')
+  assert.deepEqual(pulses, [])
+  const [first, second] = page.data.recent
+  assert.equal(byClass(render({ ...page.data, recent: [first, { ...second, hasVideo: true }] }), 'pan').length, 2)
+  for (const recent of [[first], [{ ...first, hasVoice: true }, { ...second, coverState: 'error' }],
+    [{ ...first, capsuleLocked: true }, { ...second, hasVideo: true, photoAlbum: false }]]) {
+    const tree = render({ ...page.data, recent, recentPosition: 1 })
+    assert.equal(byClass(tree, 'pan').length, 0)
+    if (recent.length === 1) {
+      assert.equal(byClass(tree, 'focus').length, 0)
+      assert.equal(byClass(tree, 'away').length, 0)
+    }
+  }
+  const calls = { ...run.calls }
+  dispatch(page, find('hero__time-toggle')[0], 'bindtap')
+  assert.equal(find('lean').length, 1)
+  assert.equal(find('lean')[0].attr.ariaHidden, true)
+  assert.equal(byClass(find('lean')[0], 'hero__avatar').length, 2)
+  assert.deepEqual(run.calls, calls)
+  assert.deepEqual(pulses, ['light'])
+  dispatch(page, find('hero__time-toggle')[0], 'bindtap')
+  assert.equal(find('lean').length, 0)
+  assert.deepEqual(pulses, ['light', 'light'])
+  page.onHide()
+  await page.onShow()
+  assert.equal(patches.filter(p => p.bentoTop).length, 1)
+  assert.equal(patches.filter(p => p.bentoShortcuts).length, 1)
+  page.onUnload()
+}
+
+async function verifyDayRollMotion() {
+  const clock = beijingClock('2026-02-20T23:59:59')
+  let server = ready
+  const { page, patches } = fixture({ clock, bootstrap: async () => server })
+  const rolls = () => patches.filter(p => p.roll === true).map(p => p.days)
+  const number = () => byClass(render(page.data), 'hero__day-num')[0]
+  await page.onShow()
+  const first = page.data.days
+  assert.doesNotMatch(number().attr.class, /roll/)
+  clock.advanceTo('2026-02-21T00:00:00')
+  await turn()
+  assert.equal(text(number()), String(first + 1))
+  assert.match(number().attr.class, /roll/)
+  assert.deepEqual(rolls(), [first + 1])
+  page.onHide()
+  await page.onShow()
+  assert.deepEqual(rolls(), [first + 1], '同日重入不重挂')
+  page.onHide()
+  clock.advanceTo('2026-02-22T00:00:00')
+  await page.onShow()
+  assert.deepEqual(rolls(), [first + 1, first + 2])
+  server = { ...ready, couple: { ...couple, startDate: '2026-01-09' } }
+  await page.onPullDownRefresh()
+  assert.equal(page.data.days, first + 3)
+  assert.doesNotMatch(number().attr.class, /roll/)
+  page.onHide()
+  clock.advanceTo('2026-02-24T00:00:00')
+  await page.onShow()
+  assert.doesNotMatch(number().attr.class, /roll/)
+  page.onHide()
+  clock.advanceTo('2026-02-25T00:00:00')
+  server = { ...server, couple: { ...server.couple, id: 'switched' } }
+  await page.onShow()
+  assert.doesNotMatch(number().attr.class, /roll/)
+  assert.equal(text(number()), String(first + 6))
+  assert.deepEqual(rolls(), [first + 1, first + 2], '跨日后云端才确认换空间，乐观更新也不能先播一次')
+  page.onUnload()
+  assert.equal(clock.pending(), 0)
+}
+
+async function verifyHomeMotionStyles() {
+  const css = homeCss.replace(/\s+/g, '')
+  const has = str => assert.ok(css.includes(str), `缺少 ${str}`)
+  for (const fragment of [
+    '.jacket.hero__row{position:relative;min-height:200rpx', 'width:434rpx;height:200rpx;overflow:hidden',
+    '.jacket.hero__copy{display:flex;flex-direction:column;align-items:flex-start',
+    '.hero__byline{display:flex;align-items:center',
+    '.jacket.hero__avatar{width:48rpx;height:48rpx', '.plate{opacity:0;transition:opacity160ms',
+    '.plate.lit,.plate.lit+.shade{opacity:1',
+    '.shade{background:rgba(0,0,0,var(--c-cover-dim,0));box-shadow:inset0012rpx10rpxvar(--c-bg);opacity:0;transition:opacity160ms',
+    '.front::after{', 'rgba(var(--c-bg-rgb),.92)10%',
+    '--clear:rgba(var(--c-bg-rgb),0)', 'var(--clear)85%,var(--c-bg)', 'var(--c-bg),var(--clear)10%,var(--clear)80%,var(--c-bg)',
+    'button.hero__time-toggle{', 'font-weight:400',
+    '.desk-note__actions{', 'min-width:calc(88px+3rpx)',
+    '.desk-note__actions.desk-note__receipt{box-sizing:border-box;min-width:44px;text-align:center',
+    '.recent-card__media{', 'border-radius:28rpx28rpx00;overflow:hidden',
+    '.desk-note__paper.stamped::after{transform-origin:topright;animation:flatten160msforwards',
+    '.desk-note__paper.stamped.desk-note__receipt{animation:stamp220ms90msboth',
+    'scale(1.12)', 'scale(1)rotate(-6deg)', '.back{--x:-16rpx;--tilt:-1.1deg',
+    'translate(var(--x,16rpx),6rpx)rotate(var(--tilt,1.1deg))', 'animation:draw230msvar(--glide)',
+    '--glide:cubic-bezier(0.22,1,0.36,1)', 'transform:scale(1);transition:transform200msvar(--glide)',
+    'scale(.985)', '--pan:-4rpx', '--pan:4rpx', 'translateX(var(--pan,0))scale(1.016)',
+    'animation:lean260ms', '--lean:-5rpx', 'translateX(var(--lean,5rpx))', 'animation:roll180ms', 'translateY(5rpx)',
+    '.capsule-seal.capsule-seal__wax{animation:warm720ms', '.home-greeting--anniversary.home-greeting__pilltext{animation:glint420ms',
+    'animation:home-postcard-reveal220ms', 'translateY(6rpx)', '.enter+.enter{animation-delay:45ms',
+  ]) has(fragment)
+  assert.doesNotMatch(homeCss, /rotate[XY]\(180|object-position|infinite/)
+  assert.equal((css.match(/animation:stamp/g) ?? []).length, 1)
+  const reduce = css.split('@media(prefers-reduced-motion:reduce){')[1].split('}}')[0]
+  assert.ok(reduce.includes('.plate,.shade,.recent-card,.recent-card__image{transition:none'))
+  assert.ok(reduce.includes('.recent-card,.panimage{transform:none'))
+  for (const name of ['.desk-note__paper.stamped::after', '.desk-note__paper.desk-note__receipt', '.draw',
+    '.hero__avatar', '.roll', '.capsule-seal__wax', '.home-greeting__pilltext', '.enter', '.home-postcard__paper']) {
+    assert.ok(reduce.includes(name), name)
+  }
+  assert.match(reduce, /animation:none!important/)
+  const appCss = fs.readFileSync(path.join(mini, 'app.wxss'), 'utf8')
+  assert.match(appCss, /prefers-reduced-motion:\s*reduce[\s\S]*?\.anim-card-rise[^{}]+\{\s*animation:\s*none/)
+  assert.match(appCss, /prefers-reduced-motion:\s*reduce[\s\S]*?\.u-press--photo[^{}]+\{\s*transform:\s*none/)
+  const tree = render({ ready: true, bound: true, plates: [], recent: [], nextAnn: { isToday: true, title: '今天' },
+    relationshipMilestone: '里程碑', coverNotice: true, capsuleToday: { id: 'due' }, nextLockedCapsule: { daysLeft: 2 } })
+  const [pill] = byClass(tree, 'home-greeting__pill')
+  assert.equal(text(pill.children[0]), '✦')
+  assert.equal(byClass(tree, 'home-greeting--milestone').length, 0)
+  assert.ok(!text(tree).includes(coverLine))
+  assert.equal(byClass(byClass(tree, 'capsule-seal')[0], 'capsule-seal__wax').length, 1)
+  const later = render({ ready: true, bound: true, plates: [], recent: [], nextLockedCapsule: { daysLeft: 1 } })
+  assert.equal(byClass(later, 'capsule-seal__wax').length, 0)
+}
+
+async function verifyB4DeleteMomentAction() {
+  const run = fixture({ throughCloud: true, realApp: true, detailCloud: async () => ({ ok: true }) })
+  const space = run.space()
+  const coverMoment = 'cover-moment-id'
+  const s = run.session.getSession()
+  s.couple = { ...s.couple, cover: { schemaVersion: 1, fileID: 'cloud://cover', source: 'moment', sourceMomentId: coverMoment, bytes: 1, width: 10, height: 10 } }
+  await run.cloudApi.callOurs('updateMomentFields', { coupleId: space, momentId: coverMoment, content: 'updated' })
+  assert.equal(run.session.getSession().couple.cover.sourceMomentId, coverMoment, '普通编辑保留挂载封面')
+  await run.cloudApi.callOurs('deleteMoment', { coupleId: space, momentId: coverMoment })
+  assert.equal(run.session.getSession().couple.cover, null, 'deleteMoment 动作透传到 session 并清理已删回忆封面')
+  run.page.onUnload()
+}
+
+async function verifyB5PartnerCoverNoticeAttribution() {
+  const base = frontSession(1, { coverPhotoVersion: 1, coverPhotoByRole: 'A', coverUpdatedByRole: 'A' })
+  const roleASession = { ...base, role: 'A', openid: 'other' }
+  const framingOnlyByB = {
+    ...roleASession,
+    couple: { ...base.couple, coverVersion: 2, coverPhotoVersion: 1, coverPhotoByRole: 'A', coverUpdatedByRole: 'B' },
+  }
+  const photoReplacedByB = {
+    ...roleASession,
+    couple: {
+      ...base.couple, coverVersion: 3, coverPhotoVersion: 2, coverPhotoByRole: 'B', coverUpdatedByRole: 'B',
+      cover: { ...base.couple.cover, fileID: 'cloud://fixture/covers/space/replaced.jpg' },
+    },
+  }
+  let server = framingOnlyByB
+  const run = fixture({ initial: roleASession, bootstrap: async () => server, realHomeView: true })
+  const { page } = run
+  run.cachedCovers.set(base.couple.cover.fileID, 'https://fixture.test/a-photo')
+  run.cachedCovers.set(photoReplacedByB.couple.cover.fileID, 'https://fixture.test/b-photo')
+  await page.onShow()
+  dispatch(page, plates(page)[0], 'bindload')
+  assert.equal(page.data.coverNotice, false)
+  assert.notEqual(homeGreetingText(page), coverLine, 'A 设照片后 B 仅调构图，A 回首页不误触发提示')
+  assert.deepEqual(seenCovers(run), [])
+  server = photoReplacedByB
+  page.onHide()
+  await page.onShow()
+  dispatch(page, plates(page).at(-1), 'bindload')
+  assert.equal(page.data.coverNotice, true)
+  assert.equal(homeGreetingText(page), coverLine, 'B 换新照片后 A 回首页正常提示')
+  page.onUnload()
+}
+
+async function verifyB6FrontRecoveryOnTabSwitch() {
+  const start = frontSession()
+  let online = false
+  let resolveCalls = 0
+  const run = fixture({
+    initial: start,
+    bootstrap: async () => start,
+    realHomeView: true,
+    allowHomeCache: true,
+    realApp: true,
+    resolveCover: async () => {
+      resolveCalls++
+      return online ? 'https://fixture.test/recovered-cover' : ''
+    },
+  })
+  const { page } = run
+  page.route = 'pages/home/home'
+  run.pageStack.push(page)
+  run.application.onShow({})
+  await page.onLoad({})
+  await page.onShow()
+  assert.equal(resolveCalls, 2, '首轮连续失败两次')
+  assert.equal(plates(page).length, 0)
+  assert.equal(page.frontFailed, true)
+  online = true
+  page.onHide()
+  await page.onShow()
+  assert.equal(resolveCalls, 3, '恢复网络后普通切 Tab 返回（即使命中 15s 缓存）自动重新加载封面')
+  assert.equal(plates(page).length, 1)
+  assert.equal(plates(page)[0].attr.src, 'https://fixture.test/recovered-cover')
+  dispatch(page, plates(page)[0], 'bindload')
+  assert.equal(page.frontFailed, false)
+  assert.equal(byClass(render(page.data), 'lit').length, 1)
+  page.onUnload()
+}
+
+async function verifyP5BatchedCoverAndAvatarAndOriginalFallback() {
+  const batches = []
+  const session = {
+    ...ready,
+    couple: {
+      ...couple,
+      memberA: { openid: 'other', nickname: '甲', avatarUrl: 'cloud://fixture/avatar-a.jpg' },
+      memberB: { openid: ready.openid, nickname: '乙', avatarUrl: 'cloud://fixture/avatar-b.jpg' },
+      coverVersion: 1,
+      cover: { schemaVersion: 1, fileID: 'cloud://fixture/front-cover.jpg', source: 'album', bytes: 100, width: 400, height: 200 },
+    },
+  }
+  const rows = [
+    moment('p1', { coverUrl: 'cloud://thumb-1', coverFileID: 'cloud://thumb-1', coverOriginalSource: 'cloud://orig-1' }),
+    moment('p2', { coverUrl: 'cloud://thumb-2', coverFileID: 'cloud://thumb-2', coverOriginalSource: 'cloud://orig-2' }),
+    moment('p3', { coverUrl: 'cloud://thumb-3', coverFileID: 'cloud://thumb-3', coverOriginalSource: 'cloud://orig-3' }),
+  ]
+  const run = fixture({
+    initial: null,
+    bootstrap: async () => session,
+    moments: async () => rows,
+    async getTempFileURL({ fileList }) {
+      const ids = Array.from(fileList)
+      batches.push(ids)
+      return {
+        fileList: ids.map(fileID => ({
+          fileID,
+          status: fileID.startsWith('cloud://thumb-') ? -1 : 0,
+          tempFileURL: fileID.startsWith('cloud://thumb-') ? '' : `https://fixture.test/${encodeURIComponent(fileID)}`,
+        })),
+      }
+    },
+  })
+  const { page } = run
+  await page.onLoad({})
+  await page.onShow()
+  await turn()
+  const frontBatch = batches.find(batch => batch.includes('cloud://fixture/front-cover.jpg'))
+  assert.ok(frontBatch, '封面与头像应合批请求')
+  assert.deepEqual(
+    [...frontBatch].sort(),
+    ['cloud://fixture/avatar-a.jpg', 'cloud://fixture/avatar-b.jpg', 'cloud://fixture/front-cover.jpg'],
+    '封面与双人头像合并进单次 resolveCloudUrls 批量请求',
+  )
+  assert.equal(page.data.youAvatar, 'https://fixture.test/cloud%3A%2F%2Ffixture%2Favatar-b.jpg')
+  assert.equal(page.data.themAvatar, 'https://fixture.test/cloud%3A%2F%2Ffixture%2Favatar-a.jpg')
+  assert.equal(plates(page)[0].attr.src, 'https://fixture.test/cloud%3A%2F%2Ffixture%2Ffront-cover.jpg')
+
+  const originalBatches = batches.filter(batch => batch.some(id => id.startsWith('cloud://orig-')))
+  assert.equal(originalBatches.length, 1, '多张缩略图失败回退原图时合并进单次批签')
+  assert.deepEqual([...originalBatches[0]].sort(), ['cloud://orig-1', 'cloud://orig-2', 'cloud://orig-3'])
+  assert.deepEqual(page.data.recent.map(r => r.cover), [
+    'https://fixture.test/cloud%3A%2F%2Forig-1',
+    'https://fixture.test/cloud%3A%2F%2Forig-2',
+    'https://fixture.test/cloud%3A%2F%2Forig-3',
+  ])
+  page.onUnload()
+}
+
+async function verifyP6SyncCapsuleEmptyShortCircuit() {
+  const day = '2026-02-20'
+  const f = fixture({ throughCloud: true })
+  await f.page.onShow()
+  const spyReads = []
+  const origSync = f.storage.get.bind(f.storage)
+  f.storage.get = key => {
+    if (key === 'ours_capsule_opened_v1') spyReads.push(key)
+    return origSync(key)
+  }
+  f.page.capsuleDue = []
+  f.page.syncCapsuleReminder(day)
+  assert.deepEqual(spyReads, [], 'capsuleDue 为空数组时短路不读 ours_capsule_opened_v1')
+  f.page.capsuleDue = [{ id: 'c1', unlockDate: day }]
+  f.page.syncCapsuleReminder(day)
+  assert.deepEqual(spyReads, ['ours_capsule_opened_v1'], 'capsuleDue 非空时正常读取已开封记录')
+  assert.equal(f.page.data.capsuleToday.id, 'c1')
+  f.page.capsuleDue = []
+  f.page.syncCapsuleReminder(day)
+  assert.equal(f.page.data.capsuleToday, null)
+  assert.equal(f.page.data.capsuleTodayCount, 0)
+  assert.equal(spyReads.length, 1)
+  f.page.onUnload()
+}
+
+async function verifyU4NoBentoFlash() {
+  for (const mode of ['cached', 'uncached']) {
+    const feed = deferred(), ann = deferred()
+    const run = fixture({
+      initial: mode === 'cached' ? cached : null,
+      bootstrap: async () => ready,
+      moments: () => feed.promise,
+      nextAnn: () => ann.promise,
+    })
+    const { page } = run
+    const seenWithoutEnter = { top: false, shortcuts: false }
+    const origSetData = page.setData
+    page.setData = (patch, done) => {
+      origSetData(patch, done)
+      const tree = render(page.data)
+      for (const bento of byClass(tree, 'home-bento')) {
+        const isShortcuts = bento.attr.class.includes('home-bento--shortcuts')
+        const hasEnter = nodes(tree).some(n => n.attr?.class?.split(/\s+/).includes('enter') && nodes(n).includes(bento))
+        if (!hasEnter) {
+          if (isShortcuts) seenWithoutEnter.shortcuts = true
+          else seenWithoutEnter.top = true
+        }
+      }
+    }
+    const showing = page.onShow()
+    await turn()
+    feed.resolve([moment('u4-row')])
+    await turn()
+    ann.resolve(null)
+    await showing
+    assert.deepEqual(seenWithoutEnter, { top: false, shortcuts: false }, `${mode}: 已展示的 Bento 模块绝不能在无 .enter 下先上屏再闪隐重播`)
+    assert.equal(page.data.bentoTop, true)
+    assert.equal(page.data.bentoShortcuts, true)
+    page.onUnload()
+  }
+}
+
+async function verifyU6CrossfadeReducedMotionAndJacketLayout() {
+  const clock = beijingClock()
+  let server = frontSession(1)
+  const run = fixture({ initial: server, bootstrap: async () => server, clock, realHomeView: true })
+  const { page, cachedCovers } = run
+  cachedCovers.set(server.couple.cover.fileID, 'https://fixture.test/v1')
+  await page.onShow()
+  const first = plates(page)[0]
+  dispatch(page, first, 'bindload')
+  const tree1 = render(page.data)
+  assert.equal(byClass(tree1, 'shade').length, 1)
+  assert.equal(byClass(tree1, 'hero__byline').length, 1)
+  assert.equal(byClass(byClass(tree1, 'hero__byline')[0], 'hero__avatars').length, 1, '有封面时头像位于 .hero__byline 文档流内')
+  assert.equal(byClass(tree1, 'hero__avatars').length, 1)
+
+  server = frontSession(2)
+  cachedCovers.set(server.couple.cover.fileID, 'https://fixture.test/v2')
+  page.onHide()
+  await page.onShow()
+  const second = plates(page).at(-1)
+  dispatch(page, second, 'bindload')
+  assert.equal(plates(page).length, 2)
+  assert.ok(plates(page).every(p => p.attr.class.includes('lit')), '新旧 plate 均保持 lit，旧图垫底不透底')
+  assert.equal(byClass(render(page.data), 'shade').length, 2)
+  // Simulate prefers-reduced-motion where bindtransitionend never fires; 200ms fallback settles old plate.
+  clock.advanceTo(clock.Date.now() + 199)
+  assert.equal(plates(page).length, 2)
+  clock.advanceTo(clock.Date.now() + 1)
+  assert.equal(plates(page).length, 1)
+  assert.equal(plates(page)[0].attr.src, 'https://fixture.test/v2')
+  page.onUnload()
+  assert.equal(clock.pending(), 0)
+}
+
 async function main() {
   const checks = [
+    ['#r7-w2 B4 deleteMoment 透传动作闭合封面脱钩，普通编辑不误清', verifyB4DeleteMomentAction],
+    ['#r7-w2 B5 A 设照片 B 仅调构图，A 回首页不误触发换封面提示', verifyB5PartnerCoverNoticeAttribution],
+    ['#r7-w2 B6 首页封面连续失败两次后，恢复网络普通切 Tab 自动恢复', verifyB6FrontRecoveryOnTabSwitch],
+    ['#r7-w2 P5 封面与双人头像单批签名，多张缩略图回退原图单批签名', verifyP5BatchedCoverAndAvatarAndOriginalFallback],
+    ['#r7-w2 P6 syncCapsuleReminder 空数组短路跳过存储读取', verifyP6SyncCapsuleEmptyShortCircuit],
+    ['#r7-w2 U4 Bento 首屏已展示后绝不二次挂 .enter 闪隐重播', verifyU4NoBentoFlash],
+    ['#r7-w2 U6 crossfade 不透底、减动效 200ms 兜底结算、封面署名区文档流', verifyU6CrossfadeReducedMotionAndJacketLayout],
+    ['#r6 同空间自然跨日才滚动，改期、多日与换空间不滚动', verifyDayRollMotion],
+    ['#r6 扉页四边羽化、动效时序、火漆与减少动态效果', verifyHomeMotionStyles],
+    ['#r6 折角与落章仅在成功回执后的 650ms 触发，抽屉隔离', verifyStampMotion],
+    ['#r6 慢网保留旧相纸，前后翻向、无更多及落点震动', verifyDrawMotion],
+    ['#r6 轨道入场、按压和焦点分层，双头像与 Bento 只入场一次', verifyFocusAndEntry],
+    ['#r6 首页扉页冷缓存、暗房、云确认与渲染后一次性已读', verifyFrontCold],
+    ['#r6 纪念日、里程碑、失败、自己更新与后台不抢占提示', verifyFrontPriority],
+    ['#r6 独立封面版本热换、双画幅、迟到签名、移除与抽卡历史', verifyFrontSwap],
+    ['#r6 重复错误仅重签一次，坏图、未绑定与旧数据回退', verifyFrontFallback],
+    ['#r6 同图跨账号、角色、空间和版本隔离旧回执', verifyFrontIdentity],
     ['首页 2 月 29 日相伴周年按当年月末显示', verifyLeapDayRelationshipAnniversary],
     ['首页编辑返页收起旧明信片，未写入的缓存命中仍为零云调用', verifyPostcardClearedAfterEdit],
     ['#s3-postcard 抽完循环、15 秒缓存和空结果无二次云调用', verifyPostcardDrawCycles],
     ['#s4-postcard 抽完本地池后在缓存期内主动续抽，云端耗尽后重开循环', () => verifyPostcardDrawCycles(true)],
     ['#s3-avatar 头像断网重签失败后仍可恢复，新签名加载失败才结束重试', verifyHomeAvatarResignsAfterOffline],
     ['#s4-avatar 签链进行时收到图片失败，完成后补拉一次', verifyHomeAvatarErrorDuringSigning],
+    ['R4 赴约关联重试只清原始票根，不删同一心愿的新抽签', verifyPublishedWishTicket],
+    ['R4 旧照原图入池、合并、历史回退与补读不重置裁切', verifyPublicationSources],
     ['#s3-partner 伴侣新动态只在跳转成功后已读，解绑清空', verifyPartnerNoteAcknowledgesNavigation],
     ['首页屏外封面复用缓存，离页取消刷新立即收起骨架', verifyLazyCoverReturnAndRefreshCancellation],
     ['本轮五项 显式日常草稿', () => verifyExplicitDraftTag('daily')],
@@ -9635,7 +10030,6 @@ async function main() {
     ['#round383-day 首页发生日直达同日回忆及横滑返页', verifyRecentDayLink],
     ['#round470-topic 首页按主题直达伴侣原文并返回继续浏览', verifyRecentTopicRoundTrip],
     ['#round470-topic 从旧详情重新打开同主题只读首屏', verifyTopicReentryReadsOnlyFirstPage],
-    ['#round383-refresh 切页在途忽略已停用的旧更新按钮', verifyRecentRefreshWhileNavigating],
     ['#round375 首页同名异地的精准直达及返页', verifyRecentPlaceLink],
     ...['stable', 'offline', 'single', 'empty'].map(scenario =>
       [`#round374 首页尾端完整时间线 ${scenario}`, () => verifyRecentTimelineTail(scenario)]),
@@ -9644,7 +10038,6 @@ async function main() {
     ['#round365 同日同附件同地点草稿按短正文区分按钮名称', verifyHomeDraftAccessiblePreviews],
     ['#round361 从发布回首页，封面回包期间仍可打开新卡原文', verifyPublishedCardOpensDuringCoverResolution],
     ['#round356 首页同日同正文同附件草稿按地点辨认', verifySameDayDraftLocations],
-    ['#round347 首页月回顾刷新期间拒绝旧月份按钮', verifyHomeRecapRefreshRace],
     ['#round346 首页双草稿交替续写与陈旧草稿卡', verifyAdditionalDraftStaleCard],
     ...['closed', 'failure', 'retry', 'swipe'].map(scenario =>
       [`#round345 首页看照片后继续浏览 ${scenario}`, () => verifyRecentPhotoReturnReorder(scenario)]),
@@ -9652,20 +10045,14 @@ async function main() {
       [`#round335 首页原文回程 ${scenario}`, () => verifyRecentReturnReorder(scenario)]),
     ['#round317 首页补记标识、可达提示、跨午夜和原文入口', verifyRecentBackfillBadge],
     ['#round313 首页发布排序、补记真实日期和旧云降级', verifyRecentPublicationOrder],
-    ['#round314 首页发布前五均为补记时打开最近发生月', verifyHomeRecapOccurrence],
-    ['#round314 删除发生日目标后抵御迟到回包和补读失败', verifyHomeRecapDeletion],
     ['#round286 两图签链部分成功，返卡提示缺图并可重试', verifyHomePhotoPartialSigning],
     ...['ready', 'retry', 'removed'].map(scenario => [
       `#round426 首页伴侣语音直达及原卡回程 ${scenario}`, () => verifyRecentVoiceRoundTrip(scenario),
     ]),
-    ['#round284 双方同批交错记录，区头一次打开非首卡的对方最新回忆', verifyPartnerRecentShortcut],
-    ['#round284 缓存、未确认、无对方及旧入口事件', verifyPartnerRecentBoundaries],
+    ['#round284 双方同批交错记录，直接按原位卡片打开对方回忆', verifyPartnerRecentShortcut],
     ['#round259 首页横滑后一次回到最新记录', verifyReturnToNewestRecent],
-    ['#round255 首页最近记录区头显示双方条数', verifyRecentContributors],
-    ...['A', 'B'].flatMap(role => ['me', 'partner'].map(author =>
-      [`#round447 首页按作者打开回忆 ${role}/${author}`, () => verifyRecentAuthorRoute(role, author)])),
+    ['#round255 首页最近记录区头不保留双方计数', verifyRecentContributors],
     ['#round447 全部回忆切页仅回完成时可恢复', verifyHomeSwitchCompleteOnly],
-    ['#round447 作者导航和列表失败可重试，旧空间失效', verifyRecentAuthorRecovery],
     ['#home-draft-date 首页续写前核对草稿日期', verifyHomeDraftDate],
     ['#round265 首页同日草稿在三个位置辨认附件且一次打开原稿', verifyHomeDraftAttachmentSummary],
     ['#round265 首页冷态未核验时隐藏附件类型，重试成功后恢复', verifyHomeDraftAttachmentCold],
@@ -9816,15 +10203,9 @@ async function main() {
     ['#round61 最近回忆先确认删除再返回，过滤旧回读', () => verifyRecentDeletionReceipt('before-return')],
     ['#round61 最近回忆先返回再确认删除，立即撤卡并补读', () => verifyRecentDeletionReceipt('after-return')],
     ['#round61 最近回忆在返回读期间确认删除，旧回包不能恢复卡片', () => verifyRecentDeletionReceipt('during-read')],
-    ['#round290 从首页直接打开月回顾', verifyHomeRecapJump],
     ['#round477-space-search 经首页按地点、日期、作者查空间旧回忆', () => verifySpaceSearch(false)],
     ['#round477-space-search 从我们页切到底部回忆组合查找并回到结果', () => verifySpaceSearch(true)],
-    ['#round308 首页直接开始搜索，普通入口不聚焦', verifyHomeSearchJump],
-    ['#round302 跨年首页直达最近记录所在月', () => verifyHomeRecapMonth([
-      moment('上年记录', { momentDate: '2025-12-28' }),
-    ], [2025, 12])],
-    ['#round302 空首页直达当月回顾', () => verifyHomeRecapMonth([], [2026, 1])],
-    ['#round302 空首页留在前台跨年后直达新月份', verifyHomeRecapMonthAtMidnight],
+    ['#round308 经首页全部回忆进入搜索并复用结果', verifyHomeSearchJump],
     ['首页经无筛选时间线进入那年今日，失败和空结果保留时间线', verifyOnThisDayPath],
     ['#162 缓存关系下的待确认邀请恢复后加载首页摘要', verifyCachedInviteRecovery],
     ['#55 首页持续可见时在北京时间午夜更新天数', verifyIdleMidnight],

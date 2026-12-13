@@ -36,7 +36,7 @@ function loadComposeStore(imports, globals) {
   return { exports: { ...store, ...compose } }
 }
 
-async function verifyServer(securityOnly = false) {
+function verifyGateSerializer() {
   const realSdk = require(path.join(root, 'cloudfunctions/ours/node_modules/wx-server-sdk'))
   realSdk.init({ env: 'offline-test' })
   const realCommand = realSdk.database().command
@@ -49,10 +49,14 @@ async function verifyServer(securityOnly = false) {
   Object.assign(existing, serialized.$set)
   assert.deepEqual(existing.spaceGate.tickets, {})
   console.log('PASS: real SDK atomically replaces gate including empty tickets')
+}
+
+async function verifyServer(securityOnly = false, fixtureOnly = false) {
+  if (!fixtureOnly) verifyGateSerializer()
   let documents = { couples: {
     space: {
       _id: 'space', memberA: { openid: 'a' }, memberB: { openid: 'b' },
-      startDate: '2026-01-01', usageVersion: 3,
+      startDate: '2026-01-01', usageVersion: 4,
       usage: { momentCount: 0, mediaItems: 0, storageBytes: 0 },
     },
   }, moments: {}, moment_likes: {}, moment_comments: {}, rants: {} }
@@ -91,7 +95,10 @@ async function verifyServer(securityOnly = false) {
     return Object.entries(filter).every(([key, expected]) => {
       const actual = key.split('.').reduce((value, part) => value?.[part], row)
       if (expected?.exists !== undefined) return (actual !== undefined) === expected.exists
-      if (expected?.gt !== undefined) return actual > expected.gt
+      if (expected?.gt !== undefined) {
+        if (typeof actual !== typeof expected.gt || (actual instanceof Date) !== (expected.gt instanceof Date)) return false
+        return actual > expected.gt && (expected.lt === undefined || actual < expected.lt)
+      }
       if (expected?.lt !== undefined) return actual < expected.lt && (expected.gte === undefined || actual >= expected.gte)
       if (expected?.neq !== undefined) return actual !== expected.neq
       if (expected?.nin) return !expected.nin.includes(actual)
@@ -113,7 +120,7 @@ async function verifyServer(securityOnly = false) {
       or: or => ({ or }),
       and: and => ({ and }),
       exists: exists => ({ exists }),
-      gt: gt => ({ gt }),
+      gt: gt => ({ gt, and: upper => ({ gt, ...upper }) }),
       gte: gte => ({ gte, and: upper => ({ gte, ...upper }) }),
       lte: lte => ({ lte }),
       lt: lt => ({ lt }),
@@ -192,7 +199,15 @@ async function verifyServer(securityOnly = false) {
       transactionTail = new Promise(resolve => { unlock = resolve })
       await previous
       const before = clone(documents)
-      const transaction = { collection: name => ({ doc: db.collection(name).doc }) }
+      const transaction = { collection: name => ({
+        doc: db.collection(name).doc,
+        async add({ data }) {
+          documents[name] ||= {}
+          const id = `added-${Object.keys(documents[name]).length + 1}`
+          documents[name][id] = { ...clone(data), _id: id }
+          return { _id: id }
+        },
+      }) }
       try { return await run(transaction) } catch (error) { documents = before; throw error } finally { unlock() }
     },
   }
@@ -235,6 +250,7 @@ async function verifyServer(securityOnly = false) {
       planFiles: async (_cloud, files) => ({ groups: [files.map(file => ({ ...file, size: 100 }))] }),
       zipBackupPart: (...args) => zipHook(...args),
     } : id === './curated' ? require('../cloudfunctions/ours/curated')
+      : id === './picks' ? require('../cloudfunctions/ours/picks')
       : id === './wishes' ? require('../cloudfunctions/ours/wishes') : require(id),
     readRecords: name => Object.values(documents[name] || {}).map(clone),
     onMeasure: async () => { if (measureHook) await measureHook() },
@@ -254,6 +270,16 @@ async function verifyServer(securityOnly = false) {
       addComment, addAnniversary, updateStartDate, requestContentLength, listMapPlaces, listMomentCollections };
   `, context)
   const invoke = (action, payload = {}) => context.exports.main({ action, payload: { coupleId: 'space', ...payload } })
+  if (fixtureOnly) {
+    context.restoreMediaMeasurements()
+    return {
+      invoke, db, sdk, fakeHttps, cloudEnv, removedFiles, unreadableFiles, snapshotContents,
+      get documents() { return documents },
+      set openid(value) { currentOpenid = value },
+      set failRegistration(value) { failRegistration = value },
+      set failFiles(value) { failFiles = value },
+    }
+  }
   failTransaction = true
   documentReads = []
   for (const action of ['__proto__', 'toString', 'unregisteredWrite', '', null, ['addMoment']]) {
@@ -359,7 +385,7 @@ async function verifyServer(securityOnly = false) {
     const harmless = path('voices', 'still-here.mp3')
     const live = [{ cover: retainedCover, video: referencedVideo, duration: 2 }]
     const voices = [{ fileID: orphan, duration: 2 }, { fileID: harmless, duration: 3, legacy: 'retain' }]
-    documents = { couples: { space: { _id: 'space', memberA: { openid: 'a' }, usageVersion: 3,
+    documents = { couples: { space: { _id: 'space', memberA: { openid: 'a' }, usageVersion: 4,
       usage: { momentCount: 2, mediaItems: 6, storageBytes: 500 } } }, moments: {
       target: { _id: 'target', coupleId: 'space', authorRole: 'A', kind: 'post', content: 'Keep', images: [retainedCover],
         livePhotos: live, voices, mediaBytes: 400, editVersions: { livePhotos: 'a', voices: 'b' } },
@@ -1492,7 +1518,8 @@ async function verifyServer(securityOnly = false) {
   nextResponse = { statusCode: 200, headers: { 'content-length': '300' } }
   context.restoreMediaMeasurements()
   for (const [caseName, usageVersion, targetBytes] of [
-    ['current-usage', 3, undefined],
+    ['current-usage', 4, undefined],
+    ['pre-cover-usage', 3, undefined],
     ['pre-pick-usage', 2, undefined],
     ['legacy-usage', undefined, undefined],
     ['legacy-usage-with-target-bytes', undefined, 600],
@@ -1540,7 +1567,7 @@ async function verifyServer(securityOnly = false) {
     assert(documents.moments[remainingId])
     const expected = { momentCount: 1, mediaItems: 2, storageBytes: 600 }
     assert.deepEqual(documents.couples[coupleId].usage, expected)
-    assert.equal(documents.couples[coupleId].usageVersion, 3)
+    assert.equal(documents.couples[coupleId].usageVersion, 4)
     const [queued] = Object.values(documents.couples[coupleId].mediaCleanup)
     assert.equal(queued.momentId, targetId)
     assert.deepEqual(queued.fileIDs, [missing, shared])
@@ -1557,7 +1584,7 @@ async function verifyServer(securityOnly = false) {
   await verifyLegacyMediaEdit()
 
   async function verifyLegacyMediaEdit() {
-    for (const usageVersion of [undefined, 2, 3]) {
+    for (const usageVersion of [undefined, 2, 3, 4]) {
       const coupleId = `legacy-edit-${usageVersion ?? 'unmetered'}`
       const target = `${coupleId}-target`
       const other = `${coupleId}-other`
@@ -1611,7 +1638,7 @@ async function verifyServer(securityOnly = false) {
       assert.equal(documents.moments[target].mediaBytes, 300)
       assert.equal(documents.moments[other].mediaBytes, 700)
       assert.deepEqual(documents.couples[coupleId].usage, { momentCount: 2, mediaItems: 3, storageBytes: 1300 })
-      assert.equal(documents.couples[coupleId].usageVersion, 3)
+      assert.equal(documents.couples[coupleId].usageVersion, 4)
       assert.equal(documents.couples[coupleId].spaceGate.backup, null)
       assert.deepEqual(Object.values(documents.couples[coupleId].mediaCleanup).flatMap(task => task.fileIDs), [bad])
       assert.equal((await invoke('runMediaCleanup', { coupleId })).ok, true)
@@ -1684,7 +1711,7 @@ async function verifyServer(securityOnly = false) {
   const repaired = await invoke('addMoment', { ...text, requestId: 'read-loss-text-2' })
   assert.equal(repaired.ok, true, repaired.error)
   assert.deepEqual(documents.couples[usageId].usage, { momentCount: 5, mediaItems: 1, storageBytes: 300 })
-  assert.equal(documents.couples[usageId].usageVersion, 3)
+  assert.equal(documents.couples[usageId].usageVersion, 4)
   unreadableFiles.delete(lostFile)
   console.log('PASS: unreadable legacy media permits text without zeroing unknown storage and reuses recorded bytes')
 
@@ -1844,7 +1871,7 @@ async function verifyServer(securityOnly = false) {
     assert.match(reply.error, message)
   }
   const coupleRow = { _id: 'space', memberA: { openid: 'a', nickname: '小琴' }, memberB: { openid: 'b', nickname: '小记' },
-    startDate: '2020-01-01', momentOrderVersion: 3, momentTimeVersion: 1, usageVersion: 3,
+    startDate: '2020-01-01', momentOrderVersion: 3, momentTimeVersion: 1, usageVersion: 4,
     usage: { momentCount: 0, mediaItems: 0, storageBytes: 0 } }
   documents = { couples: { space: coupleRow }, moments: {}, moment_likes: {}, moment_comments: {}, rants: {}, notes: {}, anniversaries: {} }
   currentOpenid = 'a'
@@ -1879,7 +1906,14 @@ async function verifyServer(securityOnly = false) {
     assert.equal(done.item.fulfilledByRole, 'B')
     assert.equal(done.item.fulfilledDate, '2024-02-29')
     assert.equal(done.version, 3)
-    assert.deepEqual(await data('fulfillWish', fulfilledPayload), done)
+    async function assertFulfillReplay(payload, receipt) {
+      assert.equal(receipt.applied, true)
+      const savedWishes = clone(documents.couples.space.wishes)
+      assert.deepEqual(await data('fulfillWish', payload), { ...receipt, applied: false })
+      assert.equal(documents.couples.space.wishVersion, receipt.version)
+      assert.deepEqual(documents.couples.space.wishes, savedWishes)
+    }
+    await assertFulfillReplay(fulfilledPayload, done)
     const wishes = await data('listWishes')
     assert.deepEqual(wishes.counts, { total: 1, open: 0, done: 1 })
     assert.equal(wishes.items[0].coverUrl, 'https://example.invalid/wish.jpg')
@@ -2079,7 +2113,7 @@ async function verifyServer(securityOnly = false) {
     const linkedAfterUnlock = await data('fulfillWish', linkCapsule)
     assert.equal(linkedAfterUnlock.item.momentId, momentId)
     assert.equal(linkedAfterUnlock.version, linked.version + 1)
-    assert.deepEqual(await data('fulfillWish', linkCapsule), linkedAfterUnlock)
+    await assertFulfillReplay(linkCapsule, linkedAfterUnlock)
     assert.equal((await data('listWishes')).items[0].coverUrl, 'https://example.invalid/capsule.jpg')
     assert.deepEqual((await data('listMoments', { cursor: null, expectedTimelineVersion: list.timelineVersion })).items
       .filter(row => row.id === momentId).map(row => row.capsuleUnlocked), [true])
@@ -2198,6 +2232,50 @@ async function verifyServer(securityOnly = false) {
       if (name === 'notes') Object.assign(result, { code: -502005, data: undefined })
     }
     assert.deepEqual(await data('getLatestNote'), { unread: null, latest: null, unreadCount: 0 })
+    // P3: skipLatestOccurrence skips readLatestHomeOccurrence when requested, while preserving legacy behavior.
+    const p3Id = 'p3-moment'
+    documents.moments[p3Id] = { _id: p3Id, coupleId: 'space', kind: 'post', momentDate: '2024-02-28', createdAt: now - 1000, content: 'p3' }
+    const p3Queries = []
+    afterQuery = (name, _res, { filter }) => { p3Queries.push({ name, filter }) }
+    const withOcc = await data('listMoments', { recentPreview: true, recentPreviewOrder: 'published', limit: 6 })
+    assert.ok(withOcc.latestOccurrence)
+    assert.ok(p3Queries.some(q => q.name === 'moments' && q.filter.momentDate))
+    p3Queries.length = 0
+    const withoutOcc = await data('listMoments', { recentPreview: true, recentPreviewOrder: 'published', limit: 6, skipLatestOccurrence: true })
+    assert.equal(withoutOcc.latestOccurrence, undefined)
+    assert.equal(p3Queries.some(q => q.name === 'moments' && q.filter.momentDate), false)
+
+    // P7: reelProjection skips interaction queries and signs at most 1 cover image per moment.
+    const reelImg1 = 'cloud://test.bucket/moments/space/images/reel1.jpg'
+    const reelImg2 = 'cloud://test.bucket/moments/space/images/reel2.jpg'
+    documents.moments['reel-m'] = { _id: 'reel-m', coupleId: 'space', kind: 'post', momentDate: '2024-03-04',
+      createdAt: now + 1000, content: '放映测试', images: [reelImg1, reelImg2], mood: 'sunny' }
+    p3Queries.length = 0
+    timedMedia.length = 0
+    const reel = await data('listMoments', { cursor: null, reelProjection: true, limit: 10 })
+    assert.equal(p3Queries.some(q => q.name === 'moment_comments' || q.name === 'moment_likes'), false)
+    const reelRow = reel.items.find(row => row.id === 'reel-m')
+    assert.deepEqual(reelRow.images, [reelImg1])
+    assert.equal(reelRow.previewImages.length, 1)
+    assert.equal(reelRow.commentCount, undefined)
+    assert.equal(reelRow.likeCount, undefined)
+    assert.equal(timedMedia.filter(id => id === reelImg2).length, 0)
+
+    // S3: getCapsuleSummary filters unlockDate >= today so expired historical capsules are skipped at query level.
+    documents.moments['expired-cap'] = { _id: 'expired-cap', coupleId: 'space', kind: 'post', momentDate: '2020-01-01', unlockDate: '2021-01-01', createdAt: now }
+    documents.moments['future-cap'] = { _id: 'future-cap', coupleId: 'space', kind: 'post', momentDate: '2024-02-01', unlockDate: '2025-01-01', createdAt: now }
+    p3Queries.length = 0
+    const capSummary = await data('getCapsuleSummary')
+    assert.equal(capSummary.lockedCount, 1)
+    assert.equal(capSummary.nextLocked.id, 'future-cap')
+    const capFilter = p3Queries.find(q => q.name === 'moments')?.filter
+    assert.equal(capFilter.unlockDate?.gte, '2024-03-02')
+    afterQuery = null
+    delete documents.moments[p3Id]
+    delete documents.moments['reel-m']
+    delete documents.moments['expired-cap']
+    delete documents.moments['future-cap']
+
     console.log('PASS: note replay, length limit, unread priority, read state, and missing collection fallback')
   } finally {
     documents = priorDocuments
@@ -2216,9 +2294,7 @@ async function verifyDraft(directory) {
   let openid = 'user'
   const original = path.join(directory, 'photo.jpg')
   fs.writeFileSync(original, Buffer.from([1, 2, 3, 4]))
-  const context = loadTS('miniprogram/services/compose-draft.ts', {
-    './session': { coupleId: () => 'space', requireSession: () => ({ coupleId: 'space', role: 'B', openid }) },
-  }, { wx: {
+  const draftFs = {
     env: { USER_DATA_PATH: directory },
     setStorageSync: (key, value) => {
       if (failWrite) throw new Error('storage write failed')
@@ -2237,8 +2313,18 @@ async function verifyDraft(directory) {
       accessSync: name => fs.accessSync(name),
       rmdirSync: name => fs.rmSync(name, { recursive: true, force: true }),
     }),
-  } })
-  const api = context.exports
+  }
+  const dateApi = loadTS('miniprogram/services/date.ts', {}, { wx: draftFs }).exports
+  const sessionStub = { coupleId: () => 'space', requireSession: () => ({ coupleId: 'space', role: 'B', openid }) }
+  const context = loadTS('miniprogram/services/compose-draft.ts', {
+    './session': sessionStub,
+    './date': dateApi,
+  }, { wx: draftFs })
+  const writerContext = loadTS('miniprogram/pages/compose/compose-draft-writer.ts', {
+    '../../services/date': dateApi,
+    '../../services/compose-draft': context.exports,
+  }, { wx: draftFs })
+  const api = { ...context.exports, ...writerContext.exports }
   await api.saveComposeDraft({
     requestId: 'draft_request', content: '', tagSelected: 'travel', momentDate: '2026-10-01',
     location: 'Shanghai', locationFull: { name: 'Shanghai', latitude: 31, longitude: 121 },
@@ -2420,6 +2506,7 @@ async function verifyFeedRace() {
   const pending = new Map()
   let definition
   loadTS('miniprogram/pages/moments/moments.ts', {
+    '../../services/date': loadTS('miniprogram/services/date.ts').exports,
     '../../services/theme': { getThemeStyle: () => '', getThemeId: () => 'lavender' },
     '../../services/store': {
       getIdentity: () => ({ role: 'B' }), getCouple: () => ({ startDate: '2026-01-01' }),
@@ -2543,6 +2630,9 @@ async function verifyComposeSubmitDraftRace() {
         },
       },
       '../../services/compose-draft': {
+        waitForComposeDraftSave: async () => {},
+      },
+      './compose-draft-writer': {
         saveComposeDraft: async draft => {
           saves++
           if (preflightFailure) throw new Error('draft failed')
@@ -2649,7 +2739,10 @@ async function verifyRecording() {
     '../../services/date': { todayKey: () => '2026-01-01' },
     '../../utils/moment-time': { formatMomentDateLabel: () => '今天' },
     '../../services/compose-draft': {
-      newPublishId: () => 'draft123', readComposeDraft: () => null, waitForComposeDraftSave: async () => {},
+      readComposeDraft: () => null, waitForComposeDraftSave: async () => {},
+    },
+    './compose-draft-writer': {
+      newPublishId: () => 'draft123',
       async saveComposeDraft(draft, editId, onlyIfCurrent, replaceRequest, { confirmVoiceCandidate } = {}) {
         if (confirmVoiceCandidate) {
           draft = { ...draft, voice: draft.voiceCandidate }
@@ -2814,7 +2907,7 @@ async function verifyAdminSafety() {
   assert.equal((await api.readDocument('couples', 'space'))._id, 'space')
   assert.equal(await api.readDocument('couples', 'missing'), null)
   await assert.rejects(() => api.resumeSpace({ coupleId: 'space' }), /无法恢复/)
-  space = { status: 'active', usageVersion: 3, usage: { momentCount: 3, mediaItems: 1, storageBytes: 17 },
+  space = { status: 'active', usageVersion: 4, usage: { momentCount: 3, mediaItems: 1, storageBytes: 17 },
     startDate: '2020-01-01', loverNotes: [{ id: 'note' }], picks: [{ id: 'pick' }], wishes: [
     { id: 'trip', title: '去看山', category: 'travel', fulfilled: true, note: '不进预览' },
     { id: 'meal', title: '做顿饭', category: 'food', fulfilled: false },
@@ -2849,13 +2942,14 @@ async function verifyAdminSafety() {
   codes[4] = { ...codes[4], mood: 'sunny', unlockDate: '9999-12-31', content: 'sealed admin text', images: [owned] }
   codes[3] = { ...codes[3], mood: 'rainy', unlockDate: '2020-01-01' }
   let countCode
+  let queryResponse = { code: 'MISSING_INDEX', message: 'index unavailable' }
   const fallbackDb = { collection: () => ({
     where() { return this },
     field() { return this },
     orderBy() { return this },
     skip() { return this },
     limit() { return this },
-    async get() { return { code: 'MISSING_INDEX', message: 'index unavailable' } },
+    async get() { return queryResponse },
     async count() { return countCode ? { code: countCode } : { total: codes.length } },
   }) }
   const fallbackContext = vm.createContext({
@@ -2888,7 +2982,12 @@ async function verifyAdminSafety() {
   for (const read of [...Object.values(fallbackContext.lists), fallbackContext.overview]) {
     await assert.rejects(() => read(page), { code: 'COUNT_DENIED' })
   }
-  console.log('PASS: all admin lists recover from resolved index errors and all four count reads surface errors')
+  countCode = undefined
+  queryResponse = { code: 'ETIMEDOUT', message: 'network timeout' }
+  for (const read of [...Object.values(fallbackContext.lists), fallbackContext.listRecords]) {
+    await assert.rejects(() => read({ ...page, collection: 'notes' }), { code: 'ETIMEDOUT' })
+  }
+  console.log('PASS: all admin lists recover from resolved index errors, rethrow transient errors, and all four count reads surface errors')
   console.log('PASS: partial space deletion cannot be resumed; file ownership and incomplete delete results are guarded')
 }
 
@@ -2951,4 +3050,5 @@ async function main() {
   } finally { fs.rmSync(directory, { recursive: true, force: true }) }
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1 })
+module.exports.createCloudFixture = () => verifyServer(false, true)
+if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1 })

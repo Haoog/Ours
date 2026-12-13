@@ -35,11 +35,15 @@ const sources = {
   ambient: compile('subpages/curated/components/memory-reel/ambient-audio'),
 }
 
-function fixture(total = 3, { filesystem = true, autoPlayReceipt = true } = {}) {
+function fixture(total = 3, { filesystem = true, autoPlayReceipt = true, autoPhoto = true, resolveCloudUrl, viewport } = {}) {
   const startedAt = 1_000
   let now = startedAt, timerId = 0, navColor, storedTheme = 'mint'
   const clocks = new Map(), ticks = [], events = [], audio = [], playback = [], files = new Map()
+  const interruptions = new Set()
   const wx = {
+    onAudioInterruptionBegin: listener => interruptions.add(listener),
+    offAudioInterruptionBegin: listener => assert.ok(interruptions.delete(listener)),
+    getWindowInfo: () => viewport,
     getStorageSync: () => storedTheme,
     setStorageSync(_key, value) { storedTheme = value },
     setNavigationBarColor({ frontColor, backgroundColor }) { navColor = { frontColor, backgroundColor } },
@@ -117,9 +121,16 @@ function fixture(total = 3, { filesystem = true, autoPlayReceipt = true } = {}) 
   evaluate(sources.ambient, ambient, {})
   evaluate(sources.reel, {}, {
     '../../../../services/theme': themes, '../../../../utils/haptics': haptics, './ambient-audio': ambient,
+    '../../../../utils/cloud-url-cache': { invalidateCachedUrl() {}, resolveCloudUrl },
   }, value => { config = value })
   reel = { ...instance(config), properties: { visible: true, slides }, getPageId: owner.getPageId,
     triggerEvent(name, detail) { events.push({ name, detail }) } }
+  const receipt = frame => ({ currentTarget: { dataset: { ...frame } }, detail: { width: 100, height: 100 } })
+  const renderFrame = reel.renderFrame.bind(reel)
+  reel.renderFrame = (...args) => {
+    renderFrame(...args)
+    if (autoPhoto && reel.data.waiting) reel.onPhotoLoad(receipt(reel.data.frames.find(f => f.index === reel.data.index)))
+  }
   const tree = () => render({ ...reel.properties, ...reel.data })
   const byClass = name => nodes(tree()).filter(node => node.attr?.class?.split(/\s+/).includes(name))
   const life = name => config.lifetimes[name].call(reel)
@@ -154,8 +165,8 @@ function fixture(total = 3, { filesystem = true, autoPlayReceipt = true } = {}) 
     reel.properties.visible = value
     config.observers.visible.call(reel, value)
   }
-  return { reel, clocks, audio, files, playback, events, themes, tab, advance, life, pageLife, visible, byClass, tap, direction, swipe, originalChrome,
-    startHold, releaseHold, dispatch, lightTaps: () => lightTaps,
+  return { receipt, reel, clocks, audio, files, playback, events, themes, tab, advance, life, pageLife, visible, byClass, tap, direction, swipe, originalChrome,
+    startHold, releaseHold, dispatch, interruptions, lightTaps: () => lightTaps,
     updateSlides: () => config.observers.slides.call(reel),
     color: () => navColor, flushTicks() { for (const tick of ticks.splice(0)) tick() } }
 }
@@ -165,6 +176,63 @@ function progress(reel) {
   assert.ok(match)
   return match.slice(1).map(Number)
 }
+
+test('明信片返回首帧暂停，照片和 ready 到达前后均不抢播', () => {
+  const run = fixture()
+  Object.assign(run.reel.properties, { initialPaused: true, initialIndex: 1, initialAmbient: 'rain' })
+  run.life('attached')
+  run.life('ready')
+  run.advance(10000)
+  assert.equal(run.reel.data.index, 1)
+  assert.equal(run.reel.data.playing, false)
+  assert.deepEqual(run.playback, [])
+  run.tap('reel__play')
+  assert.equal(run.playback.length, 1)
+  run.life('detached')
+})
+
+test('系统音频中断销毁两路声音，旧回调、松手、收起配文及换卷均不能复播', () => {
+  for (const state of ['playing', 'hold', 'reading']) {
+    const run = fixture()
+    const { reel, interruptions, audio } = run
+    reel.properties.initialAmbient = 'rain'
+    run.life('attached')
+    run.life('ready')
+    assert.equal(interruptions.size, 1)
+    reel.onVoice()
+    if (state === 'hold') run.startHold()
+    if (state === 'reading') reel.onCaption()
+    const [interrupt] = interruptions
+    const before = run.playback.length
+    interrupt()
+    assert.equal(audio.length, 2)
+    assert.ok(audio.every(track => track.actions.at(-1) === 'destroy'))
+    assert.equal(reel.data.holdingPause || reel.data.reading || reel.data.listening || reel.data.voiceOn, false)
+    audio[1].end()
+    audio[0].didPlay()
+    if (state === 'hold') run.releaseHold()
+    if (state === 'reading') reel.onCaption()
+    reel.showFrame(0, true)
+    run.advance(12000)
+    assert.equal(reel.data.playing, false)
+    assert.equal(run.playback.length, before)
+    assert.equal(run.clocks.size, 0)
+    run.pageLife('hide')
+    assert.equal(interruptions.size, 0)
+    run.pageLife('show')
+    assert.equal(interruptions.size, 1)
+    run.tap('reel__play')
+    interrupt()
+    assert.equal(reel.data.playing, true)
+    assert.equal(run.playback.length, before + 1)
+    run.visible(false)
+    assert.equal(interruptions.size, 0)
+    run.visible(true)
+    run.life('detached')
+    assert.equal(interruptions.size, 0)
+    assert.equal(run.clocks.size, 0)
+  }
+})
 
 test('打开自动播放，到帧尾推进，播完可从头重播', () => {
   const run = fixture(2)
@@ -691,10 +759,10 @@ test('原图比例控制实际 image 模式，邻帧预载、暂停重绘和过�
   const run = fixture(4)
   run.life('attached')
   const load = (i, width) => run.dispatch(run.byClass('reel__frame').find(n => n.attr.src === 'img-' + i), 'bindload', {
-    currentTarget: { dataset: { index: i, src: 'img-' + i } }, detail: { width, height: 100 },
+    currentTarget: run.receipt(run.reel.data.frames.find(f => f.index === i)).currentTarget, detail: { width, height: 100 },
   })
   const current = () => run.byClass('reel__frame--current')[0].attr
-  load(0, 72)
+  load(0, 56.25)
   load(1, 115)
   assert.equal(current().mode, 'aspectFill')
   assert.match(current().class, /frame--in/)
@@ -712,8 +780,9 @@ test('原图比例控制实际 image 模式，邻帧预载、暂停重绘和过�
   assert.equal(current().mode, 'aspectFit')
   assert.match(current().class, /frame--panorama/)
   const css = fs.readFileSync(path.join(dir, 'memory-reel.wxss'), 'utf8')
-  assert.match(css, /frame--panorama[^{]*\{[^}]*left: 28rpx;[^}]*animation-name: reel-gallery/)
-  assert.match(css, /@keyframes reel-gallery\s*\{\s*from \{ transform: scale\(1\); \}\s*to \{ transform: scale\(1.025\); \}/)
+  assert.match(css, /frame--panorama[^{]*\{[^}]*left: 28rpx;/)
+  assert.match(css, /frame--print \{ left: 12rpx;/)
+  assert.doesNotMatch(css, /scale\(1\.0[5-9]|reel-gallery/)
   assert.match(css, /max-width: 339px[\s\S]*?font-size: 18px[\s\S]*?ambient-label \{ display: none/)
   assert.match(run.byClass('reel__ambient')[0].attr.ariaLabel, /切换细雨/)
   run.life('detached')
@@ -724,7 +793,7 @@ test('原声等待回执即停表，按真实时长推进，尾音 450ms 后续�
   run.life('attached')
   run.advance(1375)
   run.tap('reel__voice')
-  assert.equal(run.clocks.size, 0)
+  assert.equal(run.clocks.size, 1, '仅保留音频启动超时')
   assert.match(run.byClass('reel__frame--current')[0].attr.style, /animation-play-state:paused/)
   const [voice] = run.audio
   voice.didPlay()
@@ -818,7 +887,7 @@ test('两种出口传回操作前断点，初始索引越界安全回退', () =>
   }
 })
 
-test('长合辑的单根进度条临时显示完整录音比例，换速后恢复原帧百分比', () => {
+test('长合辑总进度冻结，独立显示现场声进度，换速和尾音结束后平稳恢复', () => {
   const run = fixture(25)
   run.reel.properties.initialIndex = 9
   run.life('attached')
@@ -828,10 +897,180 @@ test('长合辑的单根进度条临时显示完整录音比例，换速后恢�
   Object.assign(voice, { currentTime: 6, duration: 8 })
   voice.update()
   run.tap('reel__tempo')
-  assert.deepEqual(progress(run.reel), [0.75, 0.75, 0])
+  assert.deepEqual(progress(run.reel), [9.5 / 25, 9.5 / 25, 0])
+  assert.match(run.byClass('reel__voice-fill')[0].attr.style, /75%/)
   assert.equal(run.clocks.size, 0)
   voice.end()
   run.advance(450)
   assert.deepEqual(progress(run.reel), [9.5 / 25, 10 / 25, 1600])
+  run.life('detached')
+})
+
+test('首帧超时不偷跑，失败后刷新云图，过期来源和跨会话回执无效', async () => {
+  const requests = []
+  const run = fixture(3, { autoPhoto: false, resolveCloudUrl: source => new Promise(done => requests.push({ source, done })) })
+  run.reel.properties.slides[0].fileID = 'cloud://frame'
+  run.life('attached')
+  const current = () => run.receipt(run.reel.data.frames.find(frame => frame.index === run.reel.data.index))
+  const old = current()
+  run.advance(6000)
+  assert.equal(run.reel.data.index, 0)
+  assert.equal(run.reel.data.waiting, true)
+  run.advance(500)
+  assert.equal(run.reel.data.failed, true)
+  run.tap('reel__retry')
+  assert.equal(requests[0].source, 'cloud://frame')
+  requests[0].done('renewed')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(run.reel.data.current.src, 'renewed')
+  run.reel.onPhotoLoad(old)
+  for (const key of ['source', 'id', 'version', 'src']) {
+    const wrong = current()
+    wrong.currentTarget.dataset[key] = 'stale'
+    run.reel.onPhotoLoad(wrong)
+  }
+  assert.equal(run.reel.data.waiting, true)
+  run.reel.onPhotoLoad(current())
+  run.advance(5499)
+  assert.equal(run.reel.data.index, 0)
+  run.advance(1)
+  run.dispatch(run.byClass('reel__frame--current')[0], 'binderror', current())
+  run.tap('reel__skip')
+  assert.equal(run.reel.data.index, 2)
+  run.reel.onPhotoError(current())
+  run.swipe(80, 0)
+  run.swipe(80, 0)
+  run.reel.onPhotoError(current())
+  run.tap('reel__retry')
+  run.pageLife('hide')
+  run.pageLife('show')
+  requests[1].done('expired')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.notEqual(run.reel.data.current.src, 'expired')
+  run.life('detached')
+  assert.equal(run.clocks.size, 0)
+})
+
+test('无播放回执时声场重试，原声释放时钟，迟到回执无效', () => {
+  const run = fixture(2, { autoPlayReceipt: false })
+  run.life('attached')
+  run.tap('reel__ambient')
+  assert.equal(run.audio[0].obeyMuteSwitch, false)
+  run.advance(5000)
+  assert.equal(run.reel.data.ambientStatus, 'retry')
+  run.tap('reel__voice')
+  run.advance(5000)
+  run.audio.forEach(audio => audio.didPlay())
+  assert.equal(run.reel.data.listening, false)
+  assert.equal(run.reel.data.voiceOn, false)
+  run.advance(500)
+  assert.equal(run.reel.data.index, 1)
+  run.life('detached')
+  assert.equal(run.clocks.size, 0)
+})
+
+test('430×932 视口按双向损失分档，旋转重排不清除进度，边界含 20% 和 35%', () => {
+  const viewport = { windowWidth: 430, windowHeight: 932 }
+  const run = fixture(1, { viewport, autoPhoto: false })
+  run.life('attached')
+  const photo = (width, height) => {
+    const event = run.receipt(run.reel.data.frames[0])
+    run.reel.onPhotoLoad({ ...event, detail: { width, height } })
+    return run.byClass('reel__frame--current')[0].attr
+  }
+  assert.match(photo(9, 16).style, /--reel-zoom:1.025;--reel-pan:0.25%/)
+  const b = photo(2, 3)
+  assert.match(b.class, /frame--letterbox/)
+  assert.equal(b.mode, 'aspectFill')
+  const height = Number(b.style.match(/height:([0-9.]+)%/)[1]) / 100
+  const zoom = Number(b.style.match(/--reel-zoom:([0-9.]+)/)[1])
+  assert.ok(Math.abs(height - 0.86) < 0.005 && 430 / (932 * height * zoom * 2 / 3) >= 0.8 - 1e-10)
+  for (const [w, h] of [[3, 4], [1, 1], [16, 9], [1, 5], [36, 100]]) assert.equal(photo(w, h).mode, 'aspectFit')
+  assert.match(photo(3, 4).class, /frame--print/)
+  run.advance(1100)
+  Object.assign(viewport, { windowWidth: 520, windowHeight: 1000 })
+  run.pageLife('resize')
+  assert.match(run.byClass('reel__frame--current')[0].attr.class, /frame--letterbox/)
+  assert.match(photo(65, 100).class, /frame--in/)
+  assert.match(photo(80, 100).class, /frame--letterbox/)
+  assert.equal(photo(81, 100).mode, 'aspectFit')
+  assert.match(photo(52, 100).style, /--reel-zoom:1.04/)
+  run.advance(4400)
+  assert.equal(run.reel.data.ended, true)
+  run.life('detached')
+})
+
+test('全卷空链可重签当前照片或直接向后翻，加载期间拦住重复事件', async () => {
+  const run = fixture(2, { resolveCloudUrl: async id => id === 'cloud://a' ? 'https://new/a' : '' })
+  Object.assign(run.reel.properties, { hasMore: true, slides: ['a', 'b'].map(id => ({ id, src: '', fileID: 'cloud://' + id })) })
+  run.life('attached')
+  assert.equal(run.byClass('reel__retry').length, 1)
+  run.tap('reel__more')
+  run.reel.properties.loadingMore = true
+  for (const failed of [false, true]) {
+    run.reel.properties.loadMoreFailed = failed
+    const button = run.byClass('reel__more')[0]
+    assert.equal(button.attr.disabled, true)
+    assert.equal(button.children.join(''), failed ? '正在重新显影…' : '正在翻到下一卷…')
+    run.advance(800)
+    run.reel.onMore()
+    assert.equal(run.reel.data.current.id, 'a')
+  }
+  assert.equal(run.events.length, 1)
+  run.reel.properties.loadingMore = false
+  run.tap('reel__more')
+  assert.equal(run.events.at(-1).name, 'retrymore')
+  await run.reel.onRetry()
+  assert.equal(run.reel.data.current.src, 'https://new/a')
+  assert.equal(run.byClass('reel__more').length, 0)
+  run.life('detached')
+})
+
+test('已签名但全卷解码失败仍可继续，版本重放即使首帧相同也能回到卷首', () => {
+  const run = fixture(2, { autoPhoto: false })
+  const { reel } = run
+  reel.properties.hasMore = true
+  run.life('attached')
+  for (const frame of reel.data.frames) reel.onPhotoError(run.receipt(frame))
+  assert.equal(run.byClass('reel__retry').length, 1)
+  assert.equal(run.byClass('reel__more')[0].children.join(''), '继续下一卷')
+  run.tap('reel__skip')
+  assert.equal(reel.data.index, 1)
+  reel.properties.restartRequired = true
+  assert.equal(run.byClass('reel__more')[0].children.join(''), '这里有了新回忆，重新放映')
+  run.tap('reel__more')
+  reel.properties.loadingMore = true
+  run.updateSlides()
+  assert.equal(reel.data.index, 1)
+  assert.equal(reel.data.failed, true)
+  reel.properties.slides = structuredClone(reel.properties.slides)
+  run.updateSlides()
+  assert.equal(reel.data.index, 0)
+  assert.equal(reel.data.waiting, true)
+  run.life('detached')
+  assert.equal(run.clocks.size, 0)
+})
+
+test('卷内不热追加，末帧才可请求续卷或重试，换卷从首帧播', () => {
+  const run = fixture(2)
+  Object.assign(run.reel.properties, { hasMore: true, volumeLabel: '第二卷' })
+  run.life('attached')
+  run.reel.properties.slides.push({ id: 'extra', src: 'extra' })
+  run.updateSlides()
+  assert.equal(run.reel.data.total, 2)
+  assert.equal(run.byClass('reel__more').length, 0)
+  run.advance(11000)
+  run.tap('reel__more')
+  run.tap('reel__more')
+  run.reel.properties.slides = run.reel.properties.slides.slice(0, 2)
+  run.updateSlides()
+  assert.equal(run.reel.data.ended, true)
+  run.reel.properties.loadMoreFailed = true
+  run.tap('reel__more')
+  assert.deepEqual(run.events.map(e => e.name), ['loadmore', 'retrymore'])
+  run.reel.properties.slides = [{ id: 'new', src: 'next' }]
+  run.updateSlides()
+  assert.equal(run.reel.data.current.id, 'new')
+  assert.equal(run.reel.data.playing, true)
   run.life('detached')
 })

@@ -17,6 +17,7 @@ const source = {
   server: read('cloudfunctions/ours/index.js'),
   page: loadTS('miniprogram/pages/moment-detail/moment-detail.ts'),
   store: loadTS('miniprogram/services/store.ts'),
+  detailStore: loadTS('miniprogram/pages/moment-detail/detail-store.ts'),
   truncateText: loadTS('miniprogram/utils/truncate-text.ts'),
   urlCache: loadTS('miniprogram/utils/cloud-url-cache.ts'),
   cloud: loadTS('miniprogram/services/cloud-api.ts'),
@@ -203,18 +204,12 @@ function fixture({ realAvatarCache = false, serverSource = source.server } = {})
     pageScrollTo: options => mock.pageScrollTo?.(options),
   }
   const api = run(source.cloud, {}, { wx, setTimeout: (fn, ms) => setTimeout(fn, ms === 400 ? 0 : ms) })
-  const store = run(source.store, {
-    './cloud-api': api, './session': {
-      coupleId: () => space,
-      requireSession: () => {
-        if (mock.signedOut) throw new Error('尚未完成空间初始化')
-        return { openid: viewer, coupleId: space }
-      },
-    }, './date': {},
-    './upload-cleanup': {}, './media-upload': {}, '../utils/cloud-url-cache': {},
-    '../utils/truncate-text': run(source.truncateText, {}),
-  })
   const session = {
+    coupleId: () => space,
+    requireSession() {
+      if (mock.signedOut) throw new Error('尚未完成空间初始化')
+      return { openid: viewer, coupleId: space }
+    },
     getSession: () => ({
       status: 'ready', openid: viewer, coupleId: space, role: viewer === 'author-b' ? 'B' : 'A',
       get couple() { return mock.getCouple?.(space) ?? null },
@@ -227,6 +222,15 @@ function fixture({ realAvatarCache = false, serverSource = source.server } = {})
       }
     },
   }
+  const store = run(source.store, {
+    './cloud-api': api, './session': session, './date': {},
+    './upload-cleanup': {}, './media-upload': {}, '../utils/cloud-url-cache': {},
+    '../utils/truncate-text': run(source.truncateText, {}),
+  })
+  const detailStore = run(source.detailStore, {
+    '../../services/cloud-api': api, '../../services/session': session,
+    '../../services/store': store, '../../utils/cloud-url-cache': {},
+  })
   const urlCache = realAvatarCache ? run(source.urlCache, { '../services/session': session }, { wx }) :
     { resolveCloudUrls: async ids => Object.fromEntries(ids.map(id => [id, id])) }
   let defaultDefinition
@@ -235,13 +239,15 @@ function fixture({ realAvatarCache = false, serverSource = source.server } = {})
     run(source.page, {
       '../../services/store': {
         ...store, getIdentity: () => ({ openid: viewer, role: viewer === 'author-b' ? 'B' : 'A' }),
-        getMomentDetail: undefined,
         getMoment: async id => {
           await mock.beforeGetMoment?.()
           return { ...rows.moments[id], id, content: '', authorRole: 'A', images: [] }
         },
         getMomentLikes: async () => ({ count: 0 }),
         ...overrides.store,
+      },
+      './detail-store': {
+        ...detailStore, getMomentDetail: undefined, ...overrides.store,
         getMomentNeighbors: async id => id === 'first'
           ? { nextId: 'second', index: 1, total: 2 }
           : { prevId: 'first', index: 2, total: 2 },

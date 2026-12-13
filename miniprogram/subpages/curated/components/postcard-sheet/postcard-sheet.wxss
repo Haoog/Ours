@@ -118,6 +118,8 @@ button.postcard-layout.is-selected {
   color: var(--c-accent-deep);
 }
 .postcard-layout::after, .postcard__action::after, .postcard__retry::after { border: 0; }
+.postcard-warning { text-align: center; color: var(--c-accent-deep); font-size: 24rpx; line-height: 1.6; margin-bottom: 12rpx; }
+.postcard-warning .postcard__actions { margin-top: 10rpx; justify-content: center; flex-wrap: wrap; }
 button.postcard__retry {
   width: auto !important;
   min-height: 44px;

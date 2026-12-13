@@ -306,7 +306,7 @@ test('白天手选保留自动模式，夜间手选日间主题当场关闭自�
   assert.equal(mountThemeClock('2026-12-11T23:00:00+08:00', 'mint').theme.getThemeId(), 'mint')
 })
 
-test('首页天光按四段切换，暗房使用更柔和的暖灯且背景层不接收触摸', () => {
+test('首页天光按四段切换，自动和手动暗房使用同一暖灯且背景层不接收触摸', () => {
   const { theme } = mountThemeClock('2026-12-11T10:00:00+08:00', 'lavender', true)
   const at = time => theme.getDaylightGlow(Date.parse(`2026-12-11T${time}:00+08:00`))
   const periods = [['06:00', '10:59'], ['11:00', '16:59'], ['17:00', '19:59'], ['20:00', '20:59']]
@@ -317,12 +317,13 @@ test('首页天光按四段切换，暗房使用更柔和的暖灯且背景层�
     return glow
   })
   assert.equal(new Set(glows).size, 4)
-  assert.match(at('21:00'), /rgba\(244, 179, 116, 0\.03\)/)
-  assert.equal(at('05:59'), at('21:00'))
+  const warmGlow = 'radial-gradient(ellipse at 76% 24%, rgba(244, 179, 116, 0.055), transparent 70%)'
+  assert.equal(at('21:00'), warmGlow)
+  assert.equal(at('05:59'), warmGlow)
   theme.setAutoDarkroomEnabled(false)
   assert.equal(at('05:59'), glows[3])
   theme.setTheme('darkroom')
-  assert.match(at('11:00'), /rgba\(244, 179, 116, 0\.03\)/)
+  assert.equal(at('11:00'), warmGlow)
   const markup = readFileSync(path.join(root, 'pages/home/home.wxml'), 'utf8')
   const css = readFileSync(path.join(root, 'pages/home/home.wxss'), 'utf8')
   assert.equal(markup.match(/<view class="home-masthead__glow"/g)?.length, 1)
@@ -786,7 +787,7 @@ test('底栏重选、单击、长按、草稿归属、日期交接和离页收�
   const page = { route: 'pages/home/home' }
   const urls = [], scrolls = []
   let retaps = 0, taps = 0, width = 320, owned = false, current = true, canceled = 0
-  let extra, handedOff
+  let extra, handedOff, pendingResult = false
   const bar = component('custom-tab-bar/index', {
     getCurrentPages: () => [page],
     wx: {
@@ -802,8 +803,8 @@ test('底栏重选、单击、长按、草稿归属、日期交接和离页收�
     },
     '../services/date': { todayKey: () => '2026-12-11' },
     '../services/compose-draft': {
-      readHomeComposeDraft: () => ({ owned, draft: { requestId: 'primary', content: 'private-text' } }),
-      listAdditionalComposeDrafts: () => extra ? [{ draftId: extra }] : [],
+      readHomeComposeDraft: () => ({ owned, draft: { requestId: 'primary', pendingResult, content: 'private-text' } }),
+      listAdditionalComposeDrafts: () => extra ? [{ draftId: extra, draft: { requestId: 'secondary', pendingResult, content: 'private-text' } }] : [],
     },
     '../services/moments-list-state': { prepareAnniversaryDateDraft(draft) {
       handedOff = draft
@@ -844,16 +845,19 @@ test('底栏重选、单击、长按、草稿归属、日期交接和离页收�
   checkUrl('?newDraft=1')
   for (owned of [true, false]) {
     extra = 'second'
-    bar.onComposeLongPress()
-    assert.equal(bar.data.hasDraft, true)
-    assert.ok(!JSON.stringify(bar.data).includes('private-text'))
-    choose('resume')
-    checkUrl(owned ? '' : '?draftId=second')
+    for (pendingResult of [false, true]) {
+      bar.onComposeLongPress()
+      assert.equal(bar.data.hasDraft, true)
+      assert.ok(!JSON.stringify(bar.data).includes('private-text'))
+      choose('resume')
+      const key = pendingResult ? 'confirmRequest' : 'draftRequest'
+      checkUrl(owned ? `?${key}=primary` : `?draftId=second&${key}=secondary`)
+    }
   }
   bar.onComposeLongPress()
   bar.chooseDate({ detail: { value: '2026-05-20' } })
   assert.equal(handedOff.date, '2026-05-20')
-  checkUrl('?anniversaryDateDraft=42').fail()
+  checkUrl('?anniversaryDateDraft=42&fromTab=home').fail()
   assert.equal(canceled, 1)
   bar.onComposeLongPress()
   bar.config.pageLifetimes.hide.call(bar)
@@ -873,7 +877,16 @@ test('底栏重选、单击、长按、草稿归属、日期交接和离页收�
 test('抽屉只在显式开启后允许拉手下拉，回弹、甩动和中断不额外释放底栏', () => {
   const hidden = [], events = []
   const owner = { getTabBar: () => ({ setHidden: value => hidden.push(value) }) }
-  const sheet = component('components/bottom-sheet/bottom-sheet', { getCurrentPages: () => [owner] })
+  const resets = new Set()
+  const sheet = component('components/bottom-sheet/bottom-sheet', {
+    getCurrentPages: () => [owner],
+    setTimeout(callback, delay) {
+      assert.equal(delay, 220)
+      resets.add(callback)
+      return callback
+    },
+    clearTimeout(callback) { resets.delete(callback) },
+  })
   sheet.triggerEvent = event => events.push(event)
   assert.equal(sheet.data.draggable, false)
   sheet.data.visible = true
@@ -882,10 +895,17 @@ test('抽屉只在显式开启后允许拉手下拉，回弹、甩动和中断�
     const point = { clientX: x, clientY: y, identifier: 1 }
     return { touches: end ? [] : [point], changedTouches: [point], timeStamp: ms }
   }
-  const drag = (y, ms, x = 0) => {
+  const drag = (y, ms, x = 0, closes = false) => {
     sheet.onGripStart(touch(0, 0))
     sheet.onGripMove(touch(y, ms, x))
     sheet.onGripEnd(touch(y, ms, x, true))
+    assert.equal(resets.size, closes ? 1 : 0)
+    if (closes) {
+      assert.equal(sheet.data.dragY, y)
+      const [reset] = resets
+      reset() // Parent kept the sheet visible after close.
+      assert.equal(resets.size, 0)
+    }
     assert.equal(sheet.data.dragY, 0)
   }
   drag(80, 100)
@@ -894,8 +914,8 @@ test('抽屉只在显式开启后允许拉手下拉，回弹、甩动和中断�
   drag(80, 100, 110)
   drag(-80, 100)
   assert.deepEqual(events, [])
-  drag(65, 500)
-  drag(32, 40)
+  drag(65, 500, 0, true)
+  drag(32, 40, 0, true)
   assert.deepEqual(events, ['close', 'close'])
   assert.deepEqual(hidden, [true])
   sheet.onGripStart(touch(0, 0))

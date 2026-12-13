@@ -3,27 +3,30 @@
 import { cancelCuratedSheet, onCuratedSheetReady, openCuratedSheet } from '../../utils/curated-sheet'
 import {
   getMoment,
-  getMomentDetail,
   peekCachedUrl as peekStoreCachedUrl,
-  type MomentDetailSnapshot,
   getCouple,
+  isCoupleCoverSupported,
   getIdentity,
   getAnniversaryScope,
-  deleteMoment,
   resolveCloudUrl,
+  listMomentsPage,
+  type MomentsCursor,
+  getMomentLikes,
+  setMomentLike,
+} from '../../services/store'
+import {
+  getMomentDetail,
+  type MomentDetailSnapshot,
+  deleteMoment,
   listCommentsPage,
   listLatestComments,
   getCommentDeleteStatus,
-  listMomentsPage,
   commentDraftKey,
   type CommentCursor,
-  type MomentsCursor,
   addComment,
   deleteComment,
-  getMomentLikes,
-  setMomentLike,
   getMomentNeighbors,
-} from '../../services/store'
+} from './detail-store'
 import { Moment, MomentFilters, MomentLocation, MomentNeighbors, MomentTag, type MomentVoice } from '../../services/types'
 import { ensureCloudReadyState } from '../../services/page-boot'
 import { captureCoupleWriteSession } from '../../services/session'
@@ -98,6 +101,7 @@ interface MediaSource extends ImageView {
   fileID: string
   resolving?: boolean
   photoRatio?: number
+  thumbnail?: string
   failedImageSrc?: string
   previewSrc?: string
   cachedPreviewSrc?: string
@@ -574,6 +578,7 @@ Page({
     loadedImgs: {} as Record<string, boolean>,
     item: null as DetailVO | null,
     albumOriginalPhotoPosition: 0,
+    canSetCover: false,
     galleryIndex: 0, filmInitialIndex: 0,
     mutualLikeGlow: false,
     polaroidDeveloping: false,
@@ -588,8 +593,8 @@ Page({
     moreOpen: false,
     moreScrollTarget: '' as '' | 'detail-same-day' | 'detail-place-memories',
     postcardOpen: false,
-    postcardImageUrl: '',
-    filmPhotos: [] as { fileID: string; url: string }[],
+    postcardImageUrl: '', postcardExpectPhoto: false,
+    filmPhotos: [] as { fileID: string; url: string; thumbnail?: string }[],
     commentStampOpen: false,
     commentStampOptions: Object.entries(commentStamps).map(([id, stamp]) => ({ id, ...stamp })),
     hasNeighborContext: false,
@@ -670,6 +675,7 @@ Page({
 
   audioCtx: null as WechatMiniprogram.InnerAudioContext | null,
   playingVideoKey: 0,
+  capsuleRefreshTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   capsuleTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   capsuleBurstTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   mutualLikeTimer: undefined as ReturnType<typeof setTimeout> | undefined,
@@ -701,7 +707,8 @@ Page({
   moreScrollRevision: 0,
   copyTextRevision: 0,
   placeRevision: 0,
-  childNavigation: null as { loadRevision: number } | null,
+  childNavigation: null as { loadRevision: number; timer?: ReturnType<typeof setTimeout> } | null,
+  coverMomentDate: '', coverUnlockDate: '',
   visitSession: undefined as ReturnType<typeof captureCoupleWriteSession> | undefined,
   cancelVisitHandoff: undefined as (() => void) | undefined,
   sameDayCompose: null as {
@@ -928,6 +935,7 @@ Page({
       return
     }
     if (returning) {
+      this.clearChildNavigation()
       sameDayCompose?.cancel()
       this.sameDayCompose = null
       this.cancelVisitHandoff?.()
@@ -952,7 +960,7 @@ Page({
           this.commentState = null
           if (this.curatedBookListener) this.clearCuratedBook()
           cancelCuratedSheet(this)
-          this.setData({ postcardOpen: false, postcardImageUrl: '', filmPhotos: [], commentStampOpen: false })
+          this.setData({ postcardOpen: false, postcardImageUrl: '', postcardExpectPhoto: false, filmPhotos: [], commentStampOpen: false })
           this.bootState = 'pending'
           this.resetPlaceMemories()
           this.updateSameDayMemories(null, false)
@@ -994,6 +1002,12 @@ Page({
     return this.loadPage()
   },
 
+  onEntryNavigationFailed() {
+    if (this.bootState === 'unloaded' || this.bootState === 'ready') return
+    this.bootState = 'pending'
+    this.showLoadError('暂时连不上，请稍后重试')
+  },
+
   async loadPage(preserveMediaOnReturn = false): Promise<void> {
     if (!this.momentId) return
     if (this.bootState === 'ready') return this.loadAll(this.momentId, preserveMediaOnReturn)
@@ -1001,7 +1015,7 @@ Page({
 
     this.bootState = 'starting'
     this.setData({ loading: true })
-    const state = await ensureCloudReadyState().catch(() => 'offline')
+    const state = await ensureCloudReadyState(() => this.bootState === 'starting').catch(() => 'offline')
     if (this.bootState !== 'starting') return
     if (state === 'redirecting') {
       this.cancelHomePhoto()
@@ -1114,7 +1128,8 @@ Page({
 
   async loadAll(id: string, preserveMediaOnReturn = false, selectedMoment?: Moment | null,
     selectedNeighbors?: Awaited<ReturnType<typeof getMomentNeighbors>> | null, afterEdit = false,
-    selectedDetail?: MomentDetailSnapshot): Promise<void> {
+    selectedDetail?: MomentDetailSnapshot, fresh = false): Promise<void> {
+    this.clearCapsuleRefresh()
     this.moreScrollRevision++
     this.commentDeleteConfirmation = null
     this.commentActions = null
@@ -1244,7 +1259,7 @@ Page({
         navTotal: keepMonthPosition ? navTotal : 0, outsideTag: false,
       } : {}),
       ...(switching ? {
-        postcardOpen: false, postcardImageUrl: '', filmPhotos: [],
+        postcardOpen: false, postcardImageUrl: '', postcardExpectPhoto: false, filmPhotos: [],
         found: false, item: null, canEdit: false, canInteract: false, loadedImgs: {}, mediaError: '', mediaRetryKey: '',
         commentReadingReturn: null, commentResponseLink: null, commentResponseLinkVisible: false,
       } : {}),
@@ -1252,7 +1267,7 @@ Page({
     })
     let detailReadComplete = false
     try {
-      const readMoment = () => this.data.recapMediaScope ? getMoment(id, { fresh: true })
+      const readMoment = () => fresh || this.data.recapMediaScope ? getMoment(id, { fresh: true })
         : keepOnReadFailure ? this.readSharedMoment('detail', commentState.draftKey, options => getMoment(id, options))
           : getMoment(id)
       const includeNeighbors = !this.dayMemoryEvent && !this.data.sameDayRelated && !this.curatedBook && !this.fromCurated
@@ -1265,7 +1280,7 @@ Page({
         const read = (options?: { fresh?: boolean }) => getMomentDetail(id, {
           ...options, filters, includeNeighbors,
         })
-        detail = this.data.recapMediaScope || afterEdit ? await read({ fresh: true })
+        detail = fresh || this.data.recapMediaScope || afterEdit ? await read({ fresh: true })
           : keepOnReadFailure ? await this.readSharedMoment('detail', commentState.draftKey, read) : await read()
         if (revision !== this.loadRevision) return
         if (!this.isActiveCommentState(commentState)) {
@@ -1358,6 +1373,8 @@ Page({
         fileID, src: detail?.signedMediaUrls?.[fileID] || peekStoreCachedUrl?.(fileID) || '',
         key: ++this.mediaKey, failed: false,
       })
+      this.coverMomentDate = momentDate
+      this.coverUnlockDate = m.unlockDate || ''
       const capsuleLocked = m.capsuleLocked === true
       const capsuleUnlocked = !capsuleLocked && m.capsuleUnlocked === true
       const hideMedia = isSystem || capsuleLocked
@@ -1416,6 +1433,9 @@ Page({
         }
       }
       const media = reuseMedia ? previousMedia : freshMedia
+      for (const image of media.images) {
+        image.thumbnail = m.imagePreviews?.find(row => row.image === image.fileID)?.fileID
+      }
       for (const image of media.images) {
         if (!image.fileID.startsWith('cloud://') || image.failed || image.failedPreviewSrc ||
             image.src === image.failedImageSrc || (!image.previewSrc && !this.data.loadedImgs[image.key])) continue
@@ -1573,6 +1593,9 @@ Page({
         this.tryOpenHomePhoto()
       })
 
+      if (capsuleLocked && !this.refreshOnShow && hideRevision === this.hideRevision) {
+        this.scheduleCapsuleRefresh(m, revision)
+      }
       if (this.data.placeMemories.expanded && this.data.placeMemories.status === 'idle') {
         void this.loadPlaceMemories()
       }
@@ -2110,7 +2133,7 @@ Page({
 
   canChangeGalleryPage(index: number, momentRevision: number) {
     const { item, galleryIndex, neighborMomentRevision, loading } = this.data
-    return !loading && !this.neighborNavigation && momentRevision === neighborMomentRevision &&
+    return !loading && !this.neighborNavigation && !this.childNavigation && momentRevision === neighborMomentRevision &&
       Number.isInteger(index) && index >= 0 && index < (item?.photoCount ?? 0) && index !== galleryIndex
   },
 
@@ -2873,7 +2896,37 @@ Page({
     if (this.data.capsuleOpening || this.data.capsuleBurst) this.setData({ capsuleOpening: false, capsuleBurst: false })
   },
 
+  clearCapsuleRefresh() {
+    if (this.capsuleRefreshTimer !== undefined) clearTimeout(this.capsuleRefreshTimer)
+    this.capsuleRefreshTimer = undefined
+  },
+
+  scheduleCapsuleRefresh(moment: Moment, revision: number) {
+    const day = 86400000
+    const date = moment.unlockDate
+    const due = date && /^\d{4}-\d{2}-\d{2}$/.test(date)
+      ? Date.parse(date + 'T00:00:00+08:00')
+      : (Math.floor((Date.now() + BEIJING_OFFSET_MS) / day) + (moment.capsuleDaysLeft || 1)) * day - BEIJING_OFFSET_MS
+    if (!Number.isFinite(due) || due <= Date.now()) return
+    const arm = () => {
+      // Long waits exceed the signed 32-bit timeout limit. Only the server may unlock.
+      const timer = setTimeout(() => {
+        if (this.capsuleRefreshTimer !== timer) return
+        this.capsuleRefreshTimer = undefined
+        if (this.bootState !== 'ready' || this.refreshOnShow || this.loadRevision !== revision ||
+            this.momentId !== moment.id || !this.data.item?.capsuleLocked || this.data.item.id !== moment.id ||
+            !this.commentState || !this.isActiveCommentState(this.commentState)) return
+        if (Date.now() < due) return arm()
+        void this.loadAll(moment.id, true, undefined, undefined, false, undefined, true)
+      }, Math.min(2_000_000_000, Math.max(1, due - Date.now())))
+      this.capsuleRefreshTimer = timer
+      ;(timer as unknown as { unref?: () => void }).unref?.()
+    }
+    arm()
+  },
+
   onUnload() {
+    this.clearCapsuleRefresh()
     cancelCuratedSheet(this)
     this.clearCapsuleBurst()
     this.clearMutualLikeGlow()
@@ -2886,7 +2939,7 @@ Page({
     this.searchMatchScroll = null
     this.cancelHomePhoto()
     this.imagePreview = null
-    this.childNavigation = null
+    this.clearChildNavigation()
     this.visitSession = undefined
     this.sameDayCompose?.cancel()
     this.sameDayCompose = null
@@ -2932,6 +2985,7 @@ Page({
   },
 
   onHide() {
+    this.clearCapsuleRefresh()
     cancelCuratedSheet(this, true)
     this.clearCapsuleBurst()
     this.clearMutualLikeGlow()
@@ -2950,7 +3004,7 @@ Page({
     if (this.data.searchMatchIndex >= 0) this.setData({ searchMatchIndex: -1 })
     this.cancelHomePhoto()
     this.imagePreview = null
-    this.childNavigation = null
+    this.clearChildNavigation()
     this.hideRevision++
     this.cancelSavePhotoLoading()
     this.refreshOnShow = true
@@ -3431,20 +3485,40 @@ Page({
     await this.loadAll(id, false, moment)
   },
 
+  clearChildNavigation() {
+    if (this.childNavigation?.timer !== undefined) clearTimeout(this.childNavigation.timer)
+    this.childNavigation = null
+  },
+
   navigateToChild(options: Pick<WechatMiniprogram.NavigateToOption, 'url' | 'events' | 'success'>, scope: CommentState | null, failureTitle: string,
     onFailure?: () => void) {
     const loadRevision = this.loadRevision
     if (this.childNavigation?.loadRevision === loadRevision) return
 
-    // 打开成功后等 onHide 解锁，避免转场期间再打开一个页面。
-    const navigation = { loadRevision }
+    // 打开成功后等 onHide 解锁，避免转场期间再打开一个页面；补齐兜底超时防止异常缺失回调锁死页面。
+    const navigation: { loadRevision: number; timer?: ReturnType<typeof setTimeout> } = { loadRevision }
     this.childNavigation = navigation
     this.cancelHomePhoto()
     let settled = false
+    const clearTimer = () => {
+      if (navigation.timer !== undefined) {
+        clearTimeout(navigation.timer)
+        navigation.timer = undefined
+      }
+    }
     const settle = (opened: boolean) => {
       if (settled) return false
       settled = true
-      if (opened) return true
+      if (opened) {
+        clearTimer()
+        const unlockTimer = setTimeout(() => {
+          if (this.childNavigation === navigation) this.clearChildNavigation()
+        }, 5000)
+        ;(unlockTimer as unknown as { unref?: () => void })?.unref?.()
+        navigation.timer = unlockTimer
+        return true
+      }
+      clearTimer()
       onFailure?.()
       if (this.childNavigation !== navigation) return false
       this.childNavigation = null
@@ -3453,6 +3527,11 @@ Page({
       }
       return false
     }
+    const fallbackTimer = setTimeout(() => {
+      if (this.childNavigation === navigation) settle(false)
+    }, 8000)
+    ;(fallbackTimer as unknown as { unref?: () => void })?.unref?.()
+    navigation.timer = fallbackTimer
     try {
       wx.navigateTo({
         ...options,
@@ -3501,7 +3580,51 @@ Page({
     if (this.data.loading || this.refreshOnShow || this.neighborNavigation) return
     if (!this.data.moreOpen) lightHaptic()
     this.moreScrollRevision++
-    this.setData({ moreOpen: !this.data.moreOpen, moreScrollTarget: '' })
+    this.setData({ moreOpen: !this.data.moreOpen, moreScrollTarget: '', canSetCover: !!this.coverChoice() })
+  },
+
+  coverChoice() {
+    const item = this.visibleMoment()
+    const session = this.visitSession?.getCurrent()
+    const couple = session?.couple
+    if (!isCoupleCoverSupported?.() || !couple?.memberA?.openid || !couple.memberB?.openid ||
+        couple.memberA.openid === couple.memberB.openid || session?.coupleId !== couple.id ||
+        (session.role === 'A' ? couple.memberA : couple.memberB).openid !== session.openid ||
+        !item || !/^[\w-]{1,128}$/.test(item.id) || !this.coverMomentDate || item.isSystem || item.capsuleLocked ||
+        this.data.capsuleCover || !this.data.canInteract || this.data.loadError || this.data.momentDeletionStatus === 'pending' ||
+        (this.coverUnlockDate && this.coverUnlockDate > dateKeyFromTs(Date.now()))) return
+    const media = this.currentMedia()
+    const photo = media && this.gallerySources(media)[this.data.galleryIndex]
+    const id = photo?.fileID
+    const root = 'moments/' + couple.id + '/'
+    const path = id?.replace(/^cloud:\/\/[\w.-]+\//, '')
+    if (!media || !photo || photo.failed || !id || id.length > 2048 || !path || path === id || !path.startsWith(root) ||
+        /[\s\\?#]|\.(mp4|mov|m4v|webm|avi|mkv|3gp|mp3|m4a|aac|wav)$/i.test(path) ||
+        /^(?:videos|voices|previews|picks)\//i.test(path.slice(root.length)) || id === media.video.fileID ||
+        media.livePhotos.some(live => live.video === id || (live.cover === photo &&
+          !live.video?.startsWith(id.slice(0, id.indexOf('/', 8) + 1) + root)))) return
+    try {
+      if (path.split('/').map(decodeURIComponent).some(part => !part || part === '.' || part === '..' || /[/\\%\u0000-\u001f]/.test(part))) return
+    } catch { return }
+    return { mode: 'pick-moment', momentId: item.id, imageFileID: id, previewUrl: imagePreviewUrl(photo),
+      date: this.coverMomentDate === UNKNOWN_MOMENT_DATE ? '' : this.coverMomentDate,
+      excerpt: Array.from(item.content || '').slice(0, 28).join('') }
+  },
+
+  onSetCoupleCover(e: WechatMiniprogram.BaseEvent) {
+    const item = this.moreActionMoment(e)
+    const scope = this.commentState
+    const visit = this.visitSession
+    const pick = this.coverChoice()
+    if (!item || !pick || !scope || !this.isActiveCommentState(scope) || this.childNavigation ||
+        this.returningToMemoryList || this.data.galleryIndex !== e.currentTarget.dataset.galleryIndex) return
+    const snapshot = { ...pick }
+    this.setData({ moreOpen: false, moreScrollTarget: '' })
+    this.navigateToChild({ url: '/subpages/cover/cover', success: ({ eventChannel }) => {
+      if (visit && this.visitSession === visit && visit.getCurrent() && this.bootState !== 'unloaded') {
+        eventChannel.emit('pickMoment', snapshot)
+      }
+    } }, scope, '暂时打不开扉页，请重试')
   },
 
   moreActionMoment(e: WechatMiniprogram.BaseEvent) {
@@ -3646,7 +3769,43 @@ Page({
     lightHaptic()
     this.previewDeletionRevision = momentDeletionRevision
     this.setData({ moreOpen: false, moreScrollTarget: '', postcardOpen: true, postcardImageUrl: cover?.fileID ?? '',
+      postcardExpectPhoto: item.photoCount > 0 || covers.some(source => !!source.fileID),
       sheetAttempt: openCuratedSheet(this, () => this.onClosePostcard()) })
+  },
+
+  postcardRetry: 0,
+  async onRetryPostcardPhoto() {
+    const media = this.mediaForManualRetry()
+    const item = this.visibleMoment()
+    const { sheetAttempt, galleryIndex, neighborMomentRevision } = this.data
+    if (!media || !item || item.capsuleLocked || item.isSystem || this.data.capsuleCover ||
+        !this.data.postcardOpen || this.data.postcardImageUrl || !this.data.postcardExpectPhoto) return
+    const revision = media.revision
+    const id = item.id
+    const hide = this.hideRevision
+    const sheet = this.selectComponent('#detail-postcard')
+    if (!sheet || sheet.data.textOnly) return
+    const attempt = ++this.postcardRetry
+    const current = () => attempt === this.postcardRetry && this.data.postcardOpen && !this.data.postcardImageUrl &&
+      this.data.sheetAttempt === sheetAttempt && this.data.neighborMomentRevision === neighborMomentRevision &&
+      this.hideRevision === hide && this.visibleMoment()?.id === id && !this.data.item?.capsuleLocked &&
+      !this.data.capsuleCover && this.mediaForManualRetry() === media && media.revision === revision &&
+      this.selectComponent('#detail-postcard') === sheet && !sheet.data.textOnly
+    const covers = [...this.gallerySources(media), media.videoCover]
+    const selected = covers[galleryIndex]
+    const ordered = selected ? [selected, ...covers.filter(source => source !== selected)] : covers
+    // Share the detail signing cache, without remounting gallery tiles under the sheet.
+    const versions = covers.map(source => source.key)
+    const ids = [...new Set(ordered.map(source => source.fileID).filter(Boolean))]
+    if (!ids.length) return
+    const urls = await resolveCloudUrls(ids).catch((): Record<string, string> => ({}))
+    if (!current() || this.data.galleryIndex !== galleryIndex) return
+    const latest = [...this.gallerySources(media), media.videoCover]
+    if (latest.length !== covers.length || latest.some((source, i) => source !== covers[i] || source.key !== versions[i])) return
+    const source = ordered.find(photo => photo.fileID && urls[photo.fileID] &&
+      urls[photo.fileID] !== photo.failedImageSrc && urls[photo.fileID] !== photo.failedPreviewSrc)
+    // 手动重试时从空值切回原始地址会触发组件重载，云文件还可走下载兜底。画廊仍保留失败状态。
+    this.setData({ postcardImageUrl: source?.fileID ?? ids[0] })
   },
 
   onOpenFilmStrip(e: WechatMiniprogram.BaseEvent) {
@@ -3661,7 +3820,8 @@ Page({
     const filmInitialIndex = sources.slice(0, this.data.galleryIndex).filter(photo => photo.fileID).length
     const filmPhotos = sources
       .filter(photo => photo.fileID)
-      .map(photo => ({ fileID: photo.fileID, url: imagePreviewUrl(photo) || photo.fileID }))
+      .map(photo => ({ fileID: photo.fileID, url: imagePreviewUrl(photo) || photo.fileID,
+        ...(photo.thumbnail ? { thumbnail: photo.thumbnail } : {}) }))
     if (filmPhotos.length < 2) return
     lightHaptic()
     this.previewDeletionRevision = momentDeletionRevision
@@ -3685,7 +3845,7 @@ Page({
   onClosePostcard() {
     cancelCuratedSheet(this)
     this.onPostcardPreviewCancel()
-    this.setData({ postcardOpen: false, postcardImageUrl: '' })
+    this.setData({ postcardOpen: false, postcardImageUrl: '', postcardExpectPhoto: false })
   },
 
   onTapEdit(e: WechatMiniprogram.BaseEvent) {

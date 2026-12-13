@@ -17,9 +17,13 @@ function draftRoute() {
   try {
     const { readHomeComposeDraft, listAdditionalComposeDrafts } = require('../services/compose-draft') as typeof import('../services/compose-draft')
     const { draft, owned } = readHomeComposeDraft()
-    if (owned && draft?.requestId) return ''
-    const extra = listAdditionalComposeDrafts(true)[0]
-    if (extra) return '?draftId=' + encodeURIComponent(extra.draftId)
+    const primary = owned && draft?.requestId ? draft : undefined
+    const extra = primary ? undefined : listAdditionalComposeDrafts(true)[0]
+    const entry = primary ?? extra?.draft
+    if (!entry?.requestId) return undefined
+    const key = entry.pendingResult ? 'confirmRequest' : 'draftRequest'
+    const prefix = extra ? '?draftId=' + encodeURIComponent(extra.draftId) + '&' : '?'
+    return prefix + key + '=' + encodeURIComponent(entry.requestId)
   } catch { /* 存储不可用仍可新记 */ }
   return undefined
 }
@@ -139,8 +143,12 @@ Component({
       this.closeMenu()
       if (!menu?.isCurrent() || !date || date < firstDay || date > today) return
       const { prepareAnniversaryDateDraft } = require('../services/moments-list-state') as typeof import('../services/moments-list-state')
+      const route = getCurrentPages().slice(-1)[0]?.route
+      const tab = tabs.find(item => item.route === route)
+      if (!tab) return
+      const fromTab = tab.route.split('/')[1]
       const handoff = prepareAnniversaryDateDraft({ date, isCurrent: menu.isCurrent })
-      this.openCompose('?anniversaryDateDraft=' + handoff.token, handoff.cancel)
+      this.openCompose('?anniversaryDateDraft=' + handoff.token + '&fromTab=' + fromTab, handoff.cancel)
     },
     openCompose(query: string, cancel?: () => void) {
       const session = getSession?.()

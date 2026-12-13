@@ -9,7 +9,9 @@ import { getThemeStyle, syncTheme } from '../../services/theme'
 import { msUntilNextBusinessDay, todayKey } from '../../services/date'
 import { lightHaptic } from '../../utils/haptics'
 
-type SubmissionError = { field: 'code' | 'date' | 'nickname' | 'submit'; message: string; uncertain?: true }
+type SubmissionError =
+  | { field: 'code' | 'date' | 'nickname'; message: string; uncertain?: never }
+  | { field: 'submit'; message: string; uncertain?: true }
 type ActivationCheck = 'unconfirmed' | 'available' | 'finished'
 
 function isMissingAvatar(error: unknown): boolean {

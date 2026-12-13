@@ -1,5 +1,8 @@
-<view class="jacket {{fill ? 'jacket--fill' : ''}} {{fill && photo && cover.src && !photoFailed ? 'jacket--filled-photo' : ''}} {{lead ? 'jacket--lead' : ''}} {{compact ? 'jacket--compact' : ''}} {{photo && ((cover.src && !photoFailed) || (cover === null && (lead || compact))) ? 'jacket--photo' : 'jacket--paper'}} {{cover && (!photo || !cover.src || photoFailed) && (hideExcerpt || !cover.excerpt) ? (compact && hideExcerpt ? 'jacket--placeholder' : 'jacket--empty') : ''}}">
-  <thumbnail-image wx:if="{{photo && cover.src && !photoFailed}}" class="jacket__image" src="{{cover.src}}" original="{{cover.original}}"
-    stored="{{cover.stored}}" max-edge="{{lead ? 800 : (compact ? 220 : 400)}}" data-src="{{cover.src}}" binderror="onImageError" />
+<view class="jacket {{fill ? 'jacket--fill' : ''}} {{fill && photo && cover.src && !photoFailed ? 'jacket--filled-photo' : ''}} {{lead ? 'jacket--lead' : ''}} {{compact ? 'jacket--compact' : ''}} {{photo && ((cover.src && !photoFailed) || ((hideExcerpt || cover === null) && (lead || compact))) ? 'jacket--photo' : 'jacket--paper'}} {{photo && hideExcerpt && (lead || compact) && photoFailed ? 'jacket--placeholder' : ''}}">
+  <thumbnail-image wx:if="{{photo && cover.src && !photoFailed}}" wx:for="{{[imageAttempt]}}" wx:key="*this" class="jacket__image" src="{{cover.src}}" original="{{cover.original}}"
+    stored="{{cover.stored}}" max-edge="{{lead ? 800 : (compact ? 220 : 400)}}" data-src="{{cover.src}}" data-attempt="{{item}}" binderror="onImageError" />
+  <view wx:if="{{photo && hideExcerpt && (lead || compact) && photoFailed}}" class="jacket__mark" aria-hidden="true">
+    <ui-icon name="{{fill ? 'pin' : (lead ? 'book-open' : 'book')}}" size="{{lead ? 52 : 34}}" color="muted" />
+  </view>
   <text wx:if="{{!hideExcerpt && cover.excerpt && (lead || !photo || !cover.src || photoFailed)}}" class="jacket__excerpt">{{cover.excerpt}}</text>
 </view>

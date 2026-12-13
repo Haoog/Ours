@@ -148,7 +148,6 @@ button.lover-inspiration {
 button.lover-retry { background: var(--c-surface-soft); }
 
 .lover-menu, .lover-form { display: grid; gap: 10rpx; padding: 8rpx 0 16rpx; color: var(--c-text); }
-.lover-form-scroll { width: 100%; height: 56vh; }
 button.lover-sheet-button { width: 100%; }
 button.lover-sheet-button:not(.lover-primary), button.lover-form__pin { background: var(--c-surface-soft); }
 button.lover-delete { color: var(--c-accent-deep); }

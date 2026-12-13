@@ -73,8 +73,9 @@ function setup(rows, {
       },
     },
   }
-  const context = vm.createContext({
-    wx, App() {}, Page: definition => { page = definition }, console, clearTimeout,
+  let compDef
+  const compContext = vm.createContext({
+    wx, App() {}, Page: definition => { page = definition }, Component: definition => { compDef = definition }, console, clearTimeout,
     ...(now ? { Date: class extends Date {
       constructor(...args) { super(...(args.length ? args : [now()])) }
       static now() { return now() }
@@ -98,36 +99,91 @@ function setup(rows, {
     }
     const exports = {}
     modules.set(name, exports)
-    sources.get(name).runInContext(context)(id => load(path.posix.join(path.posix.dirname(name), id)), exports)
+    sources.get(name).runInContext(compContext)(id => load(path.posix.join(path.posix.dirname(name), id)), exports)
     return exports
   }
   load('pages/moments/moments')
+  const momentsPage = page
+  load('subpages/map/components/embedded-map/embedded-map')
+  const embeddedMap = {
+    properties: Object.fromEntries(Object.entries(compDef.properties).map(([k, v]) => [k, structuredClone(v.value)])),
+    data: structuredClone(compDef.data),
+    setData(patch, callback) {
+      for (const [key, value] of Object.entries(patch)) {
+        const row = /^mapPlaceChips\[(\d+)\]$/.exec(key)
+        if (row) this.data.mapPlaceChips[Number(row[1])] = value
+        else this.data[key] = value
+      }
+      callback?.()
+    },
+    triggerEvent(name, detail) {
+      const events = {
+        ready: 'onEmbeddedMapReady', read: 'onEmbeddedMapRead', placeselect: 'onEmbeddedMapPlaceSelect',
+        openfootprint: 'onEmbeddedMapOpenFootprint', openplace: 'onEmbeddedMapOpenPlace',
+        openstory: 'onEmbeddedMapOpenStory', recordvisit: 'onEmbeddedMapRecordVisit', compose: 'onTapCompose',
+      }
+      if (events[name] && typeof momentsPage[events[name]] === 'function') momentsPage[events[name]]({ detail })
+    },
+    ...compDef.methods,
+    _attached: false,
+    syncFromHost() {
+      const prev = { ...this.properties }
+      this.properties.active = momentsPage.data.bootState === 'ready' && momentsPage.data.viewMode === 'map'
+      this.properties.themeId = momentsPage.data.themeId
+      this.properties.deletedMoments = momentsPage.data.deletedMoments
+      this.properties.refreshToken = momentsPage.data.embeddedMapRefreshToken
+      this.properties.invalidateToken = momentsPage.data.embeddedMapInvalidateToken
+      this.properties.checkToken = momentsPage.data.embeddedMapCheckToken
+      this.properties.resetToken = momentsPage.data.embeddedMapResetToken
+      this.properties.hideToken = momentsPage.data.embeddedMapHideToken
+      this.properties.restorePlaceId = momentsPage.data.embeddedMapRestorePlaceId
+      this.properties.restoreToken = momentsPage.data.embeddedMapRestoreToken
+      this.properties.mountAttempt = momentsPage.data.embeddedMapAttempt
+      if (!this._attached && momentsPage.data.embeddedMapActivated) {
+        this._attached = true
+        compDef.lifetimes.attached.call(this)
+      } else if (this._attached) {
+        if (this.properties.mountAttempt !== prev.mountAttempt) compDef.observers.mountAttempt.call(this, this.properties.mountAttempt)
+        if (this.properties.active !== prev.active) compDef.observers.active.call(this, this.properties.active)
+        if (this.properties.resetToken !== prev.resetToken) compDef.observers.resetToken.call(this, this.properties.resetToken)
+        if (this.properties.invalidateToken !== prev.invalidateToken) compDef.observers.invalidateToken.call(this, this.properties.invalidateToken)
+        if (this.properties.checkToken !== prev.checkToken) compDef.observers.checkToken.call(this, this.properties.checkToken)
+        if (this.properties.refreshToken !== prev.refreshToken) compDef.observers.refreshToken.call(this, this.properties.refreshToken)
+        if (this.properties.hideToken !== prev.hideToken) compDef.observers.hideToken.call(this, this.properties.hideToken)
+        if (this.properties.restoreToken !== prev.restoreToken) compDef.observers.restoreToken.call(this, this.properties.restoreToken)
+      }
+    },
+  }
+  momentsPage.embeddedMap = embeddedMap
+  momentsPage.selectComponent = selector => selector === '#embedded-map' ? embeddedMap : null
   // Query fixtures start with the filter choices available.
-  page.data.timelineFiltersOpen = true
+  momentsPage.data.timelineFiltersOpen = true
   if (mergeReads) load('services/cloud-api').registerCloudReadScope(() => ({
     key: 'space:owner', coupleId: 'space', isCurrent: () => true,
   }))
-  page.setData = function (patch, callback) {
+  momentsPage.setData = function (patch, callback) {
     for (const [key, value] of Object.entries(patch)) {
       const row = /^rows\[(\d+)\](?:\.(?:(scene)\.)?(\w+))?$/.exec(key)
       if (row && row[3]) (row[2] ? this.data.rows[row[1]].scene : this.data.rows[row[1]])[row[3]] = value
       else if (row) this.data.rows[Number(row[1])] = value
       else if (key === 'albumWindow.top' || key === 'albumWindow.bottom') this.data.albumWindow[key.split('.')[1]] = value
-      else if (key.startsWith('feedAlbumPhotos[')) this.data.feedAlbumPhotos[Number(key.slice('feedAlbumPhotos['.length, -1))] = value
+      else if (key.startsWith('albumViewer.')) this.data.albumViewer[key.split('.')[1]] = value
       else if (key.startsWith('expandedTexts.')) this.data.expandedTexts[key.slice('expandedTexts.'.length)] = value
       else this.data[key] = value
     }
+    embeddedMap.syncFromHost()
     callback?.()
   }
-  page.setData({ bootState: 'ready' })
+  momentsPage.setData({ bootState: 'ready' })
   const listState = load('services/moments-list-state')
   const { feedCacheKey, prefetchMomentsFeed } = load('services/moments-feed-cache')
-  const { listMomentsPage, listMomentsRecent, listMapPlaces } = load('services/store')
+  const { listMomentsPage, listMomentsRecent } = load('services/store')
+  const { listMapPlaces } = load('subpages/map/map-store')
   return {
-    cloud, page, calls, listCalls, toasts, pulls: () => pulls, listState, listMomentsPage, listMomentsRecent, navigation,
+    cloud, page: momentsPage, calls, listCalls, toasts, pulls: () => pulls, listState, listMomentsPage, listMomentsRecent, navigation,
     cloudActions, scrolls, listMapPlaces, wx, session, navOptions,
     timeline: load('utils/moments-timeline'),
-    store: load('services/store'),
+    store: load('services/store'), detailStore: load('pages/moment-detail/detail-store'),
     setStartDate(startDate) { session.couple.startDate = startDate },
     openHome() {
       load('pages/home/home')
@@ -224,7 +280,7 @@ test('第201轮 B组：冻结旧云的列表、统计、那年今日、合辑、
   const rows = [makePost('a', { momentDate: date }), makePost('z', { momentDate: date, images: ['manual.jpg'] }),
     makePost('m', { ...checkinMarker, momentDate: date })]
   const old = previousCloud(rows)
-  const { store } = setup(rows, { transport: old.invoke })
+  const { store, detailStore, listMapPlaces } = setup(rows, { transport: old.invoke })
   const first = await store.listMomentsPage({ limit: 1, cursor: null })
   assert.deepEqual({ ids: Array.from(first.items, item => item.id), total: first.total, more: first.hasMore, cursor: { ...first.nextCursor } },
     { ids: ['z'], total: 2, more: true, cursor: { id: 'z', momentDate: date, createdAt: timestamp } })
@@ -243,10 +299,10 @@ test('第201轮 B组：冻结旧云的列表、统计、那年今日、合辑、
   const collections = await store.listMomentCollections()
   assert.equal(collections.tags[0].count, 2)
   assert.equal(collections.places[0].count, 2)
-  const map = await store.listMapPlaces({ deferCoverUrls: true })
+  const map = await listMapPlaces({ deferCoverUrls: true })
   assert.equal(map.places[0].momentCount, 2)
   assert.equal(map.places[0].latestMomentId, 'z')
-  const neighbor = await store.getMomentNeighbors('z')
+  const neighbor = await detailStore.getMomentNeighbors('z')
   assert.deepEqual({ next: neighbor.nextId, index: neighbor.index, total: neighbor.total }, { next: 'a', index: 1, total: 2 })
 })
 
@@ -870,7 +926,10 @@ function renderPhotoFilterTemplates() {
   const compiler = process.env.WXML_COMPILER || path.join(process.env.OURS_WECHAT_COMPILER_DIR ||
     (process.platform === 'darwin' && fs.existsSync(devTools)
       ? devTools : path.dirname(require.resolve(`miniprogram-compiler/bin/${platform}/${executable}`))), executable)
-  const templates = ['moments', 'moment-detail', 'home'].map(name => `pages/${name}/${name}.wxml`)
+  const templates = [
+    ...['moments', 'moment-detail', 'home'].map(name => `pages/${name}/${name}.wxml`),
+    'subpages/map/components/embedded-map/embedded-map.wxml',
+  ]
   const context = { window: {}, console }
   const output = execFileSync(compiler, ['-d', '-cc', '0', ...templates], { cwd: root, encoding: 'utf8' })
   vm.runInNewContext(output, context)
@@ -1708,7 +1767,7 @@ test('第452轮 空结果从原位放宽地点或标签并保留其余搜索条�
 })
 
 test('第453轮 地点当天可一步扩大到本月，保留视频与搜索词', async t => {
-  const [render] = renderPhotoFilterTemplates()
+  const [render, , , renderEmbedded] = renderPhotoFilterTemplates()
   const video = ['https://example.test/shore.mp4']
   const { page, calls, listCalls } = setup([
     makePost('today', { momentDate: '2024-10-12', content: '海边当天', videos: video }),
@@ -1725,7 +1784,7 @@ test('第453轮 地点当天可一步扩大到本月，保留视频与搜索词'
   await page.onShow()
   switchTimelineTab(render, page, 'map')
   await tick()
-  await tapRendered(page, control('onOpenMapPlace'))
+  await tapRendered(page.embeddedMap, findRenderedNode(renderEmbedded({ ...page.embeddedMap.properties, ...page.embeddedMap.data }), attr => attr.bindtap === 'onOpenMapPlace'))
   await tick()
   assert.equal(page.data.locationKey, '30.0000,121.0000')
   const dayPicker = findRenderedNode(render(page.data), attr => attr.bindchange === 'onPickTimelineDay')
@@ -2772,10 +2831,12 @@ for (const [label, filters, open] of [
       const scene = findRenderedNode(renderMoments(page.data), attr => attr.bindtap === 'onTapScene' && attr['data-id'] === '09')
       tapRendered(page, scene)
     }],
-  ['足迹直达', { locationKey: '30,121' }, page => {
-    page.mapSpaceId = 'space'
-    page.setData({ viewMode: 'map', selectedMapPlace: { id: '30,121', latestMomentId: '09' } })
-    page.onTapMapStory()
+  ['足迹直达', { locationKey: '30,121' }, async page => {
+    await page.onShow()
+    page.onSwitchView({ currentTarget: { dataset: { mode: 'map' } } })
+    await tick()
+    page.embeddedMap.setData({ selectedMapPlace: { id: '30,121', latestMomentId: '09' } })
+    page.embeddedMap.onTapMapStory()
   }],
   ['月回顾卡片', { year: 2024, month: 10 }, async page => {
     await page.onShow()
@@ -2935,7 +2996,7 @@ test('搜索叠加日期和标签后零结果，一次操作直接请求完整�
   assert.deepEqual(ids(page), ['02', '01'])
 })
 
-test('主时间线超过 120 条时，下拉失败后的重试恢复深锚点', async t => {
+test('主时间线超过 120 条时，下拉失败后的重试受 120 条深度上限约束并支持按需续页', async t => {
   const [render] = renderPhotoFilterTemplates()
   const rows = Array.from({ length: 200 }, (_, index) => makePost(String(index + 1).padStart(3, '0')))
   const error = '主时间线暂不可用'
@@ -2962,6 +3023,9 @@ test('主时间线超过 120 条时，下拉失败后的重试恢复深锚点', 
   await tapRendered(page, timelineControl(render, page, 'onRetry'))
   assert.equal(page.data.loadError, '')
   assert.equal(restored, anchor)
+  assert.equal(ids(page).length, 120)
+  assert.equal(page.data.hasMore, true)
+  while (ids(page).length < 180 && page.data.hasMore) await page.onReachBottom()
   assert.equal(ids(page)[155], anchor.candidates[0].id)
 })
 
@@ -3254,13 +3318,17 @@ for (const size of [20, 200, 500]) {
         let restored
         page.captureTimelineAnchor = async () => anchor
         page.restoreTimelineAnchor = async value => { restored = value; return true }
+        const beforeVersionChange = requests.length
         page.onHide()
         page.lastRefreshedAt = 0
         cloud.setTimelineVersion(1)
         await page.onShow()
         assert.equal(restored, anchor)
+        assert.equal(ids(page).length, 120, 'S1 深度版本变更重读严格不超过 120 条')
+        assert.ok(requests.length - beforeVersionChange <= 3, 'S1 重读请求次数不超过 3 页上限')
+        assert.equal(page.data.hasMore, true)
+        while (ids(page).length < 180 && page.data.hasMore) await page.onReachBottom()
         assert.equal(ids(page)[155], anchorId)
-        assert.ok(ids(page).length >= 175 && ids(page).length < size, '重读覆盖深锚点及之后一页')
         page.captureTimelineAnchor = async () => ({ scrollTop: 20, candidates: [{ id: ids(page)[0], top: 12 }] })
         page.onHide()
         page.lastRefreshedAt = 0
@@ -3875,7 +3943,7 @@ test('C5 从已筛选时间线打开主题和地点，合辑含纯文字且可�
 
 for (const [mode, handler] of [['map', 'onOpenMapPlace'], ['collections', 'onTapCollectionPlace']]) {
   test(`第161轮 详情返回后从${mode === 'map' ? '内嵌足迹' : '合辑标签'}重进同站，等待当前回执时不能打开移出的回忆`, async t => {
-    const [render] = renderPhotoFilterTemplates()
+    const [render, , , renderEmbedded] = renderPhotoFilterTemplates()
     const key = '30.0000,121.0000'
     const oldRead = Promise.withResolvers()
     const newRead = Promise.withResolvers()
@@ -3893,14 +3961,17 @@ for (const [mode, handler] of [['map', 'onOpenMapPlace'], ['collections', 'onTap
       },
     })
     const { page, cloud, listCalls, navOptions } = run
-    const control = name => timelineControl(render, page, name)
+    const control = name => mode === 'map' && name === handler
+      ? findRenderedNode(renderEmbedded({ ...page.embeddedMap.properties, ...page.embeddedMap.data }), attr => attr.bindtap === name)
+      : timelineControl(render, page, name)
+    const entryTarget = () => mode === 'map' ? page.embeddedMap : page
     const card = () => renderedTimelineCard(render(page.data), '01')
     const placeReads = () => listCalls.filter(call => call.locationKey === key && call.cursor === null).length
     const openStation = async () => {
       switchTimelineTab(render, page, mode)
       await tick()
       if (mode === 'collections') choosePlaceCollections(render, page)
-      tapRendered(page, control(handler))
+      tapRendered(entryTarget(), control(handler))
       await tick()
     }
 
@@ -3932,7 +4003,7 @@ for (const [mode, handler] of [['map', 'onOpenMapPlace'], ['collections', 'onTap
 
       holdNextRead = newRead
       const beforeTap = navOptions.length
-      tapRendered(page, entry)
+      tapRendered(entryTarget(), entry)
       await tick()
       assert.equal(page.data.locationKey, key)
       assert.equal(page.data.loading, true)
@@ -3971,30 +4042,31 @@ for (const [mode, handler] of [['map', 'onOpenMapPlace'], ['collections', 'onTap
 }
 
 test('第161轮 内嵌足迹切换同名地点后，旧「查看本站」点击不能打开新站的合辑', async t => {
-  const [render] = renderPhotoFilterTemplates()
+  const [render, , , renderEmbedded] = renderPhotoFilterTemplates()
   const first = '30.0000,121.0000'
   const second = '30.0001,121.0000'
   const rows = [makePost('01'), makePost('02', {
     location: { latitude: 30.0001, longitude: 121, name: 'Park', address: '合成另一站' },
   })]
   const { page, listCalls, navOptions } = setup(rows)
-  const control = name => timelineControl(render, page, name)
-  const chip = key => findRenderedNode(render(page.data), attr => attr.bindtap === 'onTapMapPlace' && attr['data-id'] === key)
+  const embedded = () => renderEmbedded({ ...page.embeddedMap.properties, ...page.embeddedMap.data })
+  const control = name => findRenderedNode(embedded(), attr => attr.bindtap === name)
+  const chip = key => findRenderedNode(embedded(), attr => attr.bindtap === 'onTapMapPlace' && attr['data-id'] === key)
   t.after(() => page.onHide())
 
   await page.onShow()
   switchTimelineTab(render, page, 'map')
   await tick()
-  tapRendered(page, chip(first))
+  tapRendered(page.embeddedMap, chip(first))
   const previous = control('onOpenMapPlace')
   assert.equal(control('onTapMapStory').attr['data-place-id'], first)
-  tapRendered(page, chip(second))
+  tapRendered(page.embeddedMap, chip(second))
   assert.equal(control('onTapMapStory').attr['data-place-id'], second)
-  assert.equal(page.data.selectedMapPlace.name, 'Park')
+  assert.equal(page.embeddedMap.data.selectedMapPlace.name, 'Park')
 
   const replay = async () => {
     const before = listCalls.length
-    tapRendered(page, previous)
+    tapRendered(page.embeddedMap, previous)
     await tick()
     const outcome = { view: page.data.viewMode, reads: listCalls.length - before, key: listCalls[before]?.locationKey ?? '' }
     if (page.data.viewMode !== 'map') {
@@ -4004,12 +4076,12 @@ test('第161轮 内嵌足迹切换同名地点后，旧「查看本站」点击�
     return outcome
   }
   const atSecond = await replay()
-  tapRendered(page, chip(first))
+  tapRendered(page.embeddedMap, chip(first))
   assert.equal(control('onTapMapStory').attr['data-place-id'], first)
   const backAtFirst = await replay()
-  tapRendered(page, chip(second))
+  tapRendered(page.embeddedMap, chip(second))
   const beforeCurrent = listCalls.length
-  tapRendered(page, control('onOpenMapPlace'))
+  tapRendered(page.embeddedMap, control('onOpenMapPlace'))
   await tick()
   assert.deepEqual(listCalls.slice(beforeCurrent).filter(call => call.cursor === null).map(call => call.locationKey), [second])
   assert.deepEqual(ids(page), ['02'])
@@ -4023,7 +4095,7 @@ test('第161轮 内嵌足迹切换同名地点后，旧「查看本站」点击�
 })
 
 test('第161轮 换空间返页时，上个空间的足迹入口不能开启地点查询', async t => {
-  const [render] = renderPhotoFilterTemplates()
+  const [render, , , renderEmbedded] = renderPhotoFilterTemplates()
   const firstKey = '30.0000,121.0000'
   const nextKey = '31.0000,121.0000'
   const pendingMap = Promise.withResolvers()
@@ -4037,7 +4109,7 @@ test('第161轮 换空间返页时，上个空间的足迹入口不能开启地�
     },
   })
   const { page, session, listCalls } = run
-  const entry = () => timelineControl(render, page, 'onOpenMapPlace')
+  const entry = () => findRenderedNode(renderEmbedded({ ...page.embeddedMap.properties, ...page.embeddedMap.data }), attr => attr.bindtap === 'onOpenMapPlace')
   const nextSnapshot = { ok: true, data: { places: [{
     id: nextKey, name: '新空间站点', latitude: 31, longitude: 121, momentCount: 1, latestMomentId: 'next',
   }], cities: [] } }
@@ -4046,7 +4118,7 @@ test('第161轮 换空间返页时，上个空间的足迹入口不能开启地�
   await page.onShow()
   switchTimelineTab(render, page, 'map')
   await tick()
-  assert.equal(page.data.selectedMapPlace.id, firstKey)
+  assert.equal(page.embeddedMap.data.selectedMapPlace.id, firstKey)
   const previous = entry()
   assert.ok(previous)
   page.onHide()
@@ -4054,11 +4126,11 @@ test('第161轮 换空间返页时，上个空间的足迹入口不能开启地�
   const returning = page.onShow()
   try {
     await tick()
-    assert.equal(page.data.secondaryLoading, true)
+    assert.equal(page.embeddedMap.data.loading, true)
     const before = placeReads().length
     const renderedOldEntry = entry()
-    tapRendered(page, previous)
-    if (renderedOldEntry) tapRendered(page, renderedOldEntry)
+    tapRendered(page.embeddedMap, previous)
+    if (renderedOldEntry) tapRendered(page.embeddedMap, renderedOldEntry)
     await tick()
     const whileReturning = {
       view: page.data.viewMode, oldEntries: Number(Boolean(renderedOldEntry)),
@@ -4068,9 +4140,9 @@ test('第161轮 换空间返页时，上个空间的足迹入口不能开启地�
     await returning
     if (page.data.viewMode !== 'map') switchTimelineTab(render, page, 'map')
     await tick()
-    assert.equal(page.data.selectedMapPlace.id, nextKey)
+    assert.equal(page.embeddedMap.data.selectedMapPlace.id, nextKey)
     const beforeCurrent = placeReads().length
-    tapRendered(page, entry())
+    tapRendered(page.embeddedMap, entry())
     await tick()
     assert.deepEqual(placeReads().slice(beforeCurrent).map(call => call.locationKey), [nextKey])
     t.diagnostic(JSON.stringify(whileReturning))
@@ -4141,25 +4213,27 @@ test('C5 内嵌地图标记同步选中及横向滚动，全部城市未知时�
     location: { latitude: 30 + index, longitude: 121, name: `合成站点 ${index}` },
   }))
   const { page } = setup(rows)
-  const [renderTimeline] = renderPhotoFilterTemplates()
-  const find = match => findRenderedNode(renderTimeline(page.data), match)
-  tapRendered(page, find(attr => attr['data-mode'] === 'map'))
+  await page.onShow()
+  const [renderTimeline, , , renderEmbedded] = renderPhotoFilterTemplates()
+  const findHost = match => findRenderedNode(renderTimeline(page.data), match)
+  const find = match => findRenderedNode(renderEmbedded({ ...page.embeddedMap.properties, ...page.embeddedMap.data }), match)
+  tapRendered(page, findHost(attr => attr['data-mode'] === 'map'))
   await tick()
-  assert.equal(page.data.cities.length, 0)
+  assert.equal(page.embeddedMap.data.cities.length, 0)
   const stats = find(attr => hasClass(attr, 'map-panel__stats'))
   assert.equal(stats.children.filter(node => hasClass(node.attr ?? {}, 'map-panel__stat')).length, 2)
   assert.equal(stats.children.filter(node => hasClass(node.attr ?? {}, 'map-panel__stat-divider')).length, 1)
   assert.ok(find(attr => hasClass(attr, 'map-city-unknown')).children.includes('13 段回忆的城市未识别'))
   const marker = find(attr => attr.bindselect === 'onSelectMapPlace')
-  const id = page.data.places[12].id
-  page[marker.attr.bindselect]({ detail: { id } })
+  const id = page.embeddedMap.data.places[12].id
+  page.embeddedMap[marker.attr.bindselect]({ detail: { id } })
   await tick()
   const chip = find(attr => attr['data-id'] === id && hasClass(attr, 'map-place-chip'))
   const scroller = find(attr => hasClass(attr, 'map-place-chips'))
   assert.equal(chip.attr.id, 'embedded-place-12')
   assert.equal(scroller.attr.scrollIntoView, chip.attr.id)
-  assert.equal(page.data.selectedMapPlaceId, id)
-  assert.equal(page.data.mapOverview, false)
+  assert.equal(page.embeddedMap.data.selectedMapPlaceId, id)
+  assert.equal(page.embeddedMap.data.mapOverview, false)
 })
 
 test('E5 时间线长文按钮有展开状态，底栏发布按钮有可读名称', async () => {
@@ -4257,19 +4331,24 @@ test('Q2 默认额度内 480 条长正文的真实下拉', async t => {
   rows[239].content = '改' + rows[239].content.slice(1)
   cloud.setTimelineVersion(1)
   const edited = await pull('改单条正文')
-  assert.equal(edited.requests.length, 12)
+  assert.equal(edited.requests.length, 3)
   assert.equal(edited.requests[0].expectedTimelineVersion, 0)
-  assert.deepEqual(edited.rowWrites, [`rows[${page.data.rows.findIndex(row => row.key === rows[239]._id)}]`])
+  assert.equal(ids(page).length, 120)
+  assert.equal(page.data.hasMore, true)
   assert.ok(edited.peak < 1024_000)
+  while (page.data.hasMore) await page.onReachBottom()
+  assert.equal(ids(page).length, 480)
   assert.equal(page.data.rows.find(row => row.key === rows[239]._id).scene.content, rows[239].content)
 
   const before = ids(page)
   rows[0].momentDate = '2024-10-13'
   cloud.setTimelineVersion(2)
   const moved = await pull('长列重排')
-  assert.equal(moved.requests.length, 12)
+  assert.equal(moved.requests.length, 3)
   assert.ok(moved.peak < 1024_000)
-  assert.ok(moved.rowWrites.length >= 480 && !moved.rowWrites.includes('rows'))
+  assert.equal(ids(page).length, 120)
+  assert.equal(page.data.hasMore, true)
+  while (page.data.hasMore) await page.onReachBottom()
   const reordered = [before.at(-1), ...before.slice(0, -1)]
   assert.deepEqual(ids(page), reordered)
 
@@ -4388,13 +4467,15 @@ for (const [label, elapsed, versionChecks] of [
 test('第159轮 同版本换签、点赞及评论更新，随后同长度换序、改正文和清空', async () => {
   const [render] = renderPhotoFilterTemplates()
   const posts = fixture(2)
-  const coverFile = 'cloud://fixture/moments/space/cover'
+  const bucket = 'cloud://fixture.bucket/'
+  const coverFile = bucket + 'moments/space/cover'
   posts[1].images = [coverFile]
   let signed = 'https://example.test/cover?sign=1'
   const likes = []
   const comments = []
-  const { page, cloud, listCalls, wx } = setup(posts, {
+  const { page, cloud, listCalls, wx, cloudActions } = setup(posts, {
     likes, comments,
+    cloudOptions: { cloudEnv: { TCB_ENV: 'fixture', OURS_UPLOAD_FILE_ID_PREFIX: bucket } },
     sign: ({ fileList }) => ({
       fileList: Array.from(fileList, fileID => ({ fileID, status: 0, tempFileURL: signed })),
     }),
@@ -4404,12 +4485,18 @@ test('第159轮 同版本换签、点赞及评论更新，随后同长度换序�
   })
   const card = () => renderedTimelineCard(render(page.data), '02')
   const cover = () => findRenderedNode(card(), attr => hasClass(attr, 'scene__cinema-img')).attr.src
+  // SDK 无结果时必须经服务端校验空间和存储桶，不能直接给外桶签名。
+  wx.cloud.getTempFileURL = async () => ({ fileList: [] })
+  const foreign = coverFile.replace('fixture.bucket', 'fixture.other')
+  assert.deepEqual(await cloud.call('resolveMediaUrls', { fileIDs: [coverFile, foreign] }), { [coverFile]: signed })
   wx.getWindowInfo = () => ({ windowHeight: 800 })
   page.measureTimeline = async () => ({ scrollTop: 0, cards: [{ dataset: { id: '02' }, top: 0, bottom: 400 }] })
   await page.onShow()
   assert.equal(cover(), signed)
   signed = 'https://example.test/cover?sign=2'
+  const before = cloudActions.length
   await page.onPullDownRefresh()
+  assert.equal(cloudActions.slice(before).filter(action => action === 'resolveMediaUrls').length, 1)
   assert.equal(page.timelineVersion, 0)
   assert.equal(cover(), signed)
 
@@ -4710,7 +4797,8 @@ function searchReturnControls(render, page) {
         input: find(attr => attr.bindconfirm === 'onSearchConfirm')?.attr.value,
         photo: Boolean(hasClass(findRenderedNode(drawer, attr => attr.bindtap === 'onTogglePhotos')?.attr ?? {}, 'is-on')),
         tag: Boolean(hasClass(findRenderedNode(drawer, attr => attr.bindtap === 'onPickFilter' && attr['data-key'] === 'travel')?.attr ?? {}, 'is-on')),
-        cards: ids(page),
+        cards: page.data.photoAlbumMode && page.data.albumWindow
+          ? Array.from(page.data.albumWindow.photos, photo => photo.id) : ids(page),
       }
     },
   }
@@ -4807,9 +4895,11 @@ for (const entry of ['onTapCollectionTag', 'onTapCollectionPlace']) {
     assert.equal(controls.find(attr => attr.bindtap === entry && attr['data-media-filter'] === 'image'), undefined)
     const start = listCalls.length
     await openGroupPhotos(controls, entry)
+    assert.equal(controls.find(attr => attr.bindtap === 'onClearTimelineMedia'), undefined)
+    assert.ok(controls.find(attr => attr.bindtap === 'onTogglePhotos'))
     const measured = {
       listReads: listCalls.slice(start).map(call => [call.tag ?? call.locationKey, call.mediaFilter ?? '']),
-      cards: ids(page),
+      cards: Array.from(page.data.albumWindow.photos, photo => photo.id),
     }
     t.diagnostic(JSON.stringify(measured))
     assert.deepEqual(measured, {
@@ -4851,7 +4941,7 @@ for (const entry of ['onTapCollectionTag', 'onTapCollectionPlace']) {
     assert.ok(controls.find(attr => attr.bindtap === 'onReturnToCollections'))
     assert.deepEqual(measured, { taps: 1, reads: [[expectedScope, '']], cards: ['03', '02', '01'] })
     await controls.tap('onUndoTimelineFilters')
-    assert.deepEqual(ids(page), ['02'])
+    assert.deepEqual(Array.from(page.data.albumWindow.photos, photo => photo.id), ['02'])
     assert.ok(controls.find(attr => attr.bindtap === 'onTapAlbumPhoto'))
   })
 }
@@ -4903,7 +4993,7 @@ test('第392轮 月相册的照片浏览一步展开同范围的图文回忆并�
   controls.tap('onSearchConfirm')
   await tick()
   controls.type(' 还没提交的新词 ')
-  assert.deepEqual(ids(page), ['01'])
+  assert.deepEqual(Array.from(page.data.albumWindow.photos, photo => photo.id), ['01'])
   await controls.tap('onTapAlbumPhoto')
   assert.equal(page.data.albumViewer?.photo.id, '01')
 
@@ -5560,12 +5650,7 @@ for (const scenario of ['displaced', 'deleted photo', 'return retry', 'unchanged
       attr => attr[binding] === handler && predicate(attr))
     const tile = key => control('onTapAlbumPhoto', attr => attr['data-photo-key'] === key)
     const step = direction => control('onStepAlbumPhoto', attr => attr['data-step'] === direction)
-    const photos = () => Array.from(page.data.feedAlbumPhotos)
-    const setData = page.setData.bind(page)
-    page.setData = ({ 'albumViewer.index': index, ...patch }, callback) => {
-      if (index !== undefined) patch.albumViewer = { ...page.data.albumViewer, index }
-      setData(patch, callback)
-    }
+    const photos = () => Array.from(page.feedAlbumPhotos)
     await page.onShow()
     await showOctoberRecap(page, render, '45')
     await tapRendered(page, control('onOpenRecapPhotos'))
@@ -5573,7 +5658,7 @@ for (const scenario of ['displaced', 'deleted photo', 'return retry', 'unchanged
     assert.equal(page.data.photoAlbumMode, true)
     scrolls.length = 0
     assert.equal(page.data.skip, 20)
-    if (scenario === 'return retry') {
+    {
       // Render a window large enough to exercise both neighboring photo controls.
       wx.createSelectorQuery = () => assert.fail('album measurement must use the fixture layout')
       wx.getWindowInfo = () => ({ windowHeight: 3000 })
@@ -5990,7 +6075,7 @@ test('照片册返页跳过布局和互动，普通时间线只更新变化', as
   page.setData({ mediaFilter: 'image', photoAlbumMode: true })
   await page.onShow()
   while (page.data.hasMore) await page.onReachBottom()
-  assert.equal(page.data.feedAlbumPhotos.length, 1500)
+  assert.equal(page.data.feedAlbumCount, 1500)
   const revisit = async () => {
     page.onHide()
     page.lastRefreshedAt = 0
@@ -6086,7 +6171,46 @@ test('普通时间线云列表三页精简且保留媒体回退、内容和游�
   t.diagnostic(`20/20/5 条同源对照 ${JSON.stringify(before.metric)} → ${JSON.stringify(after.metric)}`)
 })
 
-test('本轮五项 相册 500 条分页只发送新增照片索引', async () => {
+test('黑胶首个播放回执跨上拉分页仍有效，旧点击及被替换的语音失效', async t => {
+  const posts = fixture(21)
+  posts.at(-1).voices = [{ fileID: 'https://example.test/voice.aac', duration: 5 }]
+  const { page, wx } = setup(posts)
+  t.after(() => page.onUnload())
+  const players = []
+  wx.createInnerAudioContext = () => {
+    const audio = { play() {}, stop() {}, destroy() { this.destroyed = true },
+      onPlay(fn) { this.playing = fn }, onStop() {}, onPause() {}, onEnded() {}, onError() {} }
+    players.push(audio)
+    return audio
+  }
+  await page.onShow()
+  const play = revision => page.onPlayVinyl({ currentTarget: { dataset: { id: '21', revision } } })
+  const revision = page.data.feedActionRevision
+  await play(revision)
+  assert.equal(page.data.vinylLoadingId, '21')
+  await page.onReachBottom()
+  assert.equal(page.data.skip, 21)
+  assert.ok(page.data.feedActionRevision > revision)
+  await play(revision)
+  players[0].playing()
+  assert.equal(page.data.vinylPlayingId, '21')
+  const current = page.rawMoments.find(item => item.id === '21')
+  current.voices = [{ fileID: 'https://example.test/replacement.aac', duration: 3 }]
+  players[0].playing()
+  assert.equal(players[0].destroyed, true)
+  assert.equal(page.data.vinylPlayingId, '')
+  await play(page.data.feedActionRevision)
+  current.capsuleLocked = true
+  players[1].playing()
+  assert.equal(players[1].destroyed, true)
+  current.capsuleLocked = false
+  await play(page.data.feedActionRevision)
+  players[2].playing()
+  await page.onTogglePhotos()
+  assert.equal(players[2].destroyed, true)
+})
+
+test('相册 500 条分页仅向视图发送窗口和计数', async () => {
   const rows = Array.from({ length: 500 }, (_, i) => makePost(String(i).padStart(3, '0'), {
     momentQueryVersion: 1, hasImage: true,
     images: Array.from({ length: 3 }, (_, j) => `cloud://fixture/album-${i}-${j}.jpg`),
@@ -6094,10 +6218,18 @@ test('本轮五项 相册 500 条分页只发送新增照片索引', async () =>
   const { page, listCalls, wx } = setup(rows)
   // Enable the real windowing path with a stable synthetic layout.
   wx.createSelectorQuery = () => assert.fail('album measurement must use the fixture layout')
-  page.measureAlbumGrid = async () => { page.albumGridLayout = { top: 0, pitch: 100 } }
+  page.measureAlbumGrid = async () => {
+    if (page.data.feedAlbumCount <= 60) return null
+    page.albumGridLayout = { top: 0, pitch: 100 }
+    page.updateAlbumWindow()
+    return page.albumGridLayout
+  }
   page.setData({ mediaFilter: 'image', photoAlbumMode: true })
   await page.onShow()
-  assert.equal(page.data.feedAlbumPhotos.length, 60)
+  assert.equal(page.data.feedAlbumCount, 60)
+  assert.equal(page.data.albumWindow.photos.length, 60)
+  assert.ok(!Object.hasOwn(page.data, 'feedAlbumPhotos'))
+  const firstKey = page.data.albumWindow.photos[0].key
   const setData = page.setData
   let bytes = 0
   let allBytes = 0
@@ -6107,30 +6239,68 @@ test('本轮五项 相册 500 条分页只发送新增照片索引', async () =>
     allBytes += Buffer.byteLength(JSON.stringify(patch))
     rowEntries += Object.keys(patch).filter(key => key.startsWith('rows[')).length
     assert.ok(!patch.rows?.length, 'windowed appends never send a complete timeline')
-    const photos = Object.fromEntries(Object.entries(patch).filter(([key]) => key.startsWith('feedAlbumPhotos')))
-    if (Object.keys(photos).length) {
-      bytes += Buffer.byteLength(JSON.stringify(photos))
-      sent += Object.keys(photos).length
-      assert.equal(Object.hasOwn(photos, 'feedAlbumPhotos'), false)
+    assert.ok(!Object.keys(patch).some(key => key.startsWith('feedAlbumPhotos')))
+    if (patch.albumWindow) {
+      bytes += Buffer.byteLength(JSON.stringify(patch.albumWindow.photos))
+      sent += patch.albumWindow.photos.length
+      assert.ok(patch.albumWindow.photos.length <= 90)
     }
     setData.call(this, patch, callback)
   }
   const start = listCalls.length
-  for (let i = 0; i < 24; i++) await page.onReachBottom()
+  for (let i = 0; i < 24; i++) {
+    await page.onReachBottom()
+    const { start, photos, bottom } = page.data.albumWindow
+    assert.equal(photos[0].key, firstKey)
+    assert.equal(page.data.feedAlbumCount, 60 * (i + 2))
+    assert.equal(bottom, (page.data.feedAlbumCount - start - photos.length) / 3 * 100)
+  }
   assert.equal(listCalls.length - start, 24)
-  assert.equal(sent, 1440)
-  assert.equal(page.data.feedAlbumPhotos.length, 1500)
-  assert.deepEqual(Array.from(page.data.feedAlbumPhotos, photo => photo.id),
+  assert.ok(sent <= 90)
+  assert.equal(page.albumIndex.size, 1500)
+  wx.cloud.getTempFileURL = async ({ fileList }) => ({ fileList: fileList.map(fileID => ({
+    fileID, status: 0, tempFileURL: fileID.replace('cloud://', 'https://'),
+  })) })
+  page.setData = setData
+  await page.showAlbumPhoto(4)
+  const viewer = page.data.albumViewer
+  assert.equal(viewer.photo.original, page.feedAlbumPhotos[4].original)
+  assert.equal(viewer.canSkipPrevious, true)
+  assert.equal(viewer.canSkipNext, true)
+  await page.stepAlbumPhoto(1, true)
+  assert.equal(page.data.albumViewer.index, 6)
+  assert.equal(page.data.albumViewer.canSkipPrevious, false)
+  page.onAlbumPhotoLoad({ currentTarget: { dataset: { attempt: viewer.attempt } } })
+  assert.equal(page.data.albumViewer.state, 'loading')
+  await page.stepAlbumPhoto(-1, true)
+  assert.equal(page.data.albumViewer.index, 5)
+  assert.equal(page.data.albumViewer.showLoading, false)
+  await new Promise(resolve => setTimeout(resolve, 270))
+  assert.equal(page.data.albumViewer.showLoading, true)
+  const loaded = () => page.onAlbumPhotoLoad({ currentTarget: { dataset: { attempt: page.data.albumViewer.attempt } } })
+  loaded()
+  assert.equal(page.data.albumViewer.state, 'ready')
+  assert.equal(page.data.albumViewer.showLoading, false)
+  await page.showAlbumPhoto(6)
+  loaded()
+  assert.equal(page.albumLoadingTimer, undefined)
+  assert.equal(page.data.albumViewer.showLoading, false)
+  page.closeAlbumViewer()
+  assert.equal(page.albumLoadingTimer, undefined)
+  page.feedAlbumPhotos.forEach((photo, index) => assert.equal(page.albumIndex.get(photo.key), index))
+  assert.equal(page.data.feedAlbumCount, 1500)
+  assert.deepEqual(Array.from(page.feedAlbumPhotos, photo => photo.id),
     rows.slice().reverse().flatMap(row => Array(3).fill(row._id)))
   assert.ok(bytes < 493_204, `${bytes} bytes`)
   assert.ok(page.data.albumWindow)
   assert.equal(page.data.rows.length, 0)
   assert.equal(rowEntries, 0)
   assert.equal(page.data.timelineMonths.length, 0)
-  console.log(`  相册索引实际 setData: ${bytes} 字节，完整 patch ${allBytes} 字节，24 页，${sent} 张新增照片，0 条时间轴行`)
-  page.setData = setData
+  console.log(`  窗口照片 ${bytes} 字节，完整 patch ${allBytes} 字节，24 页新增 1440 张，下发 ${sent} 张，0 条时间轴行`)
   await page.onTogglePhotos()
   assert.equal(page.data.albumWindow, null)
+  assert.equal(page.albumIndex.size, 0)
+  assert.equal(page.feedAlbumPhotos.length, 0)
   assert.equal(ids(page).length, 20)
   assert.equal(page.data.timelineMonths.length, 1)
   page.onUnload()
@@ -6232,6 +6402,7 @@ test('第166轮 500 条时间线中 24 次触底复用已加载 ID', async t => 
   }
   const initialRecentSearchRevision = page.data.recentSearchRevision
   const initialSearchControlRevision = page.data.searchControlRevision
+  const initialEmbeddedMapResetToken = page.data.embeddedMapResetToken
   for (let touch = 1; touch <= 24; touch++) {
     page.onPageScroll({ scrollTop: touch * 1500 })
     await page.onReachBottom()
@@ -6243,21 +6414,32 @@ test('第166轮 500 条时间线中 24 次触底复用已加载 ID', async t => 
     emptyPlaceChoices, placeSearchOriginal, collectionFeature, collectionCoverVersion, hasCollectionsSnapshot, collectionSection, collectionPlaceQuery, collectionPlaceMatches,
     collectionTagQuery, collectionTagMatches, collectionTagQueryRevision, collectionComposeTag,
     recapSameDayRetryWithPreview, recapSameDayNeedsStats, recapMonthOccupancy, recapKnownMonth, recapPreviewPhotoCount, recapHasVoice,
-    recapHasVideo, recapHasLive, mapOverviewRevision, searchInputFocused, searchControlRevision,
-    recapAlbumPhotos, photoAlbumMode, feedAlbumPhotos, albumWindow, albumViewer, albumDayPanel, recapDayPanel,
+    recapHasVideo, recapHasLive, searchInputFocused, searchControlRevision,
+    recapAlbumPhotos, photoAlbumMode, feedAlbumCount, albumWindow, albumViewer, albumDayPanel, recapDayPanel,
     recapDiaryDays, recapTurn, recapDetailsExpanded, recapPostcardOpen, recapPostcard, recapMediaLookupExpanded, recapDayToggleRevision, albumDayFilters, dateDay, authorFilter, authorFilterLabels, mediaFilterLabels, tagBrowseSource,
     recapEarliestConfirmedYear, recapSavedMomentId, timelineDayEnd, hasRecentSearches, recentSearchRevision, recentSearchChoices,
     timelineFiltersOpen, timelinePlacesOpen, timelinePlaceQuery, timelinePlaceState, timelinePlaceChoices,
     timelinePlaceHasMore, timelinePlaceRevision, footprintReturn, awaitingSearch, startDate,
     authorNames, authorAvatars, failedAuthorAvatars, partnerRole, viewTabsHeight,
     collectionReelFeature, recapHasReel, memoryReel, reelLoading, reelPostcard, vinylPlayingId,
-    yearHeatmap, heatmapErrorYear, heatmapDay, capsuleOnly, mood, timelineMoodOptions, ...timelineData } = page.data
+    yearImprintState, yearImprintAttempt, yearImprintRefreshToken, yearImprintInvalidateToken, yearImprintCheckToken,
+    embeddedMapState, embeddedMapActivated, embeddedMapAttempt, embeddedMapRefreshToken, embeddedMapInvalidateToken,
+    embeddedMapCheckToken, embeddedMapResetToken, embeddedMapHideToken, embeddedMapRestorePlaceId, embeddedMapRestoreToken,
+    recapTimelineVersion, albumReturnedKey, reelHasMore, reelLoadMoreFailed, reelRestart, reelVolumeLabel,
+    collectionPlaceHasMore,
+    capsuleOnly, mood, timelineMoodOptions, ...timelineData } = page.data
   assert.equal(capsuleOnly, false)
   assert.equal(mood, '')
   assert.equal(timelineMoodOptions.length, 8)
+  assert.equal(embeddedMapResetToken, initialEmbeddedMapResetToken, '普通时间线分页不额外重置内嵌足迹')
   assert.deepEqual([collectionReelFeature, recapHasReel, memoryReel, reelLoading, reelPostcard, vinylPlayingId,
-    yearHeatmap, heatmapErrorYear, heatmapDay], [null, false, null, false, false, '', null, 0, null],
-  '普通时间线分页不准备放映、播放语音或加载年度印记')
+    yearImprintState, yearImprintAttempt, yearImprintRefreshToken, yearImprintInvalidateToken, yearImprintCheckToken,
+    embeddedMapState, embeddedMapActivated, embeddedMapAttempt, embeddedMapRefreshToken, embeddedMapInvalidateToken,
+    embeddedMapCheckToken, embeddedMapHideToken, embeddedMapRestorePlaceId, embeddedMapRestoreToken,
+    recapTimelineVersion, albumReturnedKey, reelHasMore, reelLoadMoreFailed, reelRestart, reelVolumeLabel,
+    collectionPlaceHasMore],
+  [null, false, null, false, false, '', 'idle', 0, 0, 0, 0, 'idle', false, 0, 0, 0, 0, 0, '', 0, -1, '', false, false, false, '', false],
+  '普通时间线分页不准备放映、播放语音、加载年度印记或加载内嵌足迹')
   assert.equal(viewTabsHeight, 44, '没有胶囊尺寸时沿用默认导航高度')
   assert.deepEqual(structuredClone({ authorNames, authorAvatars, failedAuthorAvatars, partnerRole }), {
     authorNames: { A: '我', B: 'TA' }, authorAvatars: { A: '', B: '' },
@@ -6294,12 +6476,12 @@ test('第166轮 500 条时间线中 24 次触底复用已加载 ID', async t => 
     authorFilterLabels: { me: '我', partner: 'TA', '': '' },
     mediaFilterLabels: { image: '只看照片', voice: '语音', video: '视频', live: '实况', '': '' },
   }, '空结果的筛选文案是独立的静态映射')
-  assert.deepEqual(structuredClone({ recapAlbumPhotos, photoAlbumMode, feedAlbumPhotos, albumViewer, albumDayPanel, recapDayPanel }), {
-    recapAlbumPhotos: [], photoAlbumMode: false, feedAlbumPhotos: [], albumViewer: null, albumDayPanel: null, recapDayPanel: null,
+  assert.deepEqual(structuredClone({ recapAlbumPhotos, photoAlbumMode, feedAlbumCount, albumViewer, albumDayPanel, recapDayPanel }), {
+    recapAlbumPhotos: [], photoAlbumMode: false, feedAlbumCount: 0, albumViewer: null, albumDayPanel: null, recapDayPanel: null,
   }, '普通分页不应开启照片册或展开同日原文')
   assert.equal(searchInputFocused, false, '普通分页不聚焦搜索输入框')
   assert.equal(searchControlRevision, initialSearchControlRevision, '普通分页不应废弃当前键盘输入')
-  assert.equal(mapOverviewRevision, 0, '时间线分页不应变更地图聚焦状态')
+  assert.equal(page.embeddedMap.data.mapOverviewRevision, 0, '时间线分页不应变更地图聚焦状态')
   assert.equal(recapPreviewPhotoCount, 0, '时间线分页不应加载月回顾预览照片统计')
   assert.equal(recapHasVoice, false, '时间线分页不应启用月回顾语音入口')
   assert.deepEqual([recapHasVideo, recapHasLive], [false, false], '时间线分页不应启用月回顾视频或实况入口')
@@ -6314,12 +6496,14 @@ test('第166轮 500 条时间线中 24 次触底复用已加载 ID', async t => 
   assert.deepEqual([Array.from(emptyPlaceChoices), placeSearchOriginal, collectionFeature, collectionCoverVersion], [[], '', null, 0])
   assert.equal(hasCollectionsSnapshot, false, '分页不应加载合辑快照')
   assert.deepEqual([recapSameDayRetryWithPreview, recapSameDayNeedsStats], [false, false], '分页不应启动月回顾局部恢复')
-  const { openingAnnualZine, sheetAttempt, vinylLoadingId, timelineMoodDetails,
-    filterDraft, filterDraftRevision, filterDraftCount, filterDraftChanged, reelResumeLabel, ...historicalTimelineData } = timelineData
+  const { openingAnnualZine, sheetAttempt, vinylLoadingId, vinylPausedId, timelineMoodDetails,
+    filterDraft, filterDraftRevision, filterDraftCount, filterDraftChanged, reelResumeLabel, reelInitialPaused, ...historicalTimelineData } = timelineData
+  assert.equal(reelInitialPaused, false, '普通时间线分页不设置放映初始暂停状态')
   assert.deepEqual([filterDraft, filterDraftRevision, filterDraftCount, filterDraftChanged], [null, 0, 0, false],
     '普通分页不创建筛选草稿、不变更版本或条件计数')
   assert.ok(Array.isArray(timelineMoodDetails) || Object.keys(timelineMoodDetails).length > 0, '分页保留心情筛选详情')
   assert.equal(vinylLoadingId, '', '分页不启动语音加载')
+  assert.equal(vinylPausedId, '', '分页不产生暂停唱片')
   assert.equal(openingAnnualZine, false, '分页不锁定年度特刊入口')
   assert.equal(sheetAttempt, 0, '分页不发起跨分包浮层挂载')
   assert.equal(reelResumeLabel, '', '普通时间线分页不展示放映续播提示')
@@ -6337,9 +6521,89 @@ test('第166轮 500 条时间线中 24 次触底复用已加载 ID', async t => 
   // The snapshots and byte count isolate the pre-existing rows from the independent month index.
   assert.deepEqual([snapshots.patches, snapshots.data], [
     '479094148d17eeb64c1890d17e7d245c3a3ed77e8b44d2b16bcc244ad1a37e33',
-    '0d53ea27935c1d95d1632a920a25462297d4103aafb2014b47a88fe63b7cbe2d',
+    // Embedded map fields moved out of moments page.data into subpages/map/components/embedded-map.
+    '3aca347e7c5db5f0ded27fe82a46daa4a9e59771ac997020527bfeb018824d80',
   ])
   assert.deepEqual(metrics, { dedupeIds: 0, trimIds: 0, calls: 72, bytes: 347504, queries: 24, converted: 480 })
   assert.equal(editorialBytes, 1600, '新增呈现字段只为本次加载的合格照片增加标记')
+  page.onUnload()
+})
+
+test('S1：measureTimeline 并发去重并节流（120ms），保持原选择器；1500 条时间线版本变更重读不超过 3 页 120 条', async () => {
+  const rows = fixture(140)
+  const run = setup(rows)
+  const { page, wx } = run
+  let queryCalls = 0
+  const selectors = []
+  wx.createSelectorQuery = () => ({
+    selectAll(selector) {
+      selectors.push(selector)
+      return { boundingClientRect() {} }
+    },
+    selectViewport: () => ({ scrollOffset() {} }),
+    exec(cb) {
+      queryCalls++
+      setTimeout(() => cb([[{ dataset: { id: '140' }, top: 10, bottom: 110 }], { scrollTop: 120 }]), 0)
+    },
+  })
+  await page.onShow()
+  const results = await Promise.all([page.measureTimeline(), page.measureTimeline(), page.measureTimeline()])
+  assert.equal(queryCalls, 1)
+  assert.deepEqual(selectors, ['.reel-stream .scene'])
+  assert.equal(results[0].scrollTop, 120)
+  await page.measureTimeline()
+  assert.equal(queryCalls, 1, '120ms 内无滚动或列表变更直接命中节流缓存')
+  page.onPageScroll({ scrollTop: 320 })
+  await page.measureTimeline()
+  assert.equal(queryCalls, 2, '滚动后布局修订失效缓存并重测')
+  page.onUnload()
+})
+
+test('O2：照片墙退出就绪屏内缩略图仅下发标量 albumReturnedKey，800ms 清除，快速重开与未加载不误触发', async () => {
+  const rows = Array.from({ length: 6 }, (_, i) => makePost(String(i + 1).padStart(2, '0'), {
+    images: [`cloud://test/p-${i + 1}.jpg`],
+  }))
+  const run = setup(rows, { resolveUrls: async ids => Object.fromEntries(ids.map(id => [id, `https://img/${path.basename(id)}`])) })
+  const { page, scrolls, listCalls } = run
+  const setDataPatches = []
+  const origSetData = page.setData
+  page.setData = function (patch, cb) {
+    setDataPatches.push(patch)
+    return origSetData.call(this, patch, cb)
+  }
+  await page.onShow()
+  await page.selectTimelineSegment(true)
+  assert.ok(page.data.photoAlbumMode)
+  const photo = page.data.albumWindow.photos[2]
+  await page.showAlbumPhoto(2)
+  assert.equal(page.data.albumViewer.photo.key, photo.key)
+  // Simulate image load completion -> ready state
+  page.setData({ 'albumViewer.state': 'ready' })
+  setDataPatches.length = 0
+  const callsBeforeClose = listCalls.length
+  const scrollsBeforeClose = scrolls.length
+  page.onCloseAlbumViewer({ currentTarget: { dataset: { attempt: page.data.albumViewer.attempt } } })
+  assert.equal(page.data.albumReturnedKey, photo.key)
+  assert.equal(setDataPatches.length, 1, '关闭与下发返回相角合并同一次 setData')
+  assert.equal(setDataPatches[0].albumReturnedKey, photo.key)
+  assert.equal('albumWindow' in setDataPatches[0], false, '禁止重发 albumWindow.photos 整表')
+  assert.equal(scrolls.length, scrollsBeforeClose, '禁止强制滚动')
+  assert.equal(listCalls.length, callsBeforeClose, '禁止触发分页请求')
+  // Wait 850ms -> auto-cleared
+  await new Promise(resolve => setTimeout(resolve, 850))
+  assert.equal(page.data.albumReturnedKey, '')
+  // Rapid reopen before 800ms clears previous timer and never clears the new returned key
+  await page.showAlbumPhoto(0)
+  page.setData({ 'albumViewer.state': 'ready' })
+  page.onCloseAlbumViewer({ currentTarget: { dataset: { attempt: page.data.albumViewer.attempt } } })
+  const key0 = page.data.albumWindow.photos[0].key
+  assert.equal(page.data.albumReturnedKey, key0)
+  // Reopen index 1 before 800ms elapses -> immediately clears key0
+  const show1 = page.showAlbumPhoto(1)
+  assert.equal(page.data.albumReturnedKey, '')
+  await show1
+  assert.ok(['loading', 'failed'].includes(page.data.albumViewer.state))
+  page.onCloseAlbumViewer({ currentTarget: { dataset: { attempt: page.data.albumViewer.attempt } } })
+  assert.equal(page.data.albumReturnedKey, '', '非 ready（loading/failed）关闭绝不触发相角标记')
   page.onUnload()
 })

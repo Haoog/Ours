@@ -132,6 +132,7 @@ function mount({
     '../../utils/haptics': { lightHaptic },
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     '../../services/store': store,
+    './detail-store': store,
     '../../services/format': { formatSlate: () => ({ md: '', dow: '' }) },
     '../../utils/moment-time': {
       momentDateOf: moment => moment.momentDate || '0000-00-00', momentDisplayAt: moment => moment.createdAt,
@@ -217,7 +218,7 @@ function mount({
       assert.ok(modules[id], `Unexpected dependency ${id}`)
       return modules[id]
     },
-    exports: {}, wx, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, Page(definition) { page = definition },
+    exports: {}, wx, Date: clock.Date || Date, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, Page(definition) { page = definition },
   })
   if (openerChannel) page.getOpenerEventChannel = () => openerChannel
   page.setData = function (patch, onRender) {
@@ -300,7 +301,8 @@ test('第231轮 混合媒体的第 3 张照片可在播放区前一键打开', a
   await flush()
   const pending = render(page.data)
   assert.equal(withClass(pending, 'widescreen').length, 0, '未签链的照片不能预览')
-  assert.deepEqual(withClass(pending, 'gallery__loading').map(textContent), ids.map(() => '正在加载照片…'))
+  assert.deepEqual(withClass(pending, 'gallery__loading').map(textContent), ids.map(() => ''))
+  assert.deepEqual(withClass(pending, 'gallery__loading').map(node => node.attr.ariaLabel), ids.map(() => '正在加载照片'))
   assert.equal(withClass(pending, 'gallery__counter')[0].attr.ariaLabel, '第 1 张，共 4 张')
   assert.equal(withClass(pending, 'voice-play').length, 1)
   takeURLs(...ids, liveCover, video).resolve({ [ids[1]]: second, [ids[2]]: third })
@@ -450,7 +452,7 @@ test('第264轮 筛选时间线续页打开图文，单图重试与原图预览�
   }))
   const localModules = new Set([
     timelineFile, 'services/moments-list-state', 'services/moments-feed-cache', 'services/date', 'services/format',
-    'components/footprint-map/place-labels',
+    'utils/place-labels',
     'utils/cloud-url-cache', 'utils/moments-timeline', 'utils/moment-time', 'utils/tags', 'utils/haptics', 'utils/curated-sheet',
   ])
   function load(name) {
@@ -641,7 +643,9 @@ test('G2-C: locked capsules hide payload media and the first unseal is persisted
   const item = { id: 'capsule-test', content: '拆封正文', authorRole: 'A', createdAt: Date.UTC(2026, 0, 2),
     images: [], voices: [{ fileID: voice, duration: 3 }], mood: 'healing', unlockDate: '2026-02-10' }
   const timers = new Map()
+  let now = Date.parse('2026-01-29T23:59:59+08:00')
   const clock = {
+    Date: class extends Date { static now() { return now } },
     setTimeout(fn, delay) { const id = Symbol(); timers.set(id, { fn, delay }); return id },
     clearTimeout(id) { timers.delete(id) },
   }
@@ -668,6 +672,15 @@ test('G2-C: locked capsules hide payload media and the first unseal is persisted
   locked.page.setData({ moreOpen: true })
   view = render(locked.page.data)
   assert.doesNotMatch(textContent(view), /收录到合辑/)
+  const due = Date.parse('2026-02-10T00:00:00+08:00')
+  const wait = due - now
+  now = due
+  fire(locked.page.capsuleRefreshTimer, wait)
+  await flush()
+  assert.deepEqual(locked.momentReads, [item.id, item.id])
+  assert.equal(locked.page.capsuleRefreshTimer, undefined)
+  assert.equal(locked.page.data.canInteract, false)
+  assert.doesNotMatch(textContent(render(locked.page.data)), /拆封正文/)
   const ready = await open({ capsuleUnlocked: true })
   view = render(ready.page.data)
   assert.match(textContent(view), /轻点拆开火漆/)
@@ -853,6 +866,75 @@ async function openMedia({ page, comments, adjacent, takeURLs }, imageIDs = [hea
   takeURLs(...imageIDs, video).resolve(urls)
   await opening
 }
+
+test('明信片补图优先选中格，关页、重开、换回忆、媒体换版和确认文字版均拒绝旧响应', async t => {
+  assert.match(template, /<postcard-sheet[^>]*bind:retryphoto="onRetryPostcardPhoto"/)
+  for (const scenario of ['current', 'closed', 'reopened', 'neighbor', 'revision', 'key', 'replacement', 'text', 'fallback']) {
+    const f = mount()
+    const { page } = f
+    t.after(() => page.onUnload())
+    f.cache.delete(healthy)
+    f.cache.delete(broken)
+    await openMedia(f)
+    const sheet = { data: { textOnly: false } }
+    page.selectComponent = selector => selector === '#detail-postcard' && sheet
+    const open = () => page.onOpenPostcard({ currentTarget: { dataset: { postcardDirect: true, momentId: 'a',
+      momentRevision: page.data.neighborMomentRevision } } })
+    page.data.galleryIndex = 1
+    open()
+    assert.equal(page.data.postcardOpen, true)
+    assert.equal(page.data.postcardImageUrl, '')
+    const retrying = page.onRetryPostcardPhoto()
+    const request = f.takeURLs(missing, healthy, broken)
+    if (scenario === 'closed' || scenario === 'reopened') page.onClosePostcard()
+    if (scenario === 'reopened') open()
+    if (scenario === 'neighbor') page.momentId = 'b'
+    if (scenario === 'revision') page.loadRevision++
+    if (scenario === 'key') page.mediaState.images[1].key++
+    if (scenario === 'replacement') page.mediaState.images[1] = { ...page.mediaState.images[1], fileID: 'cloud://new' }
+    if (scenario === 'text') sheet.data.textOnly = true
+    const before = structuredClone(page.data)
+    request.resolve({ [healthy]: sharedImageURL, [missing]: scenario === 'fallback' ? '' : 'https://media.test/new.jpg' })
+    await retrying
+    const expected = scenario === 'current' ? missing : scenario === 'fallback' ? healthy : ''
+    assert.deepEqual(structuredClone(page.data), { ...before, postcardImageUrl: expected }, scenario)
+    page.onClosePostcard()
+  }
+})
+
+test('明信片同址手动重试会重新交给组件，优先新地址，切图或选文字版后丢弃回执', async t => {
+  for (const mode of ['https', 'cloud', 'fresh', 'switched', 'text', 'duplicate']) {
+    const selected = mode === 'https' ? sharedImageURL : missing
+    const imageIDs = [healthy, selected]
+    const f = mount({ imageIDs })
+    const { page } = f
+    t.after(() => page.onUnload())
+    await openMedia(f, imageIDs, { [healthy]: sharedImageURL, [selected]: sharedImageURL })
+    for (const image of [...page.data.item.images]) page.onMediaError(event(image))
+    const sheet = { data: { textOnly: false } }
+    page.selectComponent = () => sheet
+    page.data.galleryIndex = 1
+    page.onOpenPostcard({ currentTarget: { dataset: { postcardDirect: true, momentId: 'a',
+      momentRevision: page.data.neighborMomentRevision } } })
+    assert.equal(page.data.postcardImageUrl, '')
+    assert.equal(page.mediaState.images[1].failedImageSrc, sharedImageURL)
+    const retry = page.onRetryPostcardPhoto()
+    const request = f.takeURLs(...imageIDs)
+    if (mode === 'switched') page.data.galleryIndex = 0
+    if (mode === 'text') sheet.data.textOnly = true
+    if (mode === 'duplicate') {
+      const newer = page.onRetryPostcardPhoto()
+      f.takeURLs(...imageIDs).resolve({ [healthy]: 'https://media.test/new.jpg' })
+      await newer
+    }
+    request.resolve({ [healthy]: mode === 'fresh' ? 'https://media.test/new.jpg' : sharedImageURL, [selected]: sharedImageURL })
+    await retry
+    const expected = ['switched', 'text'].includes(mode) ? '' : ['fresh', 'duplicate'].includes(mode) ? healthy : selected
+    assert.equal(page.data.postcardImageUrl, expected, mode)
+    assert.equal(page.mediaState.images[1].failed, true, '不把画廊误标为已恢复')
+    page.onClosePostcard()
+  }
+})
 
 function openOriginalSaveAction(page) {
   const event = { currentTarget: { dataset: {

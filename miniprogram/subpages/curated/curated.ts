@@ -6,6 +6,7 @@ import {
   addToCuratedBook, renameCuratedBook, deleteCuratedBook, removeEmptyCuratedBook,
 } from './curated-service'
 import { getCouple, getMoment, type MomentsCursor } from '../../services/store'
+import { getHomeWriteRevision } from '../../services/cloud-api'
 import { readCollectionCover } from '../../services/collection-covers'
 import { followMomentEdits } from '../../services/moments-list-state'
 import type { Moment } from '../../services/types'
@@ -14,15 +15,17 @@ import { resolveCloudUrls } from '../../utils/cloud-url-cache'
 import { lightHaptic } from '../../utils/haptics'
 import { moodLabel } from '../../utils/moods'
 
-type ReelEntry = Entry & Pick<Moment, 'capsuleLocked' | 'mood' | 'voices'>
+type ReelEntry = Entry & Pick<Moment, 'capsuleLocked'>
+const snapshotLifetime = 15_000
+const CANDIDATE_WINDOW_SIZE = 50
 type ReelSlide = {
   id: string; momentId: string; src: string; dateLabel: string; location: string; excerpt: string
-  fileID?: string; moodLabel?: string; voiceUrl?: string; voiceDuration?: number
+  printSource: string; fileID?: string; moodLabel?: string; voiceUrl?: string; voiceDuration?: number
 }
 type ReelEvent = WechatMiniprogram.CustomEvent<{ slide: ReelSlide; pace?: string; ambient?: string; paused?: boolean }>
 type Bookmark = { source: string; id: string; index: number; total: number; pace: string; ambient: string; paused: boolean }
 type FilmDraft = {
-  photos: { id: string; fileID?: string; url: string; caption: string; date: string }[]
+  photos: { id: string; fileID?: string; url: string; caption: string; date: string; location: string }[]
   title: string; dateLabel: string; location: string; authorLine: string
 }
 type Tap = WechatMiniprogram.TouchEvent
@@ -76,10 +79,12 @@ Page({
   postcardSlides: [] as ReelSlide[],
   postcardPreviewing: '' as '' | 'starting' | 'hidden',
   reelRequest: null as symbol | null,
+  bookSnapshot: null as { id: string; version: number; at: number; revision: number } | null,
   filmRequest: null as symbol | null,
   filmLoadTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   filmLoadListener: undefined as WechatMiniprogram.OnLazyLoadErrorCallback | undefined,
   candidateRows: [] as Entry[],
+  visibleLimit: CANDIDATE_WINDOW_SIZE,
   unfollowMomentEdits: undefined as (() => void) | undefined,
   epoch: 0, space: '', reader: '', titleDraft: '', pendingTitle: '', pendingId: '', addMomentId: '',
   onLoad(options: Record<string, string | undefined>) {
@@ -88,6 +93,7 @@ Page({
       if (!this.current(this.epoch)) return
       const { books, book, coverRefreshKeys } = this.data
       if (!books.some(entry => entry.coverId === id) && !book?.items.some(entry => entry.id === id)) return
+      this.bookSnapshot = null
       this.setData({ coverRefreshKeys: { ...coverRefreshKeys, [id]: --editedCoverKey } })
     })
     const raw = options?.addMomentId
@@ -126,6 +132,22 @@ Page({
     }
   },
   current(epoch: number) { return epoch === this.epoch && !!this.reader && readerKey(getSession()) === this.reader },
+  async loadBook(id: string, epoch: number, accept?: () => boolean) {
+    this.bookSnapshot = null
+    const at = Date.now()
+    const revision = getHomeWriteRevision()
+    const book = await readBook(this.space, id)
+    if (this.current(epoch) && (!accept || accept()) && revision !== undefined && revision === getHomeWriteRevision()) {
+      this.bookSnapshot = { id, version: book.version, at, revision }
+    }
+    return book
+  },
+  freshForReel(book: Book) {
+    const snapshot = this.bookSnapshot
+    if (!snapshot || snapshot.id !== book.id || snapshot.version !== book.version) return false
+    const age = Date.now() - snapshot.at
+    return age >= 0 && age < snapshotLifetime && snapshot.revision === getHomeWriteRevision()
+  },
   async refresh() {
     const epoch = ++this.epoch
     // Removing the open book while it refreshes collapses the page and loses the reading position.
@@ -155,7 +177,7 @@ Page({
       const id = this.data.book?.id
       if (id) {
         try {
-          const book = await readBook(this.space, id)
+          const book = await this.loadBook(id, epoch)
           if (!this.current(epoch)) {
             if (epoch === this.epoch) this.setData({ ready: false })
             return
@@ -206,6 +228,7 @@ Page({
     this.setData({ creating: !this.data.creating, titleSeed: this.titleDraft })
   },
   inputTitle(event: WechatMiniprogram.Input) {
+    if (this.data.busy) return
     this.titleDraft = event.detail.value
     const canCreate = !!this.titleDraft.trim()
     if (canCreate !== this.data.canCreate) this.setData({ canCreate })
@@ -223,7 +246,7 @@ Page({
       const books = this.data.books.some(item => item.id === id)
         ? this.data.books : [{ id, title, count: 0 }, ...this.data.books]
       this.setData({ books, titleSeed: '', canCreate: false, creating: false })
-      const book = await readBook(this.space, id)
+      const book = await this.loadBook(id, epoch)
       if (!this.current(epoch)) return
       if (this.addMomentId) await this.collectFromDetail(book, epoch)
       else this.setData({ book })
@@ -232,7 +255,7 @@ Page({
   enter(event: Tap) {
     const id = event.currentTarget.dataset.id
     void this.run(async epoch => {
-      const book = await readBook(this.space, id)
+      const book = await this.loadBook(id, epoch)
       if (!this.current(epoch)) return
       if (this.addMomentId) await this.collectFromDetail(book, epoch)
       else this.setData({ book, titleSeed: this.titleDraft, creating: false })
@@ -254,7 +277,7 @@ Page({
       this.setData({ book, addingFromDetail: false, creating: false })
       wx.setNavigationBarTitle({ title: '一起编的合辑' })
       try {
-        const fresh = await readBook(this.space, book.id)
+        const fresh = await this.loadBook(book.id, epoch)
         if (this.current(epoch)) this.setData({ book: fresh })
       } catch {
         // Keep the open book if the follow-up read fails after a successful collection.
@@ -300,8 +323,9 @@ Page({
           const url = cover?.original?.trim() || cover?.src?.trim() || ''
           if (!/^(?:https?:\/\/|cloud:\/\/)[^\s/]+[^\s]*$/i.test(url)) continue
           const fileID = url.startsWith('cloud://') ? url : url === cover?.src?.trim() ? cover.fileID : undefined
-          photos.push({ id: item.id, url, ...(fileID ? { fileID } : {}), caption: item.content || cover?.excerpt || '', date: item.momentDate || '' })
-          places.add(item.location?.name?.trim() || item.location?.address?.trim() || '')
+          const location = item.location?.name?.trim() || item.location?.address?.trim() || ''
+          photos.push({ id: item.id, url, ...(fileID ? { fileID } : {}), caption: item.content ?? cover?.excerpt ?? '', date: item.momentDate || '', location })
+          places.add(location)
         }
       }
       if (photos.length < 2) {
@@ -364,13 +388,6 @@ Page({
     const reelStart = mark && index >= 0 ? { ...mark, index } : null
     this.setData({ reelSlides: slides, reelStart, bookmark: null })
   },
-  onReelReady(event: WechatMiniprogram.CustomEvent<{ attempt: number }>) {
-    if (!this.data.reelStart || event.detail.attempt !== this.data.reelStart.index + 1) return
-    const start = this.data.reelStart
-    if (start?.paused && this.data.reelSlides[start.index]?.id === start.id) {
-      this.selectComponent('#story-reel')?.setPlayback(false)
-    }
-  },
   resumeReel() {
     if (!this.data.bookmark || this.data.bookmark.source !== this.data.book?.id) return
     return this.openReel(true)
@@ -380,6 +397,10 @@ Page({
     this.postcardSlides = []
     const mark = this.data.bookmark
     if (!slides.length || !mark || mark.source !== this.data.book?.id || !this.current(this.epoch)) return
+    if (this.data.book && !this.freshForReel(this.data.book)) {
+      this.setData({ bookmark: { ...mark, paused: true } })
+      return this.openReel(true)
+    }
     const valid = slides.filter((slide: ReelSlide) => this.data.book?.items.some((item: ReelEntry) =>
       item.id === slide.id && item.hasPhoto && !item.unavailable && !item.capsuleLocked))
     if (!valid.some((slide: ReelSlide) => slide.id === mark.id)) return this.setData({ bookmark: null })
@@ -390,30 +411,50 @@ Page({
     const { book, busy, picking, organizing, reelLoading, filmLoading, filmDraft } = this.data
     const epoch = this.epoch
     if (!book || busy || picking || organizing || reelLoading || filmLoading || filmDraft || !this.current(epoch)) return
-    const items = (book.items as ReelEntry[]).filter(item => item.hasPhoto && !item.unavailable && !item.capsuleLocked)
-    if (!items.length) return
     lightHaptic()
     const request = Symbol()
     this.reelRequest = request
     this.setData({ reelLoading: true })
-    const isCurrent = () => this.reelRequest === request && this.current(epoch) &&
-      this.data.book?.id === book.id && this.data.book.version === book.version && !this.data.picking && !this.data.organizing
+    let source = book
+    const revision = getHomeWriteRevision()
+    const isCurrent = () => this.reelRequest === request && this.current(epoch) && !this.data.busy &&
+      this.data.book?.id === source.id && this.data.book.version === source.version && !this.data.picking && !this.data.organizing &&
+      revision === getHomeWriteRevision()
     try {
-      const covers = await Promise.all(items.map(item => readCollectionCover(item.id, this.data.coverRefreshKeys[item.id] || book.version)))
+      // A cached cover can outlive a deletion or a new capsule lock. Revalidate the whole book once.
+      if (!this.freshForReel(source)) {
+        const fresh = await this.loadBook(source.id, epoch, isCurrent)
+        if (!isCurrent()) return
+        if (revision === undefined || !this.bookSnapshot) throw new Error('回忆正在更新')
+        source = fresh
+        const coverRefreshKeys = { ...this.data.coverRefreshKeys }
+        const key = --editedCoverKey
+        for (const item of fresh.items) if (item.hasPhoto && !item.unavailable) coverRefreshKeys[item.id] = key
+        const mark = this.data.bookmark
+        const keep = mark && mark.source === fresh.id && fresh.items.some((item: ReelEntry) =>
+          item.id === mark.id && item.hasPhoto && !item.unavailable && !item.capsuleLocked)
+        this.setData({ book: fresh, coverRefreshKeys, bookmark: keep ? mark : null })
+        if (resume === true && !keep) return
+      }
+      const items = (source.items as ReelEntry[]).filter(item => item.hasPhoto && !item.unavailable && !item.capsuleLocked)
+      const covers = await Promise.all(items.map(item => readCollectionCover(item.id, this.data.coverRefreshKeys[item.id] || source.version)))
       if (!isCurrent()) return
       const candidates = items.flatMap((item, index) => {
         const cover = covers[index]
         const src = cover?.src.trim() || ''
-        return /^https?:\/\/[^\s/]+[^\s]*$/i.test(src) ? [{ item, src, fileID: cover?.fileID || (cover?.original?.startsWith('cloud://') ? cover.original : ''), excerpt: cover?.excerpt || '' }] : []
+        const original = cover?.original?.trim() || ''
+        const printSource = /^(?:https?:\/\/|cloud:\/\/)[^\s/]+[^\s]*$/i.test(original) ? original : cover?.fileID || src
+        return /^https?:\/\/[^\s/]+[^\s]*$/i.test(src) ? [{ item, src, printSource, fileID: printSource.startsWith('cloud://') ? printSource : cover?.fileID, excerpt: cover?.excerpt || '' }] : []
       })
-      const frames = await asyncPool(candidates, 4, async ({ item, src, fileID, excerpt }) => {
+      const frames = await asyncPool(candidates, 4, async ({ item, src, printSource, fileID, excerpt }) => {
         if (!isCurrent()) return null
         // Older book responses only include text and media kinds. Read the missing fields at play time.
-        const details = item.mood === undefined || (!item.voices && item.mediaLabel?.includes('语音'))
-          ? await getMoment(item.id).catch(() => undefined) : undefined
+        const legacy = item.mood === undefined || (!Array.isArray(item.voices) && item.mediaLabel?.includes('语音'))
+        const details = legacy ? await getMoment(item.id, { fresh: true }).catch(() => null) : undefined
         if (details === null || details?.capsuleLocked) return null
-        return { id: item.id, momentId: item.id, src, ...(fileID ? { fileID } : {}), dateLabel: item.momentDate || '',
-          location: item.location?.name || item.location?.address || '', excerpt: item.content || excerpt,
+        return { id: item.id, momentId: item.id, src, printSource, ...(fileID ? { fileID } : {}), dateLabel: item.momentDate || '',
+          location: details?.location?.name || details?.location?.address || item.location?.name || item.location?.address || '',
+          excerpt: item.content ?? excerpt,
           moodLabel: moodLabel(details?.mood ?? item.mood), voice: (details?.voices ?? item.voices)?.[0] }
       })
       if (!isCurrent()) return
@@ -473,7 +514,21 @@ Page({
   },
   inputQuery(event: WechatMiniprogram.Input) {
     const query = event.detail.value
-    this.setData({ query, visibleRows: filterRows(this.candidateRows, query) })
+    this.visibleLimit = CANDIDATE_WINDOW_SIZE
+    this.setData({ query, visibleRows: filterRows(this.candidateRows, query).slice(0, this.visibleLimit) })
+  },
+  onReachBottom() {
+    if (!this.data.ready || !this.data.picking || this.data.busy) return
+    const matches = filterRows(this.candidateRows, this.data.query)
+    const start = this.data.visibleRows.length
+    if (start >= matches.length) return
+    const nextLimit = Math.min(matches.length, start + CANDIDATE_WINDOW_SIZE)
+    this.visibleLimit = nextLimit
+    const patch: Record<string, Entry> = {}
+    matches.slice(start, nextLimit).forEach((row, index) => {
+      patch[`visibleRows[${start + index}]`] = row
+    })
+    this.setData(patch)
   },
   pick() { void this.candidates(false) },
   more() { void this.candidates(true) },
@@ -494,14 +549,24 @@ Page({
       this.candidateRows = append ? this.candidateRows.concat(added) : added
       const hasCandidates = this.candidateRows.length > 0
       if (append) {
-        const patch: Record<string, Entry | MomentsCursor | boolean | null> = { picking: true, organizing: false, hasCandidates, cursor }
+        const patch: Record<string, Entry | Entry[] | MomentsCursor | boolean | null> = { picking: true, organizing: false, hasCandidates, cursor }
         const start = this.data.visibleRows.length
-        filterRows(added, this.data.query).forEach((row, index) => {
-          patch[`visibleRows[${start + index}]`] = row
-        })
+        const priorMatches = filterRows(this.candidateRows.slice(0, this.candidateRows.length - added.length), this.data.query)
+        if (start < priorMatches.length) {
+          const nextLimit = Math.max(this.visibleLimit, start + CANDIDATE_WINDOW_SIZE)
+          this.visibleLimit = nextLimit
+          patch.visibleRows = filterRows(this.candidateRows, this.data.query).slice(0, nextLimit)
+        } else {
+          const addedMatches = filterRows(added, this.data.query)
+          this.visibleLimit = Math.max(this.visibleLimit, start + addedMatches.length)
+          addedMatches.forEach((row, index) => {
+            patch[`visibleRows[${start + index}]`] = row
+          })
+        }
         this.setData(patch)
       } else {
-        this.setData({ picking: true, organizing: false, hasCandidates, query: '', visibleRows: added.slice(), cursor })
+        this.visibleLimit = CANDIDATE_WINDOW_SIZE
+        this.setData({ picking: true, organizing: false, hasCandidates, query: '', visibleRows: added.slice(0, this.visibleLimit), cursor })
       }
     })
   },
@@ -519,7 +584,7 @@ Page({
           if (failure === '合辑不存在') throw error
         }
         if (!this.current(epoch)) return
-        const fresh = await readBook(this.space, book.id)
+        const fresh = await this.loadBook(book.id, epoch)
         if (this.current(epoch)) this.setData({ book: fresh, error: failure })
       } catch (error) {
         if (message(error) !== '合辑不存在') throw error
@@ -538,7 +603,7 @@ Page({
   async reloadAfterMutation(id: string, epoch: number, failure: string) {
     if (!this.current(epoch)) return
     try {
-      const book = await readBook(this.space, id)
+      const book = await this.loadBook(id, epoch)
       if (this.current(epoch)) this.setData({ book, error: failure })
     } catch (error) {
       if (message(error) !== '合辑不存在') throw error

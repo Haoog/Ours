@@ -120,7 +120,7 @@ function fixture({ initial = [], role = 'A', bound = true, theme = 'peach', same
     return page[handler]({ currentTarget: { dataset }, detail })
   }
   return {
-    page, calls, copied, modals, vibration, tree, dispatch, theme: load('services/theme'), store: load(`${pageId}-store`),
+    page, wx, calls, copied, modals, vibration, tree, dispatch, theme: load('services/theme'), store: load(`${pageId}-store`),
     input: (handler, value) => dispatch(handler, { binding: 'bindinput', detail: { value } }),
     actions: () => calls.map(call => call.action),
     serverWrite(nextItems) { items = structuredClone(nextItems); version++ },
@@ -205,12 +205,13 @@ test('原生表单给键盘预留间距，中文候选输入只在超限或禁�
   run.dispatch('newNote')
   const fields = run.tree().filter(node => ['labelInput', 'valueInput'].includes(node.attr?.bindinput))
   assert.deepEqual(fields.map(node => [node.tag, node.attr.cursorSpacing]), [['wx-input', '36'], ['wx-textarea', '36']])
-  const scroll = run.tree().find(node => node.attr?.class === 'lover-form-scroll')
-  assert.equal(scroll?.tag, 'wx-scroll-view')
-  assert.equal(scroll.attr.scrollY, true)
-  assert.equal(scroll.attr.enhanced, true)
+  const form = run.tree().find(node => node.attr?.class === 'lover-form')
+  assert.ok(form && nodes(form).some(node => node.attr?.bindtap === 'saveNote'))
+  assert.ok(!run.tree().some(node => node.tag === 'wx-scroll-view' && node.attr.scrollY))
   const css = fs.readFileSync(path.join(mini, pageId + '.wxss'), 'utf8')
-  assert.match(css, /\.lover-form-scroll\s*\{[^}]*[;{]\s*height:\s*56vh\b/)
+  assert.doesNotMatch(css, /lover-form-scroll|56vh/)
+  const sheet = fs.readFileSync(path.join(mini, 'components/bottom-sheet/bottom-sheet.wxss'), 'utf8')
+  assert.match(sheet, /\.sheet-content\s*\{[^}]*overflow-y:\s*auto/)
   for (const [field, handler, limit] of [['label', 'labelInput', 24], ['value', 'valueInput', 140]]) {
     for (const input of ['n', 'ni', '你好', '👟'.repeat(limit)]) {
       assert.equal(run.input(handler, input), undefined)
@@ -236,6 +237,8 @@ test('打开卡片可置顶、编辑、复制和确认删除，写入传递当�
   run.dispatch('openMenu', { by: { id: 'first' } })
   run.dispatch('copyNote')
   assert.deepEqual(run.copied, ['三分糖'])
+  assert.equal(run.page.data.menuId, '')
+  run.dispatch('openMenu', { by: { id: 'first' } })
   await run.dispatch('togglePin')
   assert.deepEqual(run.calls[1].payload, { noteId: 'first', version: 1, pinned: true, coupleId: 'space' })
   assert.deepEqual(ids(run.page), ['first', 'second'])
@@ -476,4 +479,20 @@ test('跨分类有结果先看全部，无结果带对象、分类和标题新�
   run.dispatch('createFromSearch')
   assert.equal(run.page.data.form.value, '38')
   run.dispatch('closeEditor')
+})
+
+test('迟到的复制成功不关闭新菜单，包括重新打开同一条', async () => {
+  const run = fixture({ initial: [note('a'), note('b')] })
+  await run.page.onShow()
+  let finish
+  run.wx.setClipboardData = options => { finish = options.success }
+  for (const id of ['a', 'b']) {
+    run.dispatch('openMenu', { by: { id: 'a' } })
+    run.dispatch('copyNote')
+    run.page.closeMenu()
+    run.dispatch('openMenu', { by: { id } })
+    finish()
+    assert.equal(run.page.data.menuId, id)
+    run.page.closeMenu()
+  }
 })

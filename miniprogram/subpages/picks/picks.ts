@@ -11,11 +11,14 @@ import {
 } from './picks-store'
 
 import { todayKey } from '../../services/date'
-
-const ticketKey = 'ours_picked_ticket_v1'
+import {
+  clearPastPickedTicket, clearPickedTicketIfMatch, PICKED_TICKET_STORAGE_KEY as ticketKey,
+  readPickedTicketForReopen, syncTodayPickedTicket,
+} from '../../utils/picked-ticket'
 type Ticket = PickFields & { id: string; mode: Mode; photoUrl: string; wishId: string; day: string; pickedAt: number }
 function tickets(): Record<string, Ticket> {
-  const value = wx.getStorageSync(ticketKey)
+  const raw = wx.getStorageSync(ticketKey)
+  const value = typeof raw === 'string' && raw ? JSON.parse(raw) : raw
   return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {}
 }
 
@@ -25,7 +28,7 @@ type Owner = ReturnType<typeof captureCoupleWriteSession>
 type PoolEntry = PickFields & { id: string; photoUrl: string; photoSrc: string; pickedCount: number; label: string; numbered: string; hasCoordinates: boolean }
 type PhotoState = { src: string; failed: boolean; retrying?: boolean; attempt: number }
 type PendingPhoto = { path: string; id: string; uploadedAt: number; owner: { coupleId: string; openid: string } }
-type Form = PickFields & { photoUrl: string; localPhoto: string }
+type Form = PickFields & { addressEdited?: boolean; photoUrl: string; localPhoto: string }
 const modes: { id: Mode; label: string; stamp: string; placeholder: string }[] = [
   { id: 'food', label: '今晚吃什么', stamp: '晚餐签', placeholder: '商家名' },
   { id: 'place', label: '周末去哪', stamp: '出门签', placeholder: '地点名' },
@@ -75,7 +78,7 @@ function toast(title: string): void {
 Page({
   data: {
     themeStyle: getThemeStyle(), dark: isDarkTheme(), modes, mode: modes[0], pool: [] as PoolEntry[],
-    loading: true, ready: false, error: '', editing: false, editId: '', form: blank, canSave: false,
+    loading: true, ready: false, single: false, drawable: false, error: '', editing: false, editId: '', form: blank, canSave: false,
     busy: false, picking: false, drawing: false, rolling: null as PoolEntry | null, result: null as (PoolEntry & { serial: string }) | null, navigating: false,
     ticket: null as Ticket | null, sensorUnavailable: false, restored: false,
     photoStates: {} as Record<string, PhotoState>,
@@ -86,6 +89,28 @@ Page({
   visible: false,
   unloaded: false,
   readRevision: 0,
+  poolSource: null as { owner: Owner; mode: Mode; revision: number } | null,
+  canDraw(): boolean {
+    const { mode, pool, ready, loading, error } = this.data
+    const source = this.poolSource
+    return this.visible && !this.unloaded && !!source && source.owner === this.owner &&
+      source.owner.getCurrent()?.coupleId === source.owner.coupleId && source.mode === mode.id &&
+      source.revision === this.readRevision && ready && !loading && !error && pool.length > 0
+  },
+  syncTicket(ticket: Ticket | null | undefined, mode: Mode, item: PickFields & { id: string; photoUrl?: string; label?: string }) {
+    const owner = this.owner
+    if (!owner?.getCurrent() || !ticket || ticket.mode !== mode || ticket.id !== item.id) return
+    const next = { ...ticket, ...pickFields(item), title: item.title.trim() || item.address.trim() || item.label || '照片签', photoUrl: item.photoUrl || '' }
+    if (syncTodayPickedTicket(owner.coupleId, todayKey(), next)) this.setData({ ticket: next })
+  },
+  invitePartner() {
+    const session = getVerifiedReadySession()
+    if (!this.visible || this.data.loading || this.data.navigating || !this.data.single) return
+    if (session?.status !== 'ready' || !session.openid || !session.coupleId || !session.couple || session.couple.memberB) return this.refresh()
+    this.setData({ navigating: true })
+    wx.navigateTo({ url: '/pages/bind/bind', fail: () => toast('暂时无法打开邀请'),
+      complete: () => { if (!this.unloaded) this.setData({ navigating: false }) } })
+  },
   previewRequest: null as symbol | null,
   drawTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   lastDraws: {} as Partial<Record<Mode, string>>,
@@ -112,14 +137,15 @@ Page({
     syncTheme(this)
     const dark = isDarkTheme()
     if (dark !== this.data.dark) this.setData({ dark })
-    if (!this.owner?.getCurrent() || (!this.data.busy && !this.data.editing && !this.data.result &&
+    if (this.data.loading || !this.owner?.getCurrent() || (!this.data.busy && !this.data.editing && !this.data.result &&
         (this.data.ticket || this.data.mode.id === 'wishes' || !this.pickModel))) return this.refresh()
-    if (this.data.loading && this.pickModel && this.data.mode.id !== 'wishes') this.setData({ loading: false })
+    this.setData({ drawable: this.canDraw() })
   },
   onHide() {
     this.visible = false
     this.stopShakeSensor()
-    this.readRevision++
+    if (this.data.loading) this.readRevision++
+    this.previewRequest = null
     this.stopDraw()
   },
   onUnload() {
@@ -147,12 +173,15 @@ Page({
   async refresh() {
     const revision = ++this.readRevision
     let mode = this.data.mode.id
-    this.setData({ loading: true, error: '' })
+    this.stopDraw()
+    this.poolSource = null
+    this.setData({ loading: true, drawable: false, single: false, error: '' })
     try {
       await getAppInstance().waitBoot()
       const session = getVerifiedReadySession() ?? await syncSession()
       if (revision !== this.readRevision) return
-      const ready = session.status === 'ready' && !!session.coupleId && !!session.couple?.memberB
+      const connected = session.status === 'ready' && !!session.openid && !!session.coupleId && !!session.couple
+      const ready = connected && !!session.couple?.memberB
       if (!ready || !this.owner?.getCurrent()) {
         this.owner = null
         this.pickModel = null
@@ -162,29 +191,29 @@ Page({
         this.resetEditor()
         this.setData({ ticket: null, ready: false, pool: [], result: null, busy: false, navigating: false, photoStates: {} })
       }
-      if (!ready) return
+      if (!ready) {
+        const single = connected && !session.couple?.memberB
+        this.setData({ single, error: single ? '' : '连接尚未就绪' })
+        return
+      }
+      mode = this.data.mode.id
       const owner = this.owner ?? captureCoupleWriteSession()
       this.owner = owner
-      let ticket: Ticket | undefined
-      try {
-        const all = tickets()
-        const stored = all[owner.coupleId]
-        const target = modes.find(row => row.id === stored?.mode)
-        if (stored && stored.day === todayKey() && stored.id && target) {
-          ticket = stored
-          if (this.showTicket || (!this.data.ready && !this.explicitMode)) {
-            mode = target.id
-            this.setData({ mode: target })
-          }
-        } else if (stored) {
-          delete all[owner.coupleId]
-          wx.setStorageSync(ticketKey, all)
-        }
-      } catch { /* Storage faults must not block the draw. */ }
-      this.setData({ ticket: ticket || null })
+      const day = todayKey()
+      const scope = JSON.stringify([session.openid, owner.coupleId, session.role])
+      const ticket = readPickedTicketForReopen(owner.coupleId, day, scope, true)
+      const target = modes.find(row => row.id === ticket?.mode)
+      if (target && (this.showTicket || (!this.data.ready && !this.explicitMode))) {
+        mode = target.id
+        if (target.id !== this.data.mode.id) this.setData({ mode: target, pool: [], result: null, photoStates: {} })
+      }
+      if (!ticket) clearPastPickedTicket(owner.coupleId, day)
+      this.setData({ ticket })
+      let wishesSupported = true
       if (mode === 'wishes') {
         const model = await listOpenWishes()
         if (revision !== this.readRevision || !owner.getCurrent()) return
+        wishesSupported = model.supported !== false
         this.wishVersion = model.version
         this.setData({ pool: model.items.map((wish, index) => poolEntry({ ...blank, id: wish.id, title: wish.title,
           note: wish.note || '', pickedCount: 0 }, index)) })
@@ -193,22 +222,33 @@ Page({
         if (revision !== this.readRevision || !owner.getCurrent()) return
         const model = await listPicks(owner.coupleId)
         if (revision !== this.readRevision || !owner.getCurrent()) return
+        mode = this.data.mode.id
         this.applyPicks(model)
       }
-      this.setData({ ready: true })
+      this.poolSource = { owner, mode, revision }
+      const previous = this.data.result
+      const latest = previous && this.data.pool.find(row => row.id === previous.id)
+      this.setData({ ready: true, result: previous && latest ? { ...latest, serial: previous.serial, pickedCount: Math.max(previous.pickedCount, latest.pickedCount) } : null })
       if (ticket) {
         const found = this.data.pool.find(row => row.id === ticket?.id)
-        let valid = !!found
+        let entry = found
         if (ticket.mode !== mode) {
           try {
-            valid = ticket.mode === 'wishes'
-              ? (await listOpenWishes()).items.some(row => row.id === ticket?.id)
-              : (mode === 'wishes' ? await listPicks(owner.coupleId) : this.pickModel)?.items.some((row: PickItem) => row.id === ticket?.id && row.category === ticket?.mode) || false
+            if (ticket.mode === 'wishes') {
+              const wishes = await listOpenWishes()
+              wishesSupported = wishes.supported !== false
+              const wish = wishes.items.find(row => row.id === ticket?.id)
+              entry = wish && poolEntry({ ...blank, id: wish.id, title: wish.title, note: wish.note || '', pickedCount: 0 }, 0)
+            } else {
+              const model = mode === 'wishes' ? await listPicks(owner.coupleId) : this.pickModel
+              entry = model?.items.filter((row: PickItem) => row.category === ticket?.mode).map(poolEntry).find((row: PoolEntry) => row.id === ticket?.id)
+            }
           } catch { return }
           if (revision !== this.readRevision || !owner.getCurrent()) return
         }
-        if (!valid) this.expireTicket(ticket)
-        else if (this.showTicket && found && ticket.mode === mode) {
+        if (entry) this.syncTicket(ticket, ticket.mode, entry)
+        else if (ticket.mode !== 'wishes' || wishesSupported) this.expireTicket(ticket)
+        if (this.showTicket && found && ticket.mode === mode) {
           this.setData({ result: { ...found, pickedCount: Math.max(1, found.pickedCount, this.wishDrawCounts.get(found.id) || 0), serial: found.numbered.padStart(4, '0') } })
         }
       }
@@ -216,7 +256,10 @@ Page({
     } catch {
       if (revision === this.readRevision) this.setData({ error: mode === 'wishes' ? '暂时读不到心愿清单' : '暂时读不到签筒' })
     } finally {
-      if (revision === this.readRevision) this.setData({ loading: false })
+      if (revision === this.readRevision) {
+        this.setData({ loading: false })
+        this.setData({ drawable: this.canDraw() })
+      }
     }
   },
   applyPicks(model: PickListResponse, mode?: (typeof modes)[number]) {
@@ -237,10 +280,16 @@ Page({
     const mode = modes.find(item => item.id === event.currentTarget.dataset.id)
     if (!mode || mode.id === this.data.mode.id || this.data.busy || this.data.navigating || this.data.editing) return
     this.stopDraw()
-    if (mode.id !== 'wishes' && this.pickModel && this.owner?.getCurrent()) {
-      if (this.data.mode.id === 'wishes') this.readRevision++
+    this.showTicket = false
+    this.explicitMode = true
+    this.poolSource = null
+    this.setData({ drawable: false })
+    if (mode.id !== 'wishes' && this.pickModel && this.owner?.getCurrent() && !this.data.error) {
+      const revision = ++this.readRevision
       this.setData({ loading: false, error: '', result: null })
       this.applyPicks(this.pickModel, mode)
+      this.poolSource = { owner: this.owner, mode: mode.id, revision }
+      this.setData({ drawable: this.canDraw() })
       return
     }
     const readingPicks = this.data.loading && this.data.mode.id !== 'wishes' && mode.id !== 'wishes'
@@ -259,7 +308,7 @@ Page({
       const last = previous
       previous = sample
       const { result, editing, drawing } = this.data
-      if (!last || result || editing || drawing || Date.now() - this.lastDrawAt <= shakeCooldownMs) return
+      if (!this.canDraw() || !last || result || editing || drawing || Date.now() - this.lastDrawAt <= shakeCooldownMs) return
       if (Math.hypot(sample.x - last.x, sample.y - last.y, sample.z - last.z) > shakeThreshold) this.shake()
     }
     this.accelerationListener = listener
@@ -287,9 +336,10 @@ Page({
     if (!this.unloaded && this.data.drawing) this.setData({ drawing: false, rolling: null })
   },
   shake() {
-    const { pool, mode, drawing, loading, busy, editing, navigating } = this.data
+    const { pool, mode, drawing, busy, editing, navigating } = this.data
     const owner = this.owner
-    if (!owner?.getCurrent() || !this.visible || !pool.length || drawing || loading || busy || editing || navigating) return
+    if (!owner || !this.canDraw() || drawing || busy || editing || navigating) return
+    const source = this.poolSource
     this.lastDrawAt = Date.now()
     const alternatives = pool.filter(item => item.id !== this.lastDraws[mode.id])
     const eligible = alternatives.length ? alternatives : pool
@@ -300,7 +350,7 @@ Page({
     let step = 0
     const tick = () => {
       this.drawTimer = undefined
-      if (!this.visible || !owner.getCurrent()) {
+      if (source !== this.poolSource || !this.canDraw()) {
         this.stopDraw()
         return
       }
@@ -339,12 +389,7 @@ Page({
     const owner = this.owner
     if (!owner?.getCurrent()) return
     this.setData({ ticket: null, result: this.data.result?.id === ticket.id ? null : this.data.result })
-    try {
-      const all = tickets()
-      if (all[owner.coupleId]?.pickedAt !== ticket.pickedAt) return
-      delete all[owner.coupleId]
-      wx.setStorageSync(ticketKey, all)
-    } catch { /* Revalidate on next read. */ }
+    clearPickedTicketIfMatch(owner.coupleId, ticket)
   },
   reopenTicket() {
     if (!this.data.ticket || this.data.loading || this.data.drawing || this.data.busy || this.data.editing) return
@@ -354,7 +399,7 @@ Page({
   takeResult() {
     const { result, mode, navigating } = this.data
     const owner = this.owner
-    if (!owner?.getCurrent() || !result || navigating) return
+    if (!owner || !this.canDraw() || !result || navigating || !this.data.pool.some(row => row.id === result.id)) return
     const ticket: Ticket = { ...pickFields(result), title: result.title.trim() || result.label, mode: mode.id, id: result.id, photoUrl: result.photoUrl || '',
       wishId: mode.id === 'wishes' ? result.id : '', day: todayKey(), pickedAt: Date.now() }
     try {
@@ -446,7 +491,7 @@ Page({
   async writeMemory() {
     const owner = this.owner
     const result = this.data.result
-    if (!owner?.getCurrent() || !result || this.data.navigating) return
+    if (!owner || !this.canDraw() || !result || this.data.navigating || !this.data.pool.some(row => row.id === result.id)) return
     this.setData({ navigating: true })
     const mode = this.data.mode.id
     const isCurrent = () => !this.unloaded && this.owner === owner && !!owner.getCurrent()
@@ -540,7 +585,11 @@ Page({
     const value = event.detail.value
     if (key === 'title') this.setForm({ ...form, title: within(value, 50) })
     if (key === 'note') this.setForm({ ...form, note: within(value, 120) })
-    if (key === 'address') this.setForm({ ...form, address: within(value, 120), latitude: null, longitude: null })
+    if (key === 'address') {
+      const address = within(value, 120)
+      this.setForm({ ...form, address, addressEdited: !!address.trim() && form.latitude !== null,
+        ...(!address.trim() ? { latitude: null, longitude: null } : {}) })
+    }
   },
   clearCoordinates() {
     if (!this.data.busy) this.setForm({ ...this.data.form, latitude: null, longitude: null })
@@ -554,7 +603,7 @@ Page({
       if (this.unloaded || !owner.getCurrent() || this.owner !== owner) return
       const form = this.data.form
       this.setForm({ ...form, title: form.title.trim() ? form.title : within(result.name, 50),
-        address: within(result.address || result.name, 120), latitude: result.latitude, longitude: result.longitude })
+        address: within(result.address || result.name, 120), addressEdited: false, latitude: result.latitude, longitude: result.longitude })
     } catch (error) {
       if (this.visible && !cancelled(error as WechatMiniprogram.GeneralCallbackResult)) toast('暂时无法选点，可以手填地址')
     } finally {
@@ -597,6 +646,7 @@ Page({
     const id = base?.id || this.addId
     const isCurrent = () => !this.unloaded && this.owner === owner && !!owner.getCurrent()
     const payload = pickFields(form)
+    const ticket = this.data.ticket
     this.setData({ busy: true })
     try {
       await this.drawWrites
@@ -627,6 +677,7 @@ Page({
           photoUrl: item.photoUrl || item.photoFileId })
       }
       if (!isCurrent()) return
+      if (base) this.syncTicket(ticket, mode.id, item)
       if (!sameFields(item, payload)) {
         this.editBase = item
         this.setData({ editId: id })
@@ -664,7 +715,8 @@ Page({
       if (!this.canChange(base)) throw new Error('这条签已变更，请重新查看')
       await deletePick(owner.coupleId, base.id, this.pickModel.version)
       if (isCurrent()) {
-        if (this.data.ticket?.id === base.id) this.expireTicket(this.data.ticket)
+        const ticket = this.data.ticket
+        if (ticket && ticket.id === base.id && ticket.mode === base.category) this.expireTicket(ticket)
         const key = base.category + ':' + base.id
         const draft = this.drafts.get(key)
         if (draft?.photo) this.queuePhotoCleanup(draft.photo)

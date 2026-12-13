@@ -45,7 +45,7 @@ function compileTemplate(t) {
 
 const nodes = node => node && typeof node === 'object' ? [node, ...(node.children ?? []).flatMap(nodes)] : []
 
-function setup({ cached = false, createVideoContext } = {}) {
+function setup({ cached = false, createVideoContext, createIntersectionObserver } = {}) {
   let definition
   const requests = []
   const toasts = []
@@ -80,7 +80,7 @@ function setup({ cached = false, createVideoContext } = {}) {
         },
       }
     },
-    wx: { showToast: ({ title }) => toasts.push(title), createVideoContext },
+    wx: { showToast: ({ title }) => toasts.push(title), createVideoContext, createIntersectionObserver },
   })
 
   function mount(props = {}) {
@@ -157,6 +157,53 @@ function setup({ cached = false, createVideoContext } = {}) {
   }
   return { mount, requests, toasts, takeRequest, invalidated, urls, startupTimers }
 }
+
+test('离屏 200ms 停止实况和待签链，短暂滚出可恢复，停止和卸载撤销监听', async () => {
+  const observers = []
+  let pauses = 0
+  const app = setup({ createVideoContext: () => ({ pause() { pauses++ } }),
+    createIntersectionObserver() {
+      const observer = { relativeToViewport() { return this }, observe(selector, listener) {
+        this.selector = selector
+        this.ratio = intersectionRatio => listener({ intersectionRatio })
+      }, disconnect() { this.closed = true } }
+      observers.push(observer)
+      return observer
+    } })
+  const photo = app.mount({ video: cloudVideo })
+  assert.equal(observers.length, 0)
+  const pending = photo.tap()
+  const [first] = observers
+  assert.equal(first.selector, '.live-photo')
+  first.ratio(0)
+  const exit = () => [...app.startupTimers.values()].find(timer => timer.delay === 200)
+  const late = exit()
+  first.ratio(0.01)
+  assert.equal(exit(), undefined)
+  late.callback()
+  assert.equal(photo.data.resolving, true)
+  first.ratio(0)
+  exit().callback()
+  app.takeRequest(cloudVideo).resolve(firstUrl)
+  await pending
+  assertPlayback(photo)
+  assert.equal(first.closed, true)
+  first.ratio(1)
+  assertPlayback(photo)
+  photo.setProperty('video', 'wxfile://live.mp4')
+  await photo.tap()
+  observers[1].ratio(0)
+  exit().callback()
+  assert.equal(pauses, 1)
+  assertPlayback(photo)
+  assert.equal(observers[1].closed, true)
+  await photo.tap()
+  observers[2].ratio(0)
+  photo.detach()
+  assert.ok(observers.every(entry => entry.closed))
+  assert.equal(app.startupTimers.size, 0)
+  assert.deepEqual(app.toasts, [])
+})
 
 function assertPlayback(photo, src = '', message = '组件播放状态或链接不符合预期') {
   assert.deepEqual([photo.data.playing, photo.data.playSrc], [Boolean(src), src], message)

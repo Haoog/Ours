@@ -30,6 +30,19 @@ function scenario(draft, { draftWait, failSave, rejectFirstWrite, writeMoment } 
   const clears = []
   const toasts = []
   let definition, modal, completeFetch, failFetch, chosenMedia = 0
+  const draftWriter = {
+    newPublishId: () => 'new-id',
+    hasUnavailableComposeDraftMedia: () => false,
+    saveComposeDraft: async data => {
+      if (failSave) throw new Error('local storage full')
+      saves.push(structuredClone(data))
+    },
+    async queueUnchangedComposeDraftRemoval(id, editId, canCommit) {
+      if (canCommit()) clears.push([id, editId])
+      return false
+    },
+    clearComposeDraft: (id, editId) => { clears.push([id, editId]) },
+  }
   const modules = {
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
     '../../services/page-boot': { ensureCloudReadyState: async () => 'ready' },
@@ -55,20 +68,10 @@ function scenario(draft, { draftWait, failSave, rejectFirstWrite, writeMoment } 
       },
     },
     '../../services/compose-draft': {
-      newPublishId: () => 'new-id',
-      hasUnavailableComposeDraftMedia: () => false,
       readComposeDraft: () => typeof draft === 'function' ? draft() : draft,
       waitForComposeDraftSave: () => draftWait,
-      saveComposeDraft: async data => {
-        if (failSave) throw new Error('local storage full')
-        saves.push(structuredClone(data))
-      },
-      async queueUnchangedComposeDraftRemoval(id, editId, canCommit) {
-        if (canCommit()) clears.push([id, editId])
-        return false
-      },
-      clearComposeDraft: (id, editId) => { clears.push([id, editId]) },
     },
+    './compose-draft-writer': draftWriter,
     '../../services/date': { todayKey: () => today, msUntilNextBusinessDay: () => 60_000 },
     '../../utils/moment-time': { formatMomentDateLabel: date => date },
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },

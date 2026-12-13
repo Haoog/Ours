@@ -13,12 +13,27 @@ const SIZE_TIMEOUT_MS = 8000
 const MEDIA_PROBE_BUDGET_MS = 30000
 const MEDIA_IDLE_TIMEOUT_MS = 15000
 
+function isGlobalMediaSignError(error) {
+  const code = String(error?.code || error?.errCode || '')
+  if (/^(?:ETIMEDOUT|ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|EAI_AGAIN|ENETUNREACH|ENOTFOUND|ESOCKETTIMEDOUT|EHOSTUNREACH|ERR_NETWORK|ABORT_ERR|UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL_SERVER_ERROR|SYS_ERR|SYSTEM_ERROR|-1|-501001|-501002|-504002)$/i.test(code)) {
+    return true
+  }
+  if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return true
+  const message = `${error?.message || ''} ${error?.errMsg || ''}`
+  return /\b(?:ETIMEDOUT|ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|EAI_AGAIN|ENETUNREACH|ENOTFOUND|ESOCKETTIMEDOUT|EHOSTUNREACH|DEADLINE_EXCEEDED|UNAVAILABLE|INTERNAL_SERVER_ERROR)\b|timed?\s*out|socket hang up|network\s*(?:error|timeout|unavailable)|temporarily unavailable|service unavailable|system error|网络超时|服务暂时不可用/i.test(message)
+}
+
 async function mediaURLs(cloud, inspected, remaining, onReady) {
+  let abortedByGlobalError = false
   async function resolve(batch) {
-    if (remaining() <= 0) return
+    if (remaining() <= 0 || abortedByGlobalError) return
     let result
     try { result = await cloud.getTempFileURL({ fileList: batch.map(({ file }) => file.fileID) }) }
-    catch {
+    catch (error) {
+      if (isGlobalMediaSignError(error)) {
+        abortedByGlobalError = true
+        return
+      }
       if (batch.length > 1) {
         const middle = Math.floor(batch.length / 2)
         await resolve(batch.slice(0, middle))
@@ -43,7 +58,7 @@ async function mediaURLs(cloud, inspected, remaining, onReady) {
     }
     if (ready.length) onReady(ready)
   }
-  for (let i = 0; i < inspected.length && remaining() > 0; i += URL_BATCH) {
+  for (let i = 0; i < inspected.length && remaining() > 0 && !abortedByGlobalError; i += URL_BATCH) {
     await resolve(inspected.slice(i, i + URL_BATCH))
   }
 }
@@ -233,14 +248,22 @@ function budgetForPlan(plan, records, files) {
   return archiveBytes > MAX_ARCHIVE_BYTES ? 'ZIP 总大小超过网页版每批上限' : ''
 }
 
+function backupCoverForMoments(cover, included) {
+  if (cover?.source !== 'moment' || included.has(cover.sourceMomentId)) return cover
+  const { sourceMomentId, sourceImageFileID, sourceDate, sourceExcerpt, ...derivative } = cover
+  return derivative
+}
+
 async function planBackupBatches(cloud, records, collectFileIDs, files) {
   const inspected = await inspectMedia(cloud, files)
   const sizes = new Map(inspected.map(({ file, size }) => [file.fileID, size]))
   const plan = (selected, ids) => {
-    if (selected.space.curatedBooks?.length) {
+    if (selected.space.curatedBooks?.length || selected.space.cover) {
       const included = new Set(selected.moments.map(row => row._id))
-      const curatedBooks = selected.space.curatedBooks.map(book => ({ ...book, ids: book.ids.filter(id => included.has(id)) }))
-      selected = { ...selected, space: { ...selected.space, curatedBooks } }
+      const space = { ...selected.space }
+      if (space.curatedBooks) space.curatedBooks = space.curatedBooks.map(book => ({ ...book, ids: book.ids.filter(id => included.has(id)) }))
+      if (space.cover) space.cover = backupCoverForMoments(space.cover, included)
+      selected = { ...selected, space }
     }
     const manifest = [...ids].map((fileID, index) => {
       const entry = mediaEntry(fileID, index)
@@ -272,11 +295,12 @@ async function planBackupBatches(cloud, records, collectFileIDs, files) {
     }
   }
   if (!units.length) throw new Error(`无法拆分备份：${full.error}`)
-  const avatarIDs = [records.space.memberA?.avatarUrl, records.space.memberB?.avatarUrl].filter(id => sizes.has(id))
+  const spaceIDs = [records.space.memberA?.avatarUrl, records.space.memberB?.avatarUrl, records.space.cover?.fileID]
+    .filter(id => sizes.has(id))
   const candidate = (start, end) => {
     const selected = { ...records }
     for (const list of LISTS) selected[list] = []
-    const ids = new Set(avatarIDs)
+    const ids = new Set(spaceIDs)
     for (let i = start; i < end; i++) {
       const { list, record, children } = units[i]
       selected[list].push(record)
@@ -472,7 +496,7 @@ function selectBackupRecords(records, range) {
 function summarizeWebMigration(records, files) {
   const sizes = new Map(files.map(file => [file.fileID, file.size]))
   const reasons = [
-    ['kind', '系统记录'], ['voice', '含语音'], ['live', '含实况照片'],
+    ['kind', '系统记录'], ['voice', '纯语音'], ['live', '无可用实况轨道'],
     ['count', '媒体超过 9 个'], ['size', '单个媒体超过 100 MiB'],
     ['text', '文字超过 10000 字'], ['shape', '文字或媒体引用格式无效'],
     ['empty', '没有可迁移的文字或媒体'],
@@ -484,20 +508,35 @@ function summarizeWebMigration(records, files) {
     const lists = ['images', 'videos', 'voices', 'livePhotos'].map(key => record[key] == null || record[key] === '' ? [] : record[key])
     const [images, videos, voices, livePhotos] = lists
     let reason
-    if (record.kind !== 'post') reason = 'kind'
+    if ((record.kind !== undefined && record.kind !== 'post') || record.systemKind) reason = 'kind'
     else if (typeof content === 'string' && content.length > 10000) reason = 'text'
     else if (lists.some(value => !Array.isArray(value)) || (content != null && typeof content !== 'string')) reason = 'shape'
-    else if (voices.length) reason = 'voice'
-    else if (livePhotos.length) reason = 'live'
     else {
       const references = [...images, ...videos]
       if (videoCover != null && videoCover !== '' && !images.includes(videoCover)) references.push(videoCover)
+      const invalidVoice = voices.some(item => !item || typeof item !== 'object' || typeof item.fileID !== 'string' || !sizes.has(item.fileID))
+      const invalidLive = livePhotos.some(item => !item || typeof item !== 'object' ||
+        (item.cover != null && item.cover !== '' && typeof item.cover !== 'string') ||
+        (item.video != null && item.video !== '' && typeof item.video !== 'string'))
       if (references.length > 9) reason = 'count'
-      else if (references.some(id => typeof id !== 'string' || !sizes.has(id))) reason = 'shape'
+      else if (invalidVoice || invalidLive || references.some(id => typeof id !== 'string' || !sizes.has(id))) reason = 'shape'
       else if (references.some(id => sizes.get(id) > 100 * MiB)) reason = 'size'
-      else if (references.length || !record._id || !record.coupleId || record.mediaItems || record.mediaBytes) preview++
-      else if (!content?.trim()) reason = 'empty'
-      else textOnly++
+      else {
+        const seen = new Set(references)
+        let liveMedia = 0
+        for (const id of [...livePhotos.map(item => item.cover), ...livePhotos.map(item => item.video)]) {
+          if (typeof id === 'string' && id && !seen.has(id) && sizes.has(id) &&
+              !(sizes.get(id) > 100 * MiB) && references.length + liveMedia < 9) {
+            seen.add(id)
+            liveMedia++
+          }
+        }
+        if (references.length || liveMedia || !record._id || !record.coupleId || record.mediaItems || record.mediaBytes) preview++
+        else if (content?.trim()) textOnly++
+        else if (voices.length) reason = 'voice'
+        else if (livePhotos.length) reason = 'live'
+        else reason = 'empty'
+      }
     }
     if (reason) counts.set(reason, (counts.get(reason) || 0) + 1)
   }
@@ -517,4 +556,4 @@ function backupBatchSummary(batch) {
   }
 }
 
-module.exports = { zipBackupPart, planFiles, planBackupBatches, mediaEntry, PART_BYTES, selectBackupRecords, summarizeWebMigration, backupBatchSummary }
+module.exports = { zipBackupPart, planFiles, planBackupBatches, backupCoverForMoments, mediaEntry, PART_BYTES, selectBackupRecords, summarizeWebMigration, backupBatchSummary }

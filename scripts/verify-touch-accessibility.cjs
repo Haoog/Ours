@@ -34,7 +34,7 @@ function runTs(file, wx, globals = {}, mocks = {}) {
   const code = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText
-  vm.runInNewContext(code, { exports, wx, require: () => imports, ...globals })
+  vm.runInNewContext(code, { exports, wx, setTimeout, clearTimeout, require: () => imports, ...globals })
   return exports
 }
 
@@ -49,6 +49,142 @@ const nodes = node => node && typeof node === 'object' ? [node, ...(node.childre
 const classes = (root, name) => nodes(root).filter(node => node.attr?.class?.split(/\s+/).includes(name))
 const attrs = (root, name) => classes(root, name)[0].attr
 const touch = (clientX, clientY, dataset = {}) => ({ touches: [{ clientX, clientY }], currentTarget: { dataset } })
+
+function sharedComponent(name, globals, mocks) {
+  let definition
+  runTs(path.join(mini, 'components', name, `${name}.ts`), {}, {
+    ...globals, Component: value => { definition = value },
+  }, mocks)
+  const instance = { ...definition.methods, data: { ...definition.data },
+    properties: Object.fromEntries(Object.entries(definition.properties).map(([key, prop]) => [key, prop.value])),
+    setData(patch) { Object.assign(this.data, patch) },
+  }
+  return { instance, definition }
+}
+
+function verifySheetAndDivider() {
+  const { instance: nav } = sharedComponent('nav-bar')
+  const draw = renderPage('nav-bar', 'components')
+  assert.equal(nav.properties.divider, true)
+  const glass = draw({ ...nav.properties, divider: false })
+  assert.equal(classes(glass, 'nav-bar--no-divider').length, 1)
+  assert.equal(classes(glass, 'nav-bar--translucent').length, 1)
+  assert.equal(classes(glass, 'nav-bar--borderless').length, 0)
+  assert.equal(classes(draw({ ...nav.properties, borderless: true }), 'nav-bar--borderless').length, 1)
+  const pending = new Set()
+  const { instance: sheet, definition } = sharedComponent('bottom-sheet', {
+    setTimeout(fn) { pending.add(fn); return fn }, clearTimeout(fn) { pending.delete(fn) },
+  })
+  const closes = []
+  sheet.triggerEvent = name => closes.push([name, sheet.data.dragY])
+  Object.assign(sheet.properties, { visible: true, draggable: true })
+  definition.lifetimes.attached.call(sheet)
+  const pull = dy => {
+    sheet.onGripStart({ ...touch(0, 0), timeStamp: 0 })
+    sheet.onGripMove(touch(0, dy))
+    sheet.onGripEnd({ changedTouches: touch(0, dy).touches, timeStamp: 300, touches: [] })
+  }
+  pull(32)
+  assert.equal(sheet.data.dragY, 0)
+  pull(85)
+  assert.deepEqual(closes, [['close', 85]])
+  assert.equal(sheet.data.dragY, 85)
+  sheet.properties.visible = false
+  definition.observers.visible.call(sheet, false)
+  assert.equal(sheet.data.dragY, 0)
+  assert.equal(pending.size, 0)
+  sheet.properties.visible = true
+  pull(90)
+  assert.equal(pending.size, 1)
+  for (const reset of pending) reset()
+  assert.equal(sheet.data.dragY, 0)
+  pull(100)
+  definition.lifetimes.detached.call(sheet)
+  assert.equal(sheet.data.dragY, 0)
+  assert.equal(pending.size, 0)
+  console.log('底板立即关闭、父级拒绝复位、卸载清理和独立分隔线通过')
+}
+verifySheetAndDivider()
+
+async function verifyCoverRecovery() {
+  const timers = new Map()
+  const clock = {
+    setTimeout(fn, delay) { timers.set(fn, delay); return fn }, clearTimeout(fn) { timers.delete(fn) },
+  }
+  const advance = async delay => {
+    assert.deepEqual([...timers.values()], [delay])
+    const [fn] = timers.keys()
+    timers.delete(fn)
+    await fn()
+    await Promise.resolve()
+  }
+  const session = { status: 'ready', coupleId: 'space', openid: 'reader', role: 'A' }
+  const getSession = () => session
+  const reads = []
+  const service = runTs(path.join(mini, 'services/collection-covers.ts'), {}, clock, {
+    getSession, captureCoupleWriteSession: () => ({ ...session, getCurrent: getSession }),
+    async callOurs(_, { ids }) {
+      reads.push(ids[0])
+      if (ids[0] === 'missing') throw new Error('offline')
+      return [{ id: ids[0], src: 'https://example.test/shared.jpg', excerpt: '' }]
+    },
+  })
+  const { instance: cover, definition } = sharedComponent('collection-cover', clock, { ...service, getSession })
+  let observe
+  cover.createIntersectionObserver = () => ({ relativeToViewport() { return this },
+    observe(_, fn) { observe = ratio => fn({ intersectionRatio: ratio }) }, disconnect() {} })
+  Object.assign(cover.properties, { sourceId: 'reader', lead: true, photo: true, hideExcerpt: true })
+  definition.lifetimes.ready.call(cover)
+  observe(1)
+  await advance(24)
+  const draw = renderPage('collection-cover', 'components')
+  const render = patch => draw({ ...cover.data, ...cover.properties, ...patch })
+  const error = () => {
+    const image = attrs(render(), 'jacket__image')
+    return { currentTarget: { dataset: { src: image['data-src'], attempt: image['data-attempt'] } } }
+  }
+  const first = error()
+  cover.onImageError(first)
+  assert.equal(classes(render(), 'jacket--photo').length, 1)
+  assert.equal(classes(render(), 'jacket--placeholder').length, 1)
+  assert.equal(classes(render({ lead: false, fill: true }), 'jacket__mark').length, 0)
+  for (const fill of [true, false]) {
+    const card = render({ lead: false, compact: true, fill })
+    assert.equal(nodes(card).find(node => node.tag === 'wx-ui-icon').attr.name, fill ? 'pin' : 'book')
+  }
+  observe(0)
+  assert.equal(timers.size, 0)
+  observe(1)
+  await advance(600)
+  await advance(24)
+  assert.deepEqual(reads, ['reader', 'reader'], '重试绕过图片失败的 60 秒缓存')
+  cover.onImageError(first)
+  assert.equal(cover.data.photoFailed, false)
+  cover.onImageError(error())
+  observe(0)
+  observe(1)
+  assert.equal(timers.size, 0)
+  cover.properties.sourceId = 'missing'
+  cover.updateCover()
+  await advance(24)
+  definition.pageLifetimes.hide.call(cover)
+  assert.equal(timers.size, 0)
+  definition.pageLifetimes.show.call(cover)
+  await advance(600)
+  await advance(24)
+  assert.equal(timers.size, 0)
+  assert.deepEqual(reads, ['reader', 'reader', 'missing', 'missing'])
+  cover.properties.sourceId = 'new'
+  cover.updateCover()
+  await advance(24)
+  cover.onImageError(first)
+  assert.equal(cover.data.photoFailed, false)
+  cover.onImageError(error())
+  definition.lifetimes.detached.call(cover)
+  assert.equal(timers.size, 0)
+  console.log('合辑封面四种占位、过期事件、失败缓存与视口单次重试通过')
+}
+verifyCoverRecovery().catch(error => { console.error(error); process.exitCode = 1 })
 
 function verifyHomeAndProfileControls() {
   const renderProfile = renderPage('profile')
@@ -159,7 +295,8 @@ function verifyHomeAndProfileControls() {
     ['wx-button', 'onOpenPicks', '今日签筒，今晚吃什么 · 周末去哪，摇一签', true])
   assert.ok(picks.attr.class.split(/\s+/).includes('home-ritual-button'))
   assert.match(fs.readFileSync(pageFile('home', 'wxss'), 'utf8'), /button\.home-ritual-button\s*\{[^}]*min-height:\s*44px;/)
-  const [button] = classes(tree, 'memory-prompt')
+  assert.equal(classes(tree, 'home-compose').length, 0)
+  const [button] = classes(renderHome({ ready: true, recentError: '加载失败' }), 'memory-prompt--new')
   assert.equal(button.tag, 'wx-button')
   assert.equal(button.attr.ariaLabel, '记录一条回忆')
   assert.equal(button.attr.bindtap, 'onTapCompose')
@@ -313,10 +450,21 @@ for (const [searchKeyword, draftKeyword, label, caption] of [
     buildTimelineRows: () => [],
     getMomentsBriefStats: async () => ({ total: 3 }),
   })
+  page.pageVisible = true
   page.setData({
     ...moments, searchKeyword, draftKeyword, filterTag: 'travel',
     locationKey: '30,121', contextLabel: '周末地点', dateYear: 2026, dateMonth: 11,
   })
+  if (draftKeyword !== page.data.submittedKeyword) {
+    const editing = classes(renderMoments(page.data), 'search-bar')[0]
+    const restore = attrs(editing, 'search-bar__clear')
+    assert.equal(restore.ariaLabel, '恢复已提交的关键词')
+    assert.equal(restore.bindtap, 'onRestoreSearchInput')
+    assert.equal(classes(editing, 'search-bar__submit').length, draftKeyword ? 1 : 0)
+    page[restore.bindtap]({ currentTarget: { dataset: { actionRevision: restore['data-action-revision'], inputRevision: restore['data-input-revision'] } } })
+    assert.deepEqual(queries, [])
+    assert.equal(page.data.draftKeyword, '周末')
+  }
   const rendered = renderMoments(page.data)
   const bar = classes(rendered, 'search-bar')[0]
   const clear = classes(bar, 'search-bar__clear').filter(node => node.attr.bindtap === 'onClearSearch')
@@ -556,6 +704,14 @@ for (const { id } of theme.THEME_OPTIONS) {
       labels.map((_label, index) => index === selected ? component.data.selectedInk : component.data.mutedInk))
   }
   const colorAt = token => theme.getThemeColor(token, id)
+  if (id === 'darkroom') {
+    assert.match(fs.readFileSync(path.join(mini, 'app.wxss'), 'utf8'), /\.page\s*\{[^}]*color:\s*var\(--c-text\)/)
+    assert.match(fs.readFileSync(pageFile('home', 'wxss'), 'utf8'), /button\.desk-sheet__send\[disabled\]\s*\{[^}]*background: var\(--c-surface-soft\);[^}]*color: var\(--c-muted\);/)
+    const ink = contrast(colorAt('--c-text'), colorAt('--c-surface'))
+    const disabled = contrast(colorAt('--c-muted'), colorAt('--c-surface-soft'))
+    assert.ok(ink >= 4.5 && disabled >= 4.5)
+    console.log('暗房正文与禁用发送对比度', ink.toFixed(2), disabled.toFixed(2))
+  }
   const customRatios = [0, 255].flatMap(backdrop => {
     const tabPaper = overlay(colorAt('--c-surface'), tabOpacity, backdrop)
     const navPaper = overlay(colorAt('--c-bg'), navOpacity, backdrop)
@@ -633,25 +789,51 @@ const recapPage = loadPage('moments', {
 recapPage.pageVisible = true
 recapPage.currentLikeOwner = () => recapPage.likeOwner
 recapPage.setData({ bootState: 'ready', viewMode: 'recap', recapYear: 2025 })
-const [zine] = classes(renderMoments(recapPage.data), 'year-imprint__zine')
+const [imprintHost] = nodes(renderMoments(recapPage.data)).filter(node => node.tag === 'wx-year-imprint')
+assert.ok(imprintHost, 'moments.wxml mounts extracted year-imprint host component')
+assert.equal(imprintHost.attr.year, 2025)
+assert.equal(imprintHost.attr['bind:openzine'], 'onYearImprintOpenZine')
+const yearImprintDir = path.join(__dirname, '../miniprogram/subpages/zine/components/year-imprint')
+const renderYearImprint = renderTemplate(path.join(yearImprintDir, 'year-imprint.wxml'))
+const [zine] = classes(renderYearImprint({ year: 2025, years: [2025], yearIndex: 0 }), 'year-imprint__zine')
 assert.deepEqual([zine.tag, zine.attr.ariaLabel, zine.attr.bindtap], ['wx-button', '翻阅 2025 年度特刊', 'onOpenZine'])
+recapPage.setData({ yearImprintState: 'failed' })
+const [fallbackZine] = classes(renderMoments(recapPage.data), 'year-imprint__zine')
+assert.deepEqual([fallbackZine.tag, fallbackZine.attr.ariaLabel, fallbackZine.attr.bindtap], ['wx-button', '翻阅 2025 年度特刊', 'onOpenZine'])
 assert.equal(classes(timeline, 'year-imprint__zine').length, 0)
-const openZine = year => recapPage[zine.attr.bindtap]({ currentTarget: { dataset: { year } } })
+const openZine = year => recapPage.onYearImprintOpenZine({ detail: { year } })
 openZine(2026)
 assert.equal(zineVisits.length, 0)
 openZine(zine.attr['data-year'])
 openZine(zine.attr['data-year'])
 assert.deepEqual(zineVisits.map(({ url }) => url), ['/subpages/zine/zine?year=2025'])
 zineVisits[0].fail()
-openZine(zine.attr['data-year'])
+openZine(fallbackZine.attr['data-year'])
 assert.equal(zineVisits.length, 2)
 assert.deepEqual(zineToasts, ['未能打开年度特刊，请重试'])
 
+recapPage.setData({ viewMode: 'map', embeddedMapActivated: true, embeddedMapState: 'loading' })
+const [embeddedMapHost] = nodes(renderMoments(recapPage.data)).filter(node => node.tag === 'wx-embedded-map')
+assert.ok(embeddedMapHost, 'moments.wxml mounts extracted embedded-map host component')
+assert.equal(embeddedMapHost.attr['bind:openfootprint'], 'onEmbeddedMapOpenFootprint')
+const embeddedMapDir = path.join(__dirname, '../miniprogram/subpages/map/components/embedded-map')
+const renderEmbeddedMap = renderTemplate(path.join(embeddedMapDir, 'embedded-map.wxml'))
+const [embeddedOpenFootprint] = classes(renderEmbeddedMap({ active: true, mapEmpty: false, places: [], selectedMapPlace: null }), 'map-overview-action')
+assert.equal(embeddedOpenFootprint.tag, 'wx-button')
+recapPage.setData({ embeddedMapState: 'failed' })
+const fallbackBtns = classes(renderMoments(recapPage.data), 'map-fallback__btn')
+assert.equal(fallbackBtns.length, 2)
+assert.deepEqual(fallbackBtns.map(node => [node.tag, node.attr.bindtap]), [
+  ['wx-button', 'onRetryEmbeddedMapMount'],
+  ['wx-button', 'onOpenFullFootprint'],
+])
+assert.match(fs.readFileSync(path.join(embeddedMapDir, 'embedded-map.wxss'), 'utf8'), /\.map-station-actions button\.map-station-action,[\s\S]*min-height:\s*44px;/)
+
 for (const navigating of [false, true]) {
-  const home = renderPage('home')({ ready: true, navigating, hasRecent: true, recent: [
+  const home = renderPage('home')({ ready: true, navigating, hasRecent: true, recentLoaded: true, canContinueDraft: true, recent: [
     { id: 'fixture', coverState: 'error', coverToken: 1 },
   ] })
-  for (const [name, label] of [['memory-prompt', '记录一条回忆'], ['recent__more', '全部回忆'], ['recent-card__cover-retry', '重试加载回忆封面']]) {
+  for (const [name, label] of [['memory-prompt--new', '记录一条回忆'], ['recent__more', '全部回忆'], ['recent-card__cover-retry', '重试加载回忆封面']]) {
     const [control] = classes(home, name)
     assert.equal(control.tag, 'wx-button')
     assert.equal(control.attr.ariaLabel, label)
@@ -684,22 +866,22 @@ for (const character of ['👩🏽‍💻', '🇨🇳', 'e\u0301', '9\uFE0F\u20E
   assert.equal(truncateText(sample, 3, '…'), sample)
 }
 const { pages, preloadRule, subpackages } = JSON.parse(fs.readFileSync(path.join(mini, 'app.json'), 'utf8'))
-for (const name of ['wishes', 'lover-notes', 'picks', 'zine']) {
+for (const name of ['wishes', 'lover-notes', 'picks', 'zine', 'cover']) {
   assert.deepEqual(subpackages.find(pkg => pkg.name === name), { root: `subpages/${name}`, name, pages: [name] })
 }
 assert.deepEqual(pages, [
   'pages/home/home',
   'pages/moments/moments',
   'pages/profile/profile',
-  'pages/setup/setup',
 ])
+assert.deepEqual(subpackages.find(pkg => pkg.name === 'setup'), { root: 'pages/setup', name: 'setup', pages: ['setup'] })
 assert.deepEqual(preloadRule, {
-  'pages/home/home': { network: 'all', packages: ['moment-detail', 'compose', 'anniversaries', 'wishes', 'curated', 'picks'] },
+  'pages/home/home': { network: 'all', packages: ['moment-detail', 'compose'] },
   'pages/moments/moments': { network: 'all', packages: ['moment-detail', 'compose', 'curated', 'map', 'zine'] },
   'pages/profile/profile': { network: 'all', packages: ['anniversaries', 'map', 'bind', 'wishes', 'lover-notes', 'picks', 'zine', 'curated'] },
 })
 for (const { packages } of Object.values(preloadRule)) {
-  for (const name of ['backup', 'subpages/backup', 'cos-trial']) assert.ok(!packages.includes(name), `禁止预载 ${name}`)
+  for (const name of ['setup', 'pages/setup', 'backup', 'subpages/backup', 'cos-trial']) assert.ok(!packages.includes(name), `禁止预载 ${name}`)
 }
 console.log('Home, setup and profile native actions, legacy character boundaries, main package pages and all-network preload rules verified')
 
@@ -723,6 +905,7 @@ async function verifyWishes() {
     getAppInstance: () => ({ waitBoot() {} }),
     getVerifiedReadySession: () => session,
     captureCoupleWriteSession: () => owner,
+    readPickedTicketSnapshot: () => undefined,
     listWishes: async () => response,
     async updateWish(payload) {
       writes.push(payload)
@@ -731,11 +914,17 @@ async function verifyWishes() {
         throw new Error('心愿清单版本冲突，请刷新后再试')
       }
       response = { ...response, version: 4, items: [{ ...response.items[0], title: payload.title }, done] }
+      return { version: response.version, item: response.items[0] }
     },
     prepareWishFulfillDraft(draft) { handoffs.push(draft); return { token: 'wish/1', cancel() {} } },
   })
   page.setData = patch => Object.assign(page.data, patch)
   await page.onShow()
+  assert.equal(page.data.ready, false, '缺少 openid 时不得展示心愿清单')
+  assert.equal(classes(draw(page.data), 'wish-ticket__cover').length, 0)
+  session.openid = 'member-a'
+  await page.onShow()
+  assert.equal(page.data.bound, true)
   const tree = draw(page.data)
   const [back] = classes(tree, 'wish-nav__back')
   assert.deepEqual([back.tag, back.attr.ariaLabel, back.attr.bindtap], ['wx-button', '返回', 'onBack'])
@@ -747,7 +936,12 @@ async function verifyWishes() {
   const stylesheet = fs.readFileSync(file.replace(/\.ts$/, '.wxss'), 'utf8')
   assert.match(stylesheet, /button\.wish-button\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/)
   assert.match(fs.readFileSync(pageFile('home', 'wxss'), 'utf8'), /button\.home-ritual-button\s*\{[^}]*min-height:\s*44px;/)
-  assert.match(fs.readFileSync(pageFile('moments', 'wxss'), 'utf8'), /button\.year-imprint__zine\s*\{[^}]*min-height:\s*44px;/)
+  const momentsWxss = fs.readFileSync(pageFile('moments', 'wxss'), 'utf8')
+  assert.match(momentsWxss, /button\.year-imprint__zine\s*\{[^}]*min-height:\s*44px;/)
+  assert.match(momentsWxss, /button\.map-fallback__btn\s*\{[^}]*min-height:\s*44px;/)
+  assert.match(momentsWxss, /button\.photo-album__tile::before[\s\S]*140ms[\s\S]*translate\(-4rpx,\s*-4rpx\)/)
+  assert.match(momentsWxss, /button\.photo-album__tile\.is-returned::before[\s\S]*opacity:\s*1/)
+  assert.match(momentsWxss, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*photo-album__tile/)
   const event = id => ({ currentTarget: { dataset: { id } } })
   page.filterState(event('done'))
   assert.deepEqual(Array.from(page.data.cards, item => item.id), ['done'])

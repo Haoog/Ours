@@ -24,10 +24,17 @@
       <button wx:if="{{art.canLockscreen}}" hover-class="u-press" class="postcard-layout {{layout === 'lockscreen' ? 'is-selected' : ''}}" data-layout="lockscreen"
         aria-pressed="{{layout === 'lockscreen'}}" bindtap="onLayoutChange" disabled="{{!!busy}}">锁屏壁纸</button>
     </view>
-    <button wx:if="{{photoFailed}}" hover-class="u-press" class="postcard__retry" bindtap="onRetryPhoto" disabled="{{!!busy}}">图片未加载 · 重试</button>
+    <view wx:if="{{photoFailed}}" class="postcard-warning" aria-live="polite">
+      <text>{{art.couple ? (initialsOnly ? '头像暂时无法加载，已用两个人的首字排版。' : '部分头像未加载，已用首字替代。') : '照片未加载成功'}}</text>
+      <view class="postcard__actions">
+        <button hover-class="u-press" class="postcard__retry" bindtap="onRetryPhoto" disabled="{{!!busy}}">{{art.couple ? '重试头像' : '重试照片'}}</button>
+        <button wx:if="{{blocked}}" hover-class="u-press" class="postcard__retry" bindtap="onTextOnly" disabled="{{!!busy}}">改存纯文字版</button>
+      </view>
+    </view>
+    <view wx:elif="{{textOnly}}" class="postcard-warning" aria-live="polite">纯文字版 · 确认预览后保存</view>
     <view class="postcard__actions">
       <button hover-class="u-press" class="postcard__action postcard__action--secondary" bindtap="onPreview" disabled="{{!!busy}}" loading="{{busy === 'preview'}}">预览大图</button>
-      <button hover-class="u-press" class="postcard__action postcard__action--primary" bindtap="onSave" disabled="{{!!busy}}" loading="{{busy === 'save'}}">
+      <button hover-class="u-press" class="postcard__action postcard__action--primary" bindtap="onSave" disabled="{{!!busy || (blocked && photoFailed)}}" loading="{{busy === 'save'}}">
         <ui-icon wx:if="{{busy !== 'save'}}" name="photo" size="28" color="#FFFFFF" />
         <text>保存到相册</text>
       </button>

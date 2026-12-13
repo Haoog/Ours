@@ -20,7 +20,7 @@ function exported(file, deps = {}) {
 }
 const theme = exported('services/theme')
 const textUtils = exported('utils/truncate-text')
-const typography = exported('utils/canvas-text', { './truncate-text': textUtils })
+const typography = exported('subpages/curated/components/postcard-sheet/canvas-text', { '../../../../utils/truncate-text': textUtils })
 const target = layout => ({ currentTarget: { dataset: { layout } } })
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const guide = '上方已为锁屏时钟留白'
@@ -88,6 +88,7 @@ function canvasFixture(failDraw) {
 
 function fixture(properties = {}, options = {}) {
   const canvas = canvasFixture(options.failDraw || (() => false))
+  if (options.noContext) canvas.getContext = () => null
   const calls = [], notes = [], events = [], exports = []
   let component
   let themeId = options.themeId || 'lavender'
@@ -119,6 +120,7 @@ function fixture(properties = {}, options = {}) {
       if (options.cancelPreview) return fail({ errMsg: 'previewImage:fail cancel' })
       success()
     },
+    showModal({ success }) { options.confirmations.push(success) },
     showToast({ title }) { notes.push(title) },
     cloud: { downloadFile({ fail }) { fail() } },
   }
@@ -311,7 +313,6 @@ test('提供的照片全坏则拦截预览与保存，文字回忆和无头像�
   for (const [properties, options] of [
     [{ imageUrl: 'missing.jpg' }, {}],
     [{ imageUrl: 'draw-error.jpg' }, { failDraw: () => true }],
-    [{ mode: 'couple', youAvatar: 'missing.jpg', themAvatar: 'bad-decode.jpg' }, {}],
   ]) {
     const f = fixture(properties, options)
     f.pick()
@@ -330,6 +331,44 @@ test('提供的照片全坏则拦截预览与保存，文字回忆和无头像�
     assert.equal(f.instance.data.photoFailed, false)
     assert.equal(f.exports.length, 1)
     checkSafeArea(f.exports[0].ops)
+  }
+})
+
+test('双人卡三种版式按实际头像缺失程度提示，首字版可直接预览和保存', async () => {
+  for (const layout of ['classic', 'editorial', 'lockscreen']) for (const all of [false, true]) {
+    const f = fixture({ mode: 'couple', youName: '小雨', themName: '阿禾',
+      youAvatar: all ? 'missing.jpg' : 'ok.jpg', themAvatar: 'bad-decode.jpg' })
+    f.instance.onLayoutChange(target(layout))
+    await f.instance.onPreview()
+    const labels = render(f.instance).filter(node => typeof node === 'string')
+    assert.ok(labels.includes(all ? '头像暂时无法加载，已用两个人的首字排版。' : '部分头像未加载，已用首字替代。'))
+    assert.ok(labels.includes('重试头像') && !labels.includes('照片未加载成功'))
+    assert.equal(bound(f, 'onTextOnly').length, 0)
+    assert.ok(!bound(f, 'onSave')[0].attr.disabled)
+    f.instance.onTextOnly()
+    await f.instance.onSave()
+    assert.equal(f.exports.length, 2)
+    for (const { ops } of f.exports) {
+      assert.equal(ops.filter(op => op.type === 'image').length, all ? 0 : 1)
+      assert.ok(ops.some(op => op.value === '阿'))
+      if (all) assert.ok(ops.some(op => op.value === '小'))
+    }
+    f.detach()
+  }
+})
+
+test('无首访印章只排城市和篇数，外缘居中，历史年月仍保留', async () => {
+  for (const name of ['杭州', '呼和浩特美丽的草原']) {
+    const f = fixture({ mode: 'passport', passportCities: [{ name, firstDate: '', count: 7 }] })
+    await f.instance.onSave()
+    const marks = f.exports[0].ops.filter(op => op.type === 'text' && op.x === 0)
+    assert.deepEqual(marks.filter(op => op.size === 9).map(op => op.value), ['7 篇故事'])
+    assert.ok(!f.exports[0].ops.some(op => op.value === '—'))
+    closeTo(marks[0].y - marks[0].size / 2, -marks.at(-1).y - 4.5)
+    f.update({ passportCities: [{ name, firstDate: '2022-03-01', count: 7 }] })
+    await f.instance.onSave()
+    assert.ok(f.exports[1].ops.some(op => op.value === '2022.03'))
+    f.detach()
   }
 })
 
@@ -375,8 +414,8 @@ test('失效云图续签，取消相册不弹错误，原生预览失败仍发�
   assert.deepEqual(f.events, ['previewstart', 'previewcancel', 'close'])
 })
 
-test('共享排印源码小于 1.5 KB，Emoji 字素、组合音标、标点与末行省略可共存', () => {
-  assert.ok(Buffer.byteLength(read('utils/canvas-text.ts')) < 1500)
+test('排印下沉后主包占用为零，Emoji 字素、组合音标、标点与末行省略可共存', () => {
+  assert.equal(fs.existsSync(path.join(root, 'utils/canvas-text.ts')), false)
   const { fitText, wrapText } = typography
   const segmenter = new Intl.Segmenter('zh', { granularity: 'grapheme' })
   const width = s => Array.from(segmenter.segment(s)).length
@@ -484,6 +523,91 @@ test('相纸低圆角小日期，信笺左齐与短诗居中，月刊与单帧�
 })
 
 const cities = Array.from({ length: 10 }, (_, i) => ({ name: '城' + i, count: i + 1, firstDate: '2026-01-01' }))
+test('缺图、绘制异常和上游空链在三种版式均须主动确认，旧弹窗无效', async () => {
+  for (const layout of ['classic', 'editorial', 'lockscreen']) {
+    for (const props of [{ imageUrl: 'missing.jpg' }, { expectPhoto: true }, { imageUrl: 'throw.jpg' }]) {
+      const confirmations = []
+      const f = fixture(props, { confirmations, failDraw: () => true })
+      f.instance.onLayoutChange(target(layout))
+      await f.instance.onSave()
+      assert.ok(render(f.instance).includes('照片未加载成功'))
+      f.instance.onTextOnly()
+      confirmations.shift()({ confirm: false })
+      f.instance.onTextOnly()
+      f.instance.onRetryPhoto()
+      confirmations.shift()({ confirm: true })
+      await f.instance.onSave()
+      assert.equal(f.exports.length, 0)
+      f.instance.onTextOnly()
+      confirmations.shift()({ confirm: true })
+      assert.equal(f.exports.length, 0)
+      await f.instance.onSave()
+      assert.equal(f.exports.length, 1)
+      assert.ok(!f.exports[0].ops.some(op => op.type === 'image'))
+      f.detach()
+    }
+  }
+})
+
+test('纪念日标题与天数、无图锁屏正文和留声均在安全区内', async () => {
+  const f = fixture({ mode: 'couple', milestoneTitle: '相伴 3 周年', days: 1096 })
+  for (const layout of ['classic', 'editorial', 'lockscreen']) {
+    f.instance.onLayoutChange(target(layout))
+    await f.instance.onSave()
+    const { ops } = f.exports.at(-1)
+    assert.ok(ops.some(op => op.value === '相伴 3 周年'))
+    assert.ok(ops.some(op => op.value === '1096'))
+    if (layout === 'lockscreen') checkSafeArea(ops)
+  }
+  f.detach()
+  for (const mediaHint of ['', '留声 · 37″']) {
+    const card = fixture({ caption: '深夜的云'.repeat(60), mediaHint, dateLabel: '2026.12', location: '海边', author: '秋天' })
+    card.pick()
+    await card.instance.onSave()
+    const { ops } = card.exports[0]
+    checkSafeArea(ops)
+    assert.equal(ops.filter(op => op.type === 'strokeRect').length, 0)
+    assert.equal(ops.filter(op => op.size >= 46).length, 6)
+    assert.equal(ops.filter(op => op.type === 'fill').length, mediaHint ? 7 : 0)
+    assert.ok(ops.some(op => op.value === '2026.12 · 海边'))
+    if (mediaHint) assert.ok(ops.some(op => op.value === mediaHint))
+    card.detach()
+  }
+})
+
+test('护照同刊保页缩页夹紧，换刊归一，椭圆按字框外缘验算', async () => {
+  const f = fixture({ mode: 'passport', passportPeriod: 'OUR JOURNEYS', passportCities: cities.concat(cities) })
+  await tick()
+  const next = () => f.instance.onPassportPage({ currentTarget: { dataset: { step: 1 } } })
+  next(); next()
+  f.update({ youName: '小海' })
+  assert.equal(f.instance.data.art.page, 3)
+  f.update({ passportCities: cities })
+  assert.equal(f.instance.data.art.page, 2)
+  f.update({ passportPeriod: 'DEC 2026 · TRAVEL PASSPORT' })
+  assert.equal(f.instance.data.art.page, 1)
+  for (const n of [3, 5, 6, 7, 8, 9]) {
+    f.update({ passportCities: cities.slice(0, n).map(city => ({ ...city, name: '呼和浩特美丽的草原', count: 999 })) })
+    let index = -1
+    assert.ok(f.canvas.ops.some(op => op.value === 'DEC 2026 · TRAVEL PASSPORT' && op.y < 50))
+    for (const op of f.canvas.ops) {
+      if (op.type === 'translate') index++
+      if (index % 3 !== 1 || op.type !== 'text' || op.x !== 0) continue
+      assert.ok((op.width / 2 / 42.5) ** 2 + ((Math.abs(op.y) + op.size / 2) / 33.5) ** 2 < 1)
+    }
+  }
+  f.detach()
+})
+
+test('混排词组、日期、镜头和成对标点不断开，末行不挂左引号', () => {
+  for (const unit of ['summer', '2026.12', '21:30', '35mm', '……', '——']) {
+    const lines = typography.wrapText(s => s.length, '甲乙丙丁戊己' + unit, 7, 3)
+    assert.equal(lines[1], unit)
+  }
+  assert.equal(typography.fitText(s => s.length, '海“（风起了', 4), '海…')
+  assert.deepEqual(Array.from(typography.wrapText(s => s.length, 'abcdefghijk', 5, 3)), ['abcde', 'fghij', 'k'])
+})
+
 const centers = ops => ops.filter(op => op.type === 'translate').map(({ x, y }) => [x, y])
 const angles = ops => ops.filter(op => op.type === 'rotate').map(op => op.angle)
 
@@ -565,4 +689,20 @@ test('10 城两页分别保存，防重复提交，返回第一页及重开不�
   await tick()
   assert.equal(f.instance.data.art.page, 1)
   f.detach()
+})
+
+test('Canvas 2D 不可用时拒绝空白相纸，原图缺失时通知上游重取', async () => {
+  const f = fixture({ imageUrl: 'cover.jpg' }, { noContext: true })
+  await f.instance.onSave()
+  assert.equal(f.exports.length, 0)
+  assert.equal(f.instance.data.busy, '')
+  f.detach()
+  const missing = fixture({ expectPhoto: true })
+  await tick()
+  missing.instance.onRetryPhoto()
+  assert.deepEqual(missing.events, ['retryphoto'])
+  missing.update({ imageUrl: 'fixed.jpg' })
+  await missing.instance.onSave()
+  assert.equal(missing.exports[0].ops.filter(op => op.type === 'image').length, 1)
+  missing.detach()
 })

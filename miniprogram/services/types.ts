@@ -19,6 +19,32 @@ export interface AccessUsage {
   storageBytes: number
 }
 
+export interface CoverFrame {
+  x: number
+  y: number
+  scale: number
+  fit: 'fill' | 'contain'
+}
+
+export interface CoupleCover {
+  schemaVersion: 1
+  fileID: string
+  width: number
+  height: number
+  bytes: number
+  home: CoverFrame
+  profile: CoverFrame
+  source: 'album' | 'moment'
+  sourceMomentId?: string
+  sourceImageFileID?: string
+  sourceDate?: string
+  sourceExcerpt?: string
+}
+
+export interface CoupleCapabilities {
+  coupleCover?: boolean
+}
+
 export interface Couple {
   id: string
   startDate: string
@@ -34,6 +60,38 @@ export interface Couple {
   streakDays: number
   lastStreakDate: string | null
   createdAt: number
+  cover?: CoupleCover | null
+  coverVersion?: number
+  coverPhotoVersion?: number
+  coverUpdatedAt?: number
+  coverUpdatedByRole?: 'A' | 'B'
+  coverPhotoByRole?: 'A' | 'B'
+  coverWriteId?: string
+  wishVersion?: number
+  anniversaryVersion?: number
+  timelineVersion?: number
+}
+
+export type SessionStatus = 'ready' | 'needsInviteCode' | 'expired' | 'suspended' | 'revoked'
+export type InviteOutcome = 'sameSpace' | 'otherSpace' | 'invalid' | 'expired' | 'joined'
+
+export interface BootstrapResult {
+  status: SessionStatus
+  openid: string
+  role?: 'A' | 'B'
+  couple?: Couple | null
+  inviteOutcome?: InviteOutcome
+  capabilities?: CoupleCapabilities
+  coupleCoverSupported?: boolean
+  wishVersion?: number
+  anniversaryVersion?: number
+  timelineVersion?: number
+}
+
+export interface SessionState extends BootstrapResult {
+  role: 'A' | 'B'
+  couple: Couple | null
+  coupleId: string | null
 }
 
 export interface MomentLocation {

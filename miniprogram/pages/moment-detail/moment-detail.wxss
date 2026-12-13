@@ -326,13 +326,13 @@ button.detail-control.capsule-letter {
   width: 82rpx;
   height: 79rpx;
   margin-bottom: 28rpx;
-  border: 4rpx double rgba(255, 255, 255, 0.38);
-  border-radius: 47% 53% 45% 52%;
+  border: 2rpx solid #A4503E;
+  border-top-color: rgba(var(--c-text-rgb), .32);
+  border-radius: 48% 53% 52% 46%;
+  background: radial-gradient(circle at 34% 28%, #BE6A51, #913B30 76%);
+  box-shadow: 0 5rpx 10rpx rgba(76, 29, 22, .24), inset 0 0 0 4rpx rgba(255, 214, 181, .16);
   transform: rotate(-8deg);
-  background: radial-gradient(circle at 40% 24%, rgba(var(--c-accent-rgb), 0.28), rgba(var(--c-accent-rgb), 0.52)), var(--c-surface);
-  box-shadow: 0 7rpx 13rpx rgba(var(--c-shadow-rgb), 0.2);
 }
-.capsule-letter--ready .capsule-letter__seal { background: radial-gradient(circle at 40% 24%, rgba(var(--c-accent-rgb), 0.25), rgba(var(--c-accent-rgb), 0.58)), var(--c-surface); }
 .capsule-letter__title { font-size: 38rpx; font-weight: 600; line-height: 1.45; }
 .capsule-letter__countdown { margin: 5rpx 0 8rpx; color: var(--c-accent-deep); font-size: 26rpx; line-height: 1.15; }
 .capsule-letter__countdown text { padding: 0 8rpx; font-size: 84rpx; font-variant-numeric: tabular-nums; }

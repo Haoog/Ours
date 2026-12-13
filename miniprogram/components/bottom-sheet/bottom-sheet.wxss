@@ -50,6 +50,8 @@
   padding: 0 24rpx 12rpx 36rpx;
 }
 
+.sheet-header--plain { padding-top: 12rpx; }
+
 .sheet-heading {
   flex: 1;
   min-width: 0;

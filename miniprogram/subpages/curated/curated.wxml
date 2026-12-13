@@ -42,7 +42,7 @@ module.exports.hasFilmPhotos = function(items) {
         </button>
       </view>
       <view wx:if="{{creating}}" class="form shelf-form">
-        <input maxlength="32" cursor-spacing="24" aria-label="新合辑名称" placeholder="给新合辑起个名字" placeholder-class="u-placeholder" value="{{titleSeed}}" focus="{{creating && !busy}}" bindinput="inputTitle" confirm-type="done" bindconfirm="create" />
+        <input maxlength="32" cursor-spacing="24" aria-label="新合辑名称" placeholder="给新合辑起个名字" placeholder-class="u-placeholder" value="{{titleSeed}}" disabled="{{busy}}" focus="{{creating && !busy}}" bindinput="inputTitle" confirm-type="done" bindconfirm="create" />
         <button class="btn-action" disabled="{{busy || !canCreate}}" bindtap="create" hover-class="u-press"><ui-icon name="plus" size="26" color="{{busy || !canCreate ? 'muted' : 'white'}}" />{{addingFromDetail ? '新建并收录' : '新建'}}</button>
       </view>
       <button class="book card-soft" wx:for="{{books}}" wx:key="id" data-id="{{item.id}}" bindtap="enter" hover-class="u-press" disabled="{{busy}}">
@@ -70,7 +70,7 @@ module.exports.hasFilmPhotos = function(items) {
       <view wx:if="{{!picking && !organizing && selection.hasPhotos(book.items)}}" class="reader-reel-actions">
         <button wx:if="{{selection.hasFilmPhotos(book.items)}}" class="pill reader-film" hover-class="u-press"
           disabled="{{busy || filmLoading || reelLoading}}" bindtap="openFilm">{{filmLoading ? '正在准备冲印…' : '暗房冲印'}}</button>
-        <button class="pill reader-reel" hover-class="u-press" disabled="{{busy || reelLoading || filmLoading}}" bindtap="openReel">{{reelLoading ? '正在准备照片…' : '▶ 放映这本合辑'}}</button>
+        <button class="pill reader-reel" hover-class="u-press" disabled="{{busy || reelLoading || filmLoading}}" bindtap="openReel"><ui-icon wx:if="{{!reelLoading}}" name="play" size="24" color="accent" aria-hidden="true" />{{reelLoading ? '正在准备照片…' : '放映这本合辑'}}</button>
         <button wx:if="{{filmError}}" class="reader-film-error" bindtap="openFilm" hover-class="u-press"
           disabled="{{busy || filmLoading || reelLoading}}">{{filmError}}</button>
       </view>
@@ -111,10 +111,10 @@ module.exports.hasFilmPhotos = function(items) {
   <button wx:if="{{bookmark && bookmark.source === book.id && !organizing && !picking && !postcardFrame && !reelSlides.length}}" bindtap="resumeReel"
     disabled="{{reelLoading || busy || filmLoading}}" hover-class="u-press"
     style="position:fixed;z-index:8;bottom:calc(28rpx + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:auto;min-height:44px;line-height:44px;padding:0 30rpx;border-radius:44px;white-space:nowrap;font-size:26rpx;background:var(--c-paper);color:var(--c-accent-deep);box-shadow:var(--c-shadow)">继续放映 · {{bookmark.index + 1}} / {{bookmark.total}}</button>
-  <memory-reel id="story-reel" mount-attempt="{{reelStart ? reelStart.index + 1 : 0}}" bind:sheetready="onReelReady"
-    initial-index="{{reelStart.index || 0}}" initial-pace="{{reelStart.pace || 'slow'}}" initial-ambient="{{reelStart.ambient || 'off'}}" wx:if="{{reelSlides.length}}" visible="{{true}}" title="{{book.title}}" slides="{{reelSlides}}"
+  <memory-reel id="story-reel" initial-index="{{reelStart.index || 0}}" initial-paused="{{reelStart.paused || false}}"
+    initial-pace="{{reelStart.pace || 'slow'}}" initial-ambient="{{reelStart.ambient || 'off'}}" wx:if="{{reelSlides.length}}" visible="{{true}}" title="{{book.title}}" slides="{{reelSlides}}"
     bind:close="closeMedia" bind:open="openReelMoment" bind:postcard="openReelPostcard" />
-  <postcard-sheet wx:if="{{postcardFrame}}" visible="{{true}}" mode="moment" edition-label="合辑 · {{book.title}}" image-url="{{postcardFrame.fileID || postcardFrame.src}}" caption="{{postcardFrame.excerpt}}"
+  <postcard-sheet wx:if="{{postcardFrame}}" visible="{{true}}" mode="moment" edition-label="合辑 · {{book.title}}" image-url="{{postcardFrame.printSource || postcardFrame.fileID || postcardFrame.src}}" expect-photo="{{true}}" caption="{{postcardFrame.excerpt}}"
     date-label="{{postcardFrame.dateLabel}}" location="{{postcardFrame.location}}" mood-label="{{postcardFrame.moodLabel}}"
     bind:close="closeReelCard" bind:previewstart="onPostcardPreviewStart" bind:previewcancel="onPostcardPreviewCancel" />
   <film-strip-sheet wx:if="{{filmDraft}}" visible="{{true}}" photos="{{filmDraft.photos}}" title="{{filmDraft.title}}"

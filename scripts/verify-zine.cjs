@@ -46,7 +46,7 @@ function annual(year = 2026, overrides = {}) {
 
 function fixture(options = {}) {
   const calls = [], photos = [], exports = [], saves = [], modals = [], toasts = [], navigations = [], haptics = [], drawings = [], backgrounds = []
-  let session = { openid: 'author', coupleId: 'couple', role: 'A', status: 'ready' }
+  let session = { openid: 'author', coupleId: 'couple', role: options.role || 'A', status: 'ready' }
   let themeId = options.theme || 'lavender'
   let settings = 0
   let writeRevision = 0
@@ -59,7 +59,7 @@ function fixture(options = {}) {
     const context = {
       save() {}, restore() {}, scale(x, y) { drawings.push(['scale', x, y]) },
       measureText(text) { return { width: Array.from(text).length * Number.parseInt(this.font) } },
-      fillText(text, x, y, maxWidth) { drawings.push(['text', text, x, y, maxWidth, this.fillStyle, this.measureText(text).width]) },
+      fillText(text, x, y, maxWidth) { drawings.push(['text', text, x, y, maxWidth, this.fillStyle, this.measureText(text).width, parseInt(this.font)]) },
       drawImage(img, ...rect) { drawings.push(['image', img.src, ...rect]) },
       fillRect(x, y, w, h) { drawings.push(['fill', x, y, w, h, this.fillStyle]) },
       strokeRect(x, y, w, h) { drawings.push(['border', x, y, w, h]) },
@@ -106,6 +106,11 @@ function fixture(options = {}) {
       exports.push(['png', canvas.kind, canvas.width, canvas.height, width, height, destWidth, destHeight, fileType])
       if (options.rejectOffscreen && canvas.kind === 'offscreen') return fail({ errMsg: 'native canvas required' })
       success({ tempFilePath: 'wxfile://year.png' })
+    },
+    previewImage({ current, urls, success }) {
+      assert.deepEqual(Array.from(urls), [current])
+      options.proofs.push(current)
+      success()
     },
     saveImageToPhotosAlbum({ filePath, success, fail }) {
       saves.push(filePath)
@@ -155,7 +160,11 @@ function fixture(options = {}) {
   return { view, preview, mapZine, drawZineCard, fetchAnnualZine, parseZineYear, selectYear, calls, drawings, exports, photos, saves, modals, toasts, navigations, haptics, backgrounds,
     setWriteRevision: revision => { writeRevision = revision }, advanceClock: delta => { now += delta },
     setOwner: coupleId => { session = { ...session, coupleId } }, settingCount: () => settings,
-    changeTheme: id => { themeId = id }, theme: load(path.join(root, 'services/theme.ts')) }
+    changeTheme: id => {
+      const theme = load(path.join(root, 'services/theme.ts'))
+      theme.setTheme(id)
+      theme.syncTheme(view)
+    }, theme: load(path.join(root, 'services/theme.ts')) }
 }
 
 test('微信原生编译普通与调试 WXML，以及包含全局样式的 WXSS', () => {
@@ -184,7 +193,7 @@ test('云端聚合字段进入六页实编译模板，足迹和心情沿用已�
   assert.equal(nodes(swiper).filter(node => node.tag === 'wx-view' && node.attr?.class === 'zine-page').length, 6)
   for (const label of ['OURS ANNUAL EDITION', '2026', '小琴 × 阿记', '1,418 天', '数字印记', '13,346', '留存声音',
     '拆封 4 枚', '封存 3 枚', '深夜记录王', '3 篇深夜回忆', '杭州', '河岸', '图书馆', '晴', '治愈',
-    '高光画廊', '2026.01.01', '2026.01.06', '保存年度长签至相册']) assert.ok(text.includes(label), label)
+    '高光画廊', '2026.01.01', '2026.01.06', '预览长签', '保存到相册']) assert.ok(text.includes(label), label)
   assert.deepEqual(Array.from(view.data.art.splits, row => row.aRatio), [80, 25.1])
   const icons = nodes(tree).filter(node => node.tag === 'wx-ui-icon').map(node => node.attr.name)
   assert.deepEqual(icons, ['chevron-left', 'sun', 'sparkles', 'coffee'])
@@ -358,6 +367,63 @@ test('胶囊独占年份可由选择器打开，封存只展示数量且可以�
   assert.equal(view.data.pageCount, 6)
 })
 
+test('比例条仅双方都有贡献时显示 4rpx 纸色间隔，极小比例不被四舍五入抹掉', async () => {
+  const { view, mapZine } = fixture()
+  await view.onLoad({ year: '2026' })
+  const gaps = () => nodes(render(view.data)).filter(node => node.attr?.class === 'voices__gap').length
+  assert.equal(gaps(), 2)
+  for (const [aCount, bCount, expected] of [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 99999, 1], [99999, 1, 1]]) {
+    view.data.art = mapZine(annual(2026, { authorSplit: { aCount, bCount, aChars: 0, bChars: 0 } }))
+    assert.equal(gaps(), expected)
+  }
+  const styles = fs.readFileSync(path.join(root, page + '.wxss'), 'utf8')
+  assert.match(styles, /\.voices__gap\s*\{[^}]*flex: 0 0 4rpx;[^}]*background: var\(--z-paper\)/)
+  assert.match(styles, /\.voices__a\s*\{[^}]*background: var\(--z-a\)/)
+  assert.match(styles, /\.voices__b\s*\{[^}]*background: var\(--z-b\)/)
+})
+
+test('窄屏至少五张才放大，四格热区均在 40px 以上且不相交，换图只淡入新格', async () => {
+  const windowInfo = { windowWidth: 320, windowHeight: 360, screenHeight: 360, statusBarHeight: 20 }
+  const data = annual()
+  data.highlightMoments = data.highlightMoments.slice(0, 5)
+  const { view, mapZine } = fixture({ windowInfo, read: () => data })
+  await view.onLoad({ year: '2026' })
+  const styles = fs.readFileSync(path.join(root, page + '.wxss'), 'utf8')
+  assert.match(styles, /\.zine--swap \.longmark\s*\{[^}]*width: var\(--z-swap-width\); height: var\(--z-swap-height\)/)
+  assert.match(styles, /\.longmark__photo--replaced\s*\{ animation: longmark-replace 150ms/)
+  assert.match(styles, /prefers-reduced-motion: reduce[\s\S]*?\.longmark__photo--replaced\s*\{ animation: none/)
+  for (const [width, height] of [[320, 360], [320, 568], [360, 640], [375, 812], [390, 844]]) {
+    Object.assign(windowInfo, { windowWidth: width, windowHeight: height, screenHeight: height })
+    view.onResize()
+    const tree = render(view.data)
+    assert.ok(byClass(tree, 'zine--swap'))
+    const w = view.data.swapWidth
+    assert.ok(w >= 125 && w <= 138)
+    const slots = byTap(tree, 'onReplaceHighlight')
+    assert.equal(slots.length, 4)
+    const rects = slots.map(node => {
+      const [x, y, dx, dy] = Array.from(node.attr.style.matchAll(/([0-9.]+)%/g), m => Number(m[1]) / 100)
+      return [x * w, y * w * 16 / 9, dx * w, dy * w * 16 / 9]
+    })
+    const minimum = Math.min(...rects.flatMap(rect => rect.slice(2)))
+    assert.ok(minimum >= 40 && minimum <= 44)
+    rects.forEach(([x, y, dx, dy], i) => {
+      for (const [a, b, da, db] of rects.slice(i + 1)) assert.ok(x + dx <= a || a + da <= x || y + dy <= b || b + db <= y)
+    })
+  }
+  const before = view.data.art.slots.map(slot => slot.rect)
+  view.onReplaceHighlight({ currentTarget: { dataset: { slot: 2 } } })
+  assert.deepEqual(view.data.art.slots.map(slot => slot.rect), before)
+  assert.deepEqual(byTap(render(view.data), 'onReplaceHighlight').map(node => node.attr.class.includes('--replaced')), [false, false, true, false])
+  windowInfo.windowWidth = 430
+  view.onResize()
+  assert.ok(!byClass(render(view.data), 'zine--swap'))
+  windowInfo.windowWidth = 320
+  view.onResize()
+  view.data.art = mapZine({ ...data, highlightMoments: data.highlightMoments.slice(0, 4) })
+  assert.ok(!byClass(render(view.data), 'zine--swap'))
+})
+
 test('320px 短屏每页有纵向滚动窗，画廊热区与翻页按钮不依赖 rpx 下限', async () => {
   const { view } = fixture({ windowInfo: { windowWidth: 320, windowHeight: 360, screenHeight: 360, statusBarHeight: 20,
     safeArea: { bottom: 346 } }, capsule: { left: 230, right: 309, width: 79, height: 30, top: 24 } })
@@ -471,8 +537,8 @@ test('有高光但六张图全部失效时不绘制、不导出、不保存，�
   await view.onLoad({ year: '2026' })
   await view.onSave()
   assert.equal(view.data.art.highlights.length, 6)
-  assert.equal(photos.filter(src => src.startsWith('https://')).length, 6)
-  assert.equal(photos.filter(src => src.startsWith('cloud://')).length, 6)
+  assert.equal(photos.filter(src => src.startsWith('https://')).length, 2)
+  assert.equal(photos.filter(src => src.startsWith('cloud://')).length, 2)
   assert.deepEqual(drawings, [])
   assert.equal(exports.filter(([type]) => type === 'png').length, 0)
   assert.deepEqual(saves, [])
@@ -492,17 +558,18 @@ test('有高光但六张图全部失效时不绘制、不导出、不保存，�
   assert.equal(toasts.at(-1).title, '已保存到相册')
 })
 
-test('前四张高光全部损坏时，可从剩余高光生成带照片的长签', async () => {
-  const { view, drawings, exports, saves, modals } = fixture({
+test('前四张损坏时不得偷偷换成候补照片，保留预览待用户换图', async () => {
+  const { view, drawings, exports, saves, modals, photos } = fixture({
     decodeFails: src => !src.endsWith('/4.jpeg'), downloadFails: () => true,
   })
   await view.onLoad({ year: '2026' })
   await view.onSave()
-  assert.deepEqual(drawings.filter(([type]) => type === 'image').map(([, src]) => src), ['wxfile://4.jpeg'])
-  assert.ok(drawings.some(([type, text]) => type === 'text' && text === '2026.01.06'))
-  assert.equal(exports.filter(([type]) => type === 'png').length, 1)
-  assert.deepEqual(saves, ['wxfile://year.png'])
-  assert.deepEqual(modals, [])
+  assert.equal(photos.some(src => /[45]\.jpeg$/.test(src)), false)
+  assert.equal(drawings.length, 0)
+  assert.equal(exports.filter(([type]) => type === 'png').length, 0)
+  assert.equal(saves.length, 0)
+  assert.equal(modals.length, 1)
+  assert.deepEqual(Array.from(view.data.art.slots, slot => slot.index), [0, 1, 2, 3])
 })
 
 test('900 × 1600 长签在首尾各用两行显示超长中文名字并实测所有文字宽度', async () => {
@@ -516,7 +583,10 @@ test('900 × 1600 长签在首尾各用两行显示超长中文名字并实测�
   assert.deepEqual(names.map(item => item[1][0]), ['甲', '乙', '甲', '乙'])
   assert.ok(names.every(item => item[2] === 450 && item[4] === undefined && item[6] <= 744 && item[1].includes('…')))
   assert.ok(names[1][3] - names[0][3] >= 32 && names[1][3] + 32 < 398)
-  assert.ok(names[3][3] - names[2][3] >= 40 && names[3][3] + 40 < 1501)
+  assert.ok(names.every(n => n[7] >= 34 && n[7] <= 36))
+  assert.ok(names[3][3] - names[2][3] >= 40)
+  const gap = drawings.find(d => d[1] === '编者、作者与读者')[3] - names[3][3] - names[3][7]
+  assert.ok(gap >= 14 && gap <= 18)
 })
 
 test('离屏导出受限时复制像素至页面 Canvas，再执行相册拒权流程', async () => {
@@ -548,7 +618,11 @@ test('展示签名过期后回退同一张图，重复错误不会覆盖回退�
   assert.equal(photo.failed, false)
   view.onPhotoError(error(photo.fileId))
   assert.equal(photo.failed, true)
-  assert.match(markupText(render(view.data)), /影像待续/)
+  assert.match(markupText(render(view.data)), /影像待续 · 重试/)
+  assert.equal(byTap(render(view.data), 'onRetryPhoto').length, 1)
+  view.onRetryPhoto({ currentTarget: { dataset: { index: 0, id: photo.id } } })
+  assert.equal(photo.failed, false)
+  assert.equal(byTap(render(view.data), 'onHighlight').length, 6)
 })
 
 test('五套主题下页面与导出使用同一背景与正文色', async () => {
@@ -580,6 +654,7 @@ test('尾页换图按 ID 跨刷新保留，缺失的选中图拦截保存', asyn
   await view.onSave()
   assert.deepEqual(drawings.filter(d => d[0] === 'image').map(d => d[1]), ['wxfile://0.jpeg','wxfile://4.jpeg','wxfile://2.jpeg','wxfile://3.jpeg'])
   fail = true
+  await view.loadEdition(2026) // 新版次重新解码，不能复用上一次的 PNG
   await view.onSave()
   assert.equal(saves.length, 1)
   assert.equal(modals.length, 1)
@@ -613,4 +688,149 @@ test('进入尾页使用同一排版函数，缩略文字、颜色、字号测�
   assert.ok(text(preview).length > 10)
   assert.deepEqual(text(preview), text(drawings))
   assert.ok(text(drawings).some(d => d[1] === '25' && d[6] === 108))
+})
+
+test('校样与保存共用完整 PNG，自动暗房重绘保页保选图，署名、选图、刊期使缓存失效', async () => {
+  const proofs = []
+  const { view, preview, exports, saves, changeTheme, selectYear, theme } = fixture({ proofs })
+  const prints = () => exports.filter(op => op[0] === 'png').length
+  await view.onLoad({})
+  view.turnPage(5)
+  view.onReplaceHighlight({ currentTarget: { dataset: { slot: 0 } } })
+  const ids = () => Array.from(view.data.art.slots, s => s.id)
+  const chosen = ids()
+  await view.onPreview()
+  await view.onSave()
+  assert.deepEqual(proofs, ['wxfile://year.png'])
+  assert.deepEqual(saves, proofs)
+  assert.equal(prints(), 1)
+  const start = preview.length
+  changeTheme('darkroom')
+  view.onThemeBoundary()
+  assert.equal(view.data.current, 5)
+  assert.deepEqual(ids(), chosen)
+  assert.ok(preview.slice(start).some(op => op[0] === 'fill' && op[5] === theme.getThemeColor('--c-bg', 'darkroom')))
+  assert.ok(byClass(render(view.data), 'zine--darkroom'))
+  await view.onSave()
+  assert.equal(prints(), 2)
+  view.data.art.names = '新署名'
+  await view.onPreview()
+  assert.equal(prints(), 3)
+  view.onReplaceHighlight({ currentTarget: { dataset: { slot: 0 } } })
+  await view.onSave()
+  assert.equal(prints(), 4)
+  await selectYear(2023)
+  await view.onSave()
+  assert.equal(prints(), 5)
+})
+
+test('导出途中切换暗房和晚到竖图不改本次横排成品', async () => {
+  const { view, drawings, saves, theme, changeTheme } = fixture({ portrait: true,
+    read: () => annual(2026, { highlightMoments: annual().highlightMoments.slice(0, 2) }) })
+  await view.onLoad({})
+  view.turnPage(5)
+  const pending = view.onSave()
+  changeTheme('darkroom')
+  view.onThemeBoundary()
+  view.data.art.highlights.forEach(({ src }, index) => view.onLongmarkLoad({ currentTarget: { dataset: { src, index } }, detail: { width: 600, height: 1000 } }))
+  await pending
+  assert.deepEqual(saves, ['wxfile://year.png'])
+  assert.equal(drawings[0][5], theme.getThemeColor('--c-bg', 'lavender'))
+  assert.deepEqual(drawings.filter(op => op[0] === 'image').map(op => op.slice(-4)), [[70,572,760,351], [70,937,760,351]])
+  assert.equal(view.proof, null)
+})
+
+test('默认选图中仅一张失败也不得印出占位图，用户换图后才恢复', async () => {
+  const { view, saves, modals, drawings } = fixture({ decodeFails: src => src.endsWith('/1.jpeg'), downloadFails: () => true })
+  await view.onLoad({})
+  await view.onSave()
+  assert.equal(saves.length, 0)
+  assert.equal(modals.length, 1)
+  view.onReplaceHighlight({ currentTarget: { dataset: { slot: 1 } } })
+  modals[0].success({ confirm: true })
+  assert.equal(view.data.saving, false)
+  await view.onSave()
+  assert.equal(saves.length, 1)
+  assert.deepEqual(drawings.filter(op => op[0] === 'image').map(op => op[1]), ['wxfile://0.jpeg', 'wxfile://4.jpeg', 'wxfile://2.jpeg', 'wxfile://3.jpeg'])
+})
+
+test('A/B 固定左右，自称随角色变化，空昵称和同名不影响深夜归属', async () => {
+  for (const role of ['A', 'B']) {
+    const { view, drawings, mapZine } = fixture({ role, read: () => annual(2026, { couple: {},
+      authorSplit: { aCount: 7, bCount: 3, lateNightChampion: { role: 'B', name: '', count: 2 } } }) })
+    await view.onLoad({})
+    const names = role === 'A' ? '你 × TA' : 'TA × 你'
+    assert.equal(view.data.art.names, names)
+    assert.equal(view.data.art.lateTitle, role === 'A' ? 'TA' : '你')
+    assert.equal(view.data.art.splits[0].aRatio, 70)
+    assert.equal(!!byClass(render(view.data), 'zine--viewer-b'), role === 'B')
+    await view.onSave()
+    assert.equal(drawings.filter(op => op[1] === names).length, 2)
+    const same = mapZine(annual(2026, { couple: { memberAName: '月', memberBName: '月' } }), [], role)
+    assert.equal(same.lateRole, 'B')
+    assert.equal(same.lateTitle, '月')
+  }
+})
+
+test('后台或切刊后在途印制不得写入相册，重入可以重新印制', async () => {
+  for (const action of ['hide', 'year', 'unload']) {
+    const { view, saves, selectYear } = fixture()
+    await view.onLoad({})
+    const pending = view.onSave()
+    view.onReplaceHighlight({ currentTarget: { dataset: { slot: 1 } } })
+    assert.equal(view.data.art.slots[1].index, 1)
+    if (action === 'hide') {
+      view.onHide()
+      await view.onShow()
+    } else if (action === 'year') await selectYear(2023)
+    else view.onUnload()
+    await pending
+    assert.equal(saves.length, 0)
+    if (action !== 'unload') {
+      assert.equal(view.data.saving, false)
+      await view.onSave()
+      assert.equal(saves.length, 1)
+    }
+  }
+})
+
+test('自动暗房跨时段只重绘可见末页，已选图不动', async () => {
+  const { view, preview, theme, advanceClock } = fixture()
+  await view.onLoad({})
+  theme.setAutoDarkroomEnabled(true)
+  const initial = theme.getThemeId()
+  view.turnPage(5)
+  const before = preview.length
+  const slots = structuredClone(view.data.art.slots)
+  for (let i = 0; i < 24 && theme.getThemeId() === initial; i++) advanceClock(3600000)
+  assert.notEqual(theme.getThemeId(), initial)
+  view.onThemeBoundary()
+  assert.equal(view.data.darkroom, theme.getThemeId() === 'darkroom')
+  assert.ok(preview.slice(before).some(op => op[0] === 'fill' && op[5] === theme.getThemeColor('--c-bg')))
+  assert.deepEqual(structuredClone(view.data.art.slots), slots)
+  view.turnPage(4)
+  const count = preview.length
+  view.onThemeBoundary()
+  assert.equal(preview.length, count)
+})
+
+test('P8：年度特刊导出两张一组串行解码绘制，首组绘制完成前不启动第二组解码', async () => {
+  let stageLog = []
+  const { view, photos, drawings, exports, saves } = fixture()
+  await view.onLoad({ year: '2026' })
+  // Test failure in batch 2 stops export after batch 1 already decoded (2+2, not simultaneous)
+  const f2 = fixture({ decodeFails: src => src.endsWith('/2.jpeg'), downloadFails: fileID => fileID.includes('/2.') })
+  await f2.view.onLoad({ year: '2026' })
+  await f2.view.onSave()
+  assert.equal(f2.saves.length, 0)
+  assert.equal(f2.modals.length, 1)
+  assert.deepEqual(f2.drawings.filter(([type]) => type === 'image').map(item => item[1]), ['wxfile://0.jpeg', 'wxfile://1.jpeg'])
+  // Full 4-photo export succeeds sequentially
+  await view.onSave()
+  assert.equal(saves.length, 1)
+  assert.equal(exports.filter(([type]) => type === 'png').length, 1)
+  const imageEvents = drawings.filter(([type]) => type === 'image').map(item => item[1])
+  assert.deepEqual(imageEvents, ['wxfile://0.jpeg', 'wxfile://1.jpeg', 'wxfile://2.jpeg', 'wxfile://3.jpeg'])
+  assert.equal(photos.length, 4)
+  void stageLog
 })

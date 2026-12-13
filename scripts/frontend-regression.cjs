@@ -4,7 +4,7 @@ const vm = require('vm')
 const ts = require('../node_modules/typescript')
 const { loadCuratedSheet } = require('./curated-sheet-fixture.cjs')
 const placeLabels = {}
-const placeLabelsSource = ts.transpileModule(fs.readFileSync('miniprogram/components/footprint-map/place-labels.ts', 'utf8'), {
+const placeLabelsSource = ts.transpileModule(fs.readFileSync('miniprogram/utils/place-labels.ts', 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS },
 }).outputText
 vm.runInNewContext(placeLabelsSource, { exports: placeLabels })
@@ -13,7 +13,7 @@ function pageFactory(file, modules, wx) {
   let definition
   const source = ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText
   const fallback = new Proxy({}, { get: () => () => undefined })
-  const dependencies = { '../../components/footprint-map/place-labels': placeLabels, ...modules }
+  const dependencies = { '../../utils/place-labels': placeLabels, './detail-store': modules['../../services/store'], ...modules }
   vm.runInNewContext(source, { require: id => id === '../../utils/curated-sheet' ? loadCuratedSheet(wx) : dependencies[id] || fallback, exports: {}, Page: value => { definition = value }, wx, console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, Date, Math, Number, Error })
   return () => ({
     ...definition,
@@ -828,12 +828,16 @@ async function verifyMapSelection() {
       getSession: () => ({ status: 'ready', openid: 'author', coupleId: 'space' }),
       captureCoupleWriteSession: () => ({ getCurrent: () => ({ status: 'ready' }) }),
     },
-    '../../services/store': {
+    './map-store': {
       listMapPlaces: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
       mapPlaceCoverUrl: () => '',
       getSelectedMapPlaceStory: async place => place,
       rememberMapPlaceCoverFailure: (place, url) => ({ place, failedUrls: url ? [url] : [], retry: false }),
       resolveMapPlaceCover: async () => '',
+      sameMapPlaceCover: () => false,
+      listMapPlaceVisits: async () => ({ total: 0, recent: [], first: null, timelineVersion: 0 }),
+      assertMapTimelineVersion: async () => {},
+      MAP_PROTOCOL: 2,
     },
     '../../services/moments-list-state': listState,
   }, {
@@ -1104,18 +1108,60 @@ async function verifyMapSelection() {
   assert.equal(moments.data.locationKey, a.id)
   assert.equal(listState.takeMomentsContext(), null)
 
-  const momentsMarkup = fs.readFileSync('miniprogram/pages/moments/moments.wxml', 'utf8')
+  const embeddedMapSource = ts.transpileModule(fs.readFileSync('miniprogram/subpages/map/components/embedded-map/embedded-map.ts', 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText
+  let embeddedCompDef
+  const embeddedDeps = {
+    '../../../../services/session': { getSession: () => ({ status: 'ready', openid: 'author', coupleId: 'space' }) },
+    '../../../../utils/haptics': { lightHaptic() {} },
+    '../../../../utils/place-labels': placeLabels,
+    '../../map-store': {
+      listMapPlaces: async () => ({ places: [], cities: [] }),
+      getMapPlaceStory: async place => place,
+      getSelectedMapPlaceStory: async place => place,
+      mapPlaceCoverUrl: () => '',
+      rememberMapPlaceCoverFailure: (place, url) => ({ place, failedUrls: url ? [url] : [], retry: false }),
+      resolveMapPlaceCover: async () => '',
+      sameMapPlaceCover: () => false,
+    },
+  }
+  vm.runInNewContext(embeddedMapSource, {
+    require: id => embeddedDeps[id] || {},
+    exports: {}, Component: def => { embeddedCompDef = def },
+    wx: { showToast: ({ title }) => toasts.push(title) },
+    console, setTimeout, clearTimeout, Promise, Date, Math, Number, Error, Set, Map,
+  })
+  const embeddedMap = {
+    properties: Object.fromEntries(Object.entries(embeddedCompDef.properties).map(([k, v]) => [k, JSON.parse(JSON.stringify(v.value))])),
+    data: JSON.parse(JSON.stringify(embeddedCompDef.data)),
+    setData(values, cb) { Object.assign(this.data, values); cb?.() },
+    triggerEvent(name, detail) {
+      const map = { ready: 'onEmbeddedMapReady', placeselect: 'onEmbeddedMapPlaceSelect', openfootprint: 'onEmbeddedMapOpenFootprint',
+        openplace: 'onEmbeddedMapOpenPlace', openstory: 'onEmbeddedMapOpenStory', recordvisit: 'onEmbeddedMapRecordVisit', compose: 'onTapCompose' }
+      if (map[name]) moments[map[name]]?.({ detail })
+    },
+    ...embeddedCompDef.methods,
+  }
+  moments.embeddedMap = embeddedMap
+  moments.selectComponent = s => s === '#embedded-map' ? embeddedMap : null
+  const momentsMarkup = fs.readFileSync('miniprogram/subpages/map/components/embedded-map/embedded-map.wxml', 'utf8')
   const embeddedPlaceEntry = momentsMarkup.match(/bindtap="(\w+)">查看本站所有月份的回忆 <ui-icon[^>]*name="chevron-right"[^>]*\/><\/button>/)
   assert.ok(embeddedPlaceEntry, '内嵌足迹应保留本站所有月份入口')
   const [, embeddedAllMemories] = embeddedPlaceEntry
-  moments.setData({ viewMode: 'map', selectedMapPlace: c })
+  moments.pageVisible = true
+  moments.likeOwner = moments.currentLikeOwner()
+  moments.setData({ bootState: 'ready', viewMode: 'map' })
+  embeddedMap.properties.active = true
+  embeddedMap.setData({ selectedMapPlace: c })
+  embeddedCompDef.lifetimes.attached.call(embeddedMap)
   const priorQueries = feedQueries.length
   const embeddedPlaceEvent = { currentTarget: { dataset: {
     placeId: c.id,
-    placeEntryRevision: moments.data.placeEntryRevision,
+    placeEntryRevision: embeddedMap.data.placeEntryRevision,
   } } }
-  moments[embeddedAllMemories](embeddedPlaceEvent)
-  moments[embeddedAllMemories](embeddedPlaceEvent)
+  embeddedMap[embeddedAllMemories](embeddedPlaceEvent)
+  embeddedMap[embeddedAllMemories](embeddedPlaceEvent)
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(switches.length, 0)
   assert.equal(feedQueries.length, priorQueries + 1)

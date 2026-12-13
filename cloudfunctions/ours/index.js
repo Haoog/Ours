@@ -25,15 +25,17 @@ const BACKUP_LIFETIME_MS = 24 * 60 * 60 * 1000
 const BACKUP_GRACE_MS = SPACE_LEASE_MS
 const BACKUP_ZIP_LIFETIME_MS = 24 * 60 * 60 * 1000
 const CLOUD_DELETE_BATCH_SIZE = 50
-const CLEANUP_TASK_LIMIT = 12
+const CLEANUP_TASK_LIMIT = 50
+const MAX_CLEANUP_SNAPSHOT_READS = 12
 const MAX_CLEANUP_QUEUE = 500
+const MAX_UPLOAD_INTENT_QUEUE = MAX_CLEANUP_QUEUE - 50
 const UPLOAD_INTENT_RETENTION_MS = 7 * 24 * 3600 * 1000
 const CLEANUP_RETRY_MS = 60 * 1000
 const UPLOAD_INTENT_LIFETIME_MS = 24 * 60 * 60 * 1000
 const CLEANUP_TRIGGER = 'oursMediaCleanup'
 // These writes coordinate with backup on the same document inside their own transaction.
 const SPACE_SELF_COORDINATED_ACTIONS = new Set([
-  'registerUploadIntent', 'cleanupUploadedFiles', 'updateProfile', 'updateStartDate',
+  'registerUploadIntent', 'cleanupUploadedFiles', 'reportFailedUpload', 'updateCoupleCover', 'updateProfile', 'updateStartDate',
   'addWish', 'updateWish', 'fulfillWish', 'deleteWish', 'addLoverNote', 'updateLoverNote', 'deleteLoverNote',
   'editCuratedBook', 'recordPickDraw',
 ])
@@ -53,7 +55,8 @@ const DEFAULT_QUOTA = {
 }
 // A versioned usage snapshot lets older spaces be reconciled from their real
 // records before the first write after this quota implementation is deployed.
-const USAGE_VERSION = 3
+const USAGE_VERSION = 4
+const MAX_COVER_BYTES = 307200
 const MAX_IMAGE_PREVIEWS = 12
 const MAX_IMAGE_PREVIEW_BYTES = 256 * 1024
 
@@ -362,15 +365,33 @@ function roleOf(openid, couple) {
 
 function serializeCouple(doc) {
   if (!doc) return null
-  const id = doc._id
-  const {
-    _id, mediaCleanup, momentOrderVersion, momentTimeVersion, momentQueryVersion, inviteTokenHash, spaceGate,
-    backupJobs, backupCaptures, anniversaryEditReceipts, anniversaryRevision,
-    checkinRevision, mapContentEdits, curatedBooks, wishes, wishVersion, loverNotes, loverNoteVersion,
-    picks, pickVersion, hasCapsules, hasMomentMood, ...rest
-  } = doc
-  const selfBound = rest.memberA?.openid && rest.memberA.openid === rest.memberB?.openid
-  return { id, ...rest, ...(selfBound ? { memberB: null } : {}) }
+  const id = doc._id || doc.id
+  const publicFields = ['startDate', 'status', 'createdAt', 'expiresAt', 'planId', 'licenseId', 'quota', 'usage',
+    'usageVersion', 'timelineVersion', 'profileWriteVersions', 'streakDays', 'lastStreakDate']
+  const result = { id }
+  for (const key of publicFields) if (Object.hasOwn(doc, key)) result[key] = doc[key]
+  for (const key of ['memberA', 'memberB']) {
+    const member = doc[key]
+    if (member) result[key] = Object.fromEntries(['openid', 'nickname', 'avatarUrl'].filter(k => Object.hasOwn(member, k)).map(k => [k, member[k]]))
+    else if (member === null) result[key] = null
+  }
+  if (doc.memberA?.openid && doc.memberA.openid === doc.memberB?.openid) result.memberB = null
+  const cover = publicCover(doc.cover, id)
+  const coverPhotoByRole = cover
+    ? (['A', 'B'].includes(doc.coverPhotoByRole) ? doc.coverPhotoByRole
+      : ['A', 'B'].includes(doc.coverUpdatedByRole) ? doc.coverUpdatedByRole : undefined)
+    : undefined
+  return {
+    ...result, cover,
+    coverVersion: integerOr(doc.coverVersion, 0), coverPhotoVersion: integerOr(doc.coverPhotoVersion, 0),
+    coverUpdatedAt: integerOr(doc.coverUpdatedAt, 0),
+    ...(['A', 'B'].includes(doc.coverUpdatedByRole) ? { coverUpdatedByRole: doc.coverUpdatedByRole } : {}),
+    ...(coverPhotoByRole ? { coverPhotoByRole } : {}),
+    coverWriteId: validCoverWriteId(doc.coverWriteId) ? doc.coverWriteId : '',
+    wishVersion: integerOr(doc.wishVersion, 0),
+    anniversaryVersion: integerOr(doc.anniversaryVersion, 0),
+    timelineVersion: integerOr(doc.timelineVersion, 0),
+  }
 }
 
 function normalizeAccessCode(value) {
@@ -424,13 +445,16 @@ function usageOf(couple) {
   }
 }
 
+// Mark only explicit rejections. SDK or transport failures may occur after a write commits.
+class BusinessRejection extends Error {}
+
 function assertAccessActive(couple) {
-  if (!couple) throw new Error('空间不存在')
+  if (!couple) throw new BusinessRejection('空间不存在')
   if (couple.status === 'suspended' || couple.status === 'revoked') {
-    throw new Error('这个空间已被暂停使用，请联系管理员')
+    throw new BusinessRejection('这个空间已被暂停使用，请联系管理员')
   }
   if (couple.expiresAt && Number(couple.expiresAt) <= Date.now()) {
-    throw new Error('这个空间的授权已过期，请联系管理员')
+    throw new BusinessRejection('这个空间的授权已过期，请联系管理员')
   }
 }
 
@@ -517,11 +541,11 @@ async function measureCloudFileSizes(fileIDs) {
         if (item?.fileID && item?.tempFileURL) urls.set(item.fileID, item.tempFileURL)
       }
     } catch {
-      throw new Error('媒体文件大小无法核验，请重试')
+      throw new BusinessRejection('媒体文件大小无法核验，请重试')
     }
   }
   if (urls.size !== uniqueIDs.length) {
-    throw new Error('媒体文件无法读取，请重新选择后重试')
+    throw new BusinessRejection('媒体文件无法读取，请重新选择后重试')
   }
 
   const sizes = new Array(uniqueIDs.length)
@@ -536,7 +560,7 @@ async function measureCloudFileSizes(fileIDs) {
         continue
       }
       const rangedSize = await requestContentLength(url, 'GET')
-      if (rangedSize === null) throw new Error('媒体文件大小无法核验，请重试')
+      if (rangedSize === null) throw new BusinessRejection('媒体文件大小无法核验，请重试')
       sizes[index] = rangedSize
     }
   }
@@ -584,7 +608,7 @@ function projectCouple(query, include = []) {
   return query.field ? query.field(fields) : query
 }
 
-async function findCoupleByMember(openid) {
+async function findCoupleByMember(openid, include = []) {
   const query = db
     .collection('couples')
     .where(
@@ -594,7 +618,7 @@ async function findCoupleByMember(openid) {
       ]),
     )
     .limit(1)
-  const res = await projectCouple(query).get()
+  const res = await projectCouple(query, include).get()
   return res.data[0] || null
 }
 
@@ -622,9 +646,9 @@ async function readCoupleVersion(coupleId, field) {
 
 async function requireMember(openid, coupleId, include) {
   const couple = await getCoupleDoc(coupleId, include)
-  if (!couple) throw new Error('空间不存在')
+  if (!couple) throw new BusinessRejection('空间不存在')
   const role = roleOf(openid, couple)
-  if (!role) throw new Error('无权访问该空间')
+  if (!role) throw new BusinessRejection('无权访问该空间')
   assertAccessActive(couple)
   return { couple, role }
 }
@@ -647,7 +671,7 @@ async function acquireSpaceLease(openid, coupleId, options = {}) {
   const snapshot = await db.runTransaction(async transaction => {
     const ref = transaction.collection('couples').doc(coupleId)
     const couple = await optionalDoc(transaction.collection('couples'), coupleId)
-    if (!couple) throw new Error('空间不存在')
+    if (!couple) throw new BusinessRejection('空间不存在')
     if (options.inviteHash) {
       const invite = await optionalDoc(transaction.collection('space_invites'), options.inviteId)
       if (!invite || invite.tokenHash !== options.inviteHash || invite.coupleId !== coupleId) throw new Error('邀请链接已失效')
@@ -656,7 +680,7 @@ async function acquireSpaceLease(openid, coupleId, options = {}) {
       const alreadyJoined = invite.status === 'used' && invite.usedBy === openid && couple.memberB?.openid === openid
       if (!alreadyJoined) assertJoinableInvite(invite, couple, options.inviteHash)
     } else {
-      if (!options.maintenance && !roleOf(openid, couple)) throw new Error('无权访问该空间')
+      if (!options.maintenance && !roleOf(openid, couple)) throw new BusinessRejection('无权访问该空间')
       if (!options.allowInactive) assertAccessActive(couple)
     }
     const record = options.readRecord ? await options.readRecord(transaction) : undefined
@@ -665,9 +689,13 @@ async function acquireSpaceLease(openid, coupleId, options = {}) {
     const previous = couple.spaceGate || {}
     const tickets = Object.fromEntries(Object.entries(previous.tickets || {}).filter(([, expiry]) => expiry > now))
     const backup = previous.backup?.expiresAt > now ? previous.backup : null
-    if (backup || (options.exclusive && Object.keys(tickets).length)) throw new Error('空间正在备份或处理其他操作，请稍后重试')
+    if (backup || (options.exclusive && Object.keys(tickets).length)) {
+      const error = new BusinessRejection('空间正在备份或处理其他操作，请稍后重试')
+      if (options.coverWrite && backup?.coverWrite) error.coverBusy = true
+      throw error
+    }
     const spaceGate = options.exclusive
-      ? { tickets, backup: { token, expiresAt: now + SPACE_LEASE_MS } }
+      ? { tickets, backup: { token, expiresAt: now + SPACE_LEASE_MS, ...(options.coverWrite ? { coverWrite: true } : {}) } }
       : { tickets: { ...tickets, [token]: now + SPACE_LEASE_MS }, backup: null }
     assertReadSucceeded(await ref.update({ data: { spaceGate: _.set(spaceGate) } }), 'couples')
     return options.readRecord ? { couple, record } : {}
@@ -677,7 +705,7 @@ async function acquireSpaceLease(openid, coupleId, options = {}) {
 
 function assertExclusiveLease(couple, lease) {
   const lock = couple?.spaceGate?.backup
-  if (!lock || lock.token !== lease.token || lock.expiresAt <= Date.now()) throw new Error('空间操作窗口已结束，请重试')
+  if (!lock || lock.token !== lease.token || lock.expiresAt <= Date.now()) throw new BusinessRejection('空间操作窗口已结束，请重试')
 }
 
 async function releaseSpaceLease(lease) {
@@ -757,7 +785,7 @@ async function rebuildUsage(coupleId, { excludeMomentId, excludePickId, preferRe
     getAllByWhere('moments', { coupleId }),
     getCoupleDoc(coupleId, ['picks']),
   ])
-  if (!couple) throw new Error('空间不存在')
+  if (!couple) throw new BusinessRejection('空间不存在')
   const moments = excludeMomentId === undefined ? records : records.filter(moment => moment._id !== excludeMomentId)
   let rants = []
   try {
@@ -781,6 +809,8 @@ async function rebuildUsage(coupleId, { excludeMomentId, excludePickId, preferRe
     ids: collectMomentFileIDs(record),
     bytes: record.mediaBytes,
   })).concat(picks.map(item => ({ ids: [item.photoFileId], bytes: item.photoBytes })))
+  // The derivative was measured on set. Never count its source twice or charge a media slot.
+  if (couple.cover) media.push({ ids: [], bytes: coverBytes(couple.cover) })
   let sizes
   let usedRecordedBytes = preferRecordedBytes
   try {
@@ -817,8 +847,14 @@ function hasRecordedMediaBytes(record) {
   return Number.isSafeInteger(record.bytes) && record.bytes > 0
 }
 
+function hasValidUsage(couple) {
+  return Number(couple?.usageVersion) === USAGE_VERSION &&
+    ['momentCount', 'mediaItems', 'storageBytes'].every(key =>
+      Number.isSafeInteger(couple?.usage?.[key]) && couple.usage[key] >= 0)
+}
+
 async function usageForWrite(coupleId, couple, options) {
-  if (Number(couple?.usageVersion) === USAGE_VERSION) return usageOf(couple)
+  if (hasValidUsage(couple)) return usageOf(couple)
   return rebuildUsage(coupleId, options)
 }
 
@@ -861,7 +897,7 @@ function checkinDocumentId(coupleId, date, type, openid = '') {
 async function bootstrap(openid, payload = {}) {
   const { inviteToken, nickname = '', avatarUrl = '' } = payload
 
-  let couple = await findCoupleByMember(openid)
+  let couple = await findCoupleByMember(openid, ['wishVersion'])
   if (couple) {
     const expired = couple.expiresAt && Number(couple.expiresAt) <= Date.now()
     const status = couple.status === 'suspended' || couple.status === 'revoked'
@@ -1171,6 +1207,9 @@ async function writeCoupleProfile(openid, { coupleId, writeId, writeBase }, fiel
       }
       const [root, key] = field.split('.')
       if (key === 'avatarUrl' && couple[root]?.avatarUrl !== value) {
+        if (cloudFileInPath(value, `avatars/${coupleId}/`)) {
+          settleUploadIntents(changes, couple, coupleId, [value])
+        }
         const previous = couple[root]?.avatarUrl
         if (cloudFileInPath(previous, `avatars/${coupleId}/`)) {
           addMediaCleanupToUpdate(changes, couple, [previous], Date.now(), 'avatar')
@@ -1531,9 +1570,9 @@ async function getMomentInteractions(openid, payload = {}) {
   return readMomentInteractions([...new Set(ids)], coupleId, role, couple)
 }
 
-async function enrichMomentsList(items, coupleId, role, couple, { skipInteractions = false, reusePreviewUrls = false } = {}) {
+async function enrichMomentsList(items, coupleId, role, couple, { skipInteractions = false, reusePreviewUrls = false, maxPreviews = 9 } = {}) {
   if (!items.length) return []
-  const previews = items.map(m => m.capsuleLocked ? [] : listPreviewFiles(m))
+  const previews = items.map(m => m.capsuleLocked ? [] : listPreviewFiles(m, maxPreviews))
   const [urlMap, interactions] = await Promise.all([
     resolveFileUrls(previews.flatMap(files => files.map(entry => entry.fileID)), 3000, reusePreviewUrls ? coupleId : undefined),
     skipInteractions ? [] : readMomentInteractions(items.map(m => m.id), coupleId, role, couple),
@@ -1814,7 +1853,7 @@ async function readLatestHomeOccurrence(scope) {
   }
 }
 
-async function getPublishedMomentPreviews(coupleId, pageSize, memberCouple) {
+async function getPublishedMomentPreviews(coupleId, pageSize, memberCouple, skipLatestOccurrence = false) {
   const scope = { coupleId, kind: 'post' }
   // Read BSON Dates first so a concurrent conversion to milliseconds cannot escape both queries.
   const dates = _.gt(new Date(0)).and(_.lt(new Date(MOMENT_TIME_UPPER_BOUND)))
@@ -1825,7 +1864,7 @@ async function getPublishedMomentPreviews(coupleId, pageSize, memberCouple) {
   try {
     const historical = memberCouple.momentTimeVersion >= MOMENT_TIME_VERSION ? [] : await readPublication(dates)
     const publicationRead = readPublication(timestamps)
-    occurrenceRead = readLatestHomeOccurrence(scope)
+    occurrenceRead = skipLatestOccurrence ? Promise.resolve(undefined) : readLatestHomeOccurrence(scope)
     candidates = [...historical, ...await publicationRead]
   } catch (error) {
     if (!isMissingRecentPreviewIndex(error)) throw error
@@ -1894,8 +1933,8 @@ async function queryMomentsPage(openid, payload, withKeyword) {
   const recentPreview = !withKeyword && !useCursor && offset === 0 && payload.recentPreview === true
   // Publication order is only available for the unfiltered home preview.
   if (recentPreview && payload.recentPreviewOrder === 'published' && Object.keys(payload).every(key =>
-    ['coupleId', 'limit', 'skip', 'recentPreview', 'recentPreviewOrder', 'expectedDate'].includes(key))) {
-    return getPublishedMomentPreviews(coupleId, pageSize, memberCouple)
+    ['coupleId', 'limit', 'skip', 'recentPreview', 'recentPreviewOrder', 'expectedDate', 'skipLatestOccurrence'].includes(key))) {
+    return getPublishedMomentPreviews(coupleId, pageSize, memberCouple, payload.skipLatestOccurrence === true)
   }
   const exactDay = !withKeyword && dayMemoryDate !== undefined
   if (exactDay) {
@@ -1995,8 +2034,10 @@ async function queryMomentsPage(openid, payload, withKeyword) {
   const searchListProjection = withKeyword && payload.searchListProjection === true
   const timelineListProjection = !withKeyword && useCursor && payload.timelineListProjection === true &&
     !photoAlbum && payload.recapPreview !== true
+  const reelProjection = payload.reelProjection === true && !photoAlbum && payload.recapPreview !== true &&
+    !timelineListProjection && !searchListProjection
   // A concurrent first capsule must not enter a page whose legacy projection omits its unlock date.
-  if (!couple.hasCapsules && !payload.capsuleOnly && (searchListProjection || timelineListProjection)) {
+  if (!couple.hasCapsules && !payload.capsuleOnly && (searchListProjection || timelineListProjection || reelProjection)) {
     pageWhere = _.and([pageWhere, { unlockDate: _.exists(false) }])
   }
   let query = db.collection('moments').where(pageWhere)
@@ -2027,6 +2068,7 @@ async function queryMomentsPage(openid, payload, withKeyword) {
   }
   if (timelineListProjection) query = query.field({ ...SEARCH_LIST_FIELDS, ...extensionFields, systemKind: true, meta: true })
   else if (searchListProjection) query = query.field({ ...SEARCH_LIST_FIELDS, ...extensionFields })
+  else if (reelProjection) query = query.field({ ...SEARCH_LIST_FIELDS, ...extensionFields, mood: true })
   const includeTotal = !cursor || payload.includeTotal !== false || (withKeyword && expectedTimelineVersion !== timelineVersion)
   const [countRes, res] = await Promise.all([
     includeTotal ? db.collection('moments').where(where).count() : null,
@@ -2042,13 +2084,40 @@ async function queryMomentsPage(openid, payload, withKeyword) {
   // Album tiles resolve thumbnails near the viewport. Keep raw media references for the viewer.
   const recapPreview = payload.recapPreview === true && !withKeyword && cursor === null &&
     Number.isInteger(year) && year >= 1970 && Number.isInteger(month) && month >= 1 && month <= 12
-  const items = photoAlbum ? raw : await enrichMomentsList(raw, coupleId, role, couple, {
-    skipInteractions: recapPreview,
+  let items = photoAlbum ? raw : await enrichMomentsList(raw, coupleId, role, couple, {
+    skipInteractions: recapPreview || reelProjection,
     reusePreviewUrls: useCursor && !withKeyword && !recapPreview,
+    maxPreviews: reelProjection ? 1 : 9,
   })
   if ((searchListProjection || timelineListProjection) && !photoAlbum) {
     // The signed previews and their original fallbacks have already been built.
     for (const item of items) if (!item.capsuleLocked) delete item.imagePreviews
+  } else if (reelProjection) {
+    items = items.map(item => {
+      if (item.capsuleLocked) return item
+      return {
+        id: item.id,
+        momentDate: item.momentDate,
+        createdAt: item.createdAt,
+        sortAt: item.sortAt,
+        content: item.content,
+        authorRole: item.authorRole,
+        ...(item.tag ? { tag: item.tag } : {}),
+        ...(item.mood !== undefined ? { mood: item.mood } : {}),
+        ...(item.location ? { location: item.location } : {}),
+        ...(item.unlockDate ? { unlockDate: item.unlockDate, capsuleUnlocked: true } : {}),
+        coverUrl: item.coverUrl,
+        previewImages: item.previewImages,
+        ...(item.storedPreviewURLs ? { storedPreviewURLs: item.storedPreviewURLs } : {}),
+        ...(item.previewOriginals ? { previewOriginals: item.previewOriginals } : {}),
+        hasPhoto: Boolean(item.images?.length || item.livePhotos?.length),
+        images: item.images?.length ? [item.images[0]] : [],
+        ...(item.livePhotos?.length ? { livePhotos: [item.livePhotos[0]] } : {}),
+        ...(item.videoCover ? { videoCover: item.videoCover } : {}),
+        ...(item.videos?.length ? { videos: [item.videos[0]] } : {}),
+        ...(item.voices?.length ? { voices: [item.voices[0]] } : {}),
+      }
+    })
   }
   if (!useCursor) return { items, total, hasMore: offset + items.length < total }
 
@@ -2259,7 +2328,7 @@ function readMomentCalendarRows(where, field, orderBy) {
 async function getCapsuleSummary(openid, { coupleId }) {
   await requireMember(openid, coupleId)
   const today = todayKey()
-  const rows = await readMomentCalendarRows({ coupleId, kind: 'post', unlockDate: _.exists(true) },
+  const rows = await readMomentCalendarRows({ coupleId, kind: 'post', unlockDate: _.gte(today) },
     { unlockDate: true, authorRole: true, createdAt: true },
     [['momentDate', 'desc'], ['createdAt', 'desc'], ['_id', 'desc']])
   let lockedCount = 0
@@ -2267,7 +2336,7 @@ async function getCapsuleSummary(openid, { coupleId }) {
   const unlockedToday = []
   for (const row of rows) {
     const { _id: id, unlockDate, authorRole, createdAt } = row
-    if (!unlockDate) continue
+    if (typeof unlockDate !== 'string' || unlockDate < today) continue
     const summary = { id, unlockDate, authorRole, createdAt: momentTimestamp(createdAt) ?? 0 }
     if (unlockDate === today) unlockedToday.push(summary)
     if (unlockDate <= today) continue
@@ -2946,7 +3015,7 @@ async function addMoment(openid, payload = {}) {
   }
   const previews = await measureImagePreviews(coupleId, payload.imagePreviews, media.images)
   const createdAt = Date.now()
-  const legacyUsage = Number(couple?.usageVersion) === USAGE_VERSION ? null : currentUsage
+  const legacyUsage = hasValidUsage(couple) ? null : currentUsage
   const data = normalizeMomentFields({
     coupleId,
     kind: 'post',
@@ -2983,7 +3052,7 @@ async function addMoment(openid, payload = {}) {
       resolveMomentDate({ momentDate }, freshCouple)
       if (unlockDate !== undefined) validateUnlockDate(unlockDate, todayKey())
     } catch (error) { rejectPublish(error.message) }
-    const usageCurrent = Number(freshCouple?.usageVersion) === USAGE_VERSION
+    const usageCurrent = hasValidUsage(freshCouple)
     if (!usageCurrent && freshCouple.usageRevision !== couple.usageRevision) {
       rejectPublish('空间用量已更新，请重试保存')
     }
@@ -3030,6 +3099,7 @@ async function addMoment(openid, payload = {}) {
       // storage migration pending for a subsequent read that can verify it.
       nextUsage.usageRevision = (Number(freshCouple.usageRevision) || 0) + 1
     }
+    settleUploadIntents(nextUsage, freshCouple, coupleId, momentFileIDs(saved))
     await transaction.collection('couples').doc(coupleId).update({ data: nextUsage })
   }).catch(error => {
     if (error.creationDeleted || error.publishRejected) throw error
@@ -3051,11 +3121,252 @@ async function validateMoment(openid, payload = {}) {
   return { tag: momentTag, momentDate }
 }
 
-function uploadPathPrefix(prefix = process.env.OURS_UPLOAD_FILE_ID_PREFIX) {
+function currentCloudEnv() {
   const env = cloud.getWXContext().ENV || process.env.TCB_ENV || process.env.SCF_NAMESPACE
+  return typeof env === 'string' && /^[\w-]+$/.test(env) ? env : null
+}
+
+function uploadPathPrefix(prefix = process.env.OURS_UPLOAD_FILE_ID_PREFIX) {
+  const env = currentCloudEnv()
   // A path alone cannot identify the storage bucket. Never infer it from a client receipt.
-  return typeof env === 'string' && /^[\w-]+$/.test(env) && typeof prefix === 'string' &&
+  return env && typeof prefix === 'string' &&
     prefix.startsWith(`cloud://${env}.`) && /^cloud:\/\/[\w.-]+\/$/.test(prefix) ? prefix : null
+}
+
+function coverPath(path, coupleId) {
+  const root = `covers/${coupleId}/`
+  return typeof path === 'string' && path.length <= 1024 && path.startsWith(root) &&
+    /^(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.jpg$/.test(path.slice(root.length)) && !/\s/.test(path)
+}
+
+function sameEnvCoverFileInSpace(fileID, coupleId) {
+  const env = currentCloudEnv()
+  if (!cloudFileInPath(fileID, `covers/${coupleId}/`)) return false
+  if (env && !fileID.startsWith(`cloud://${env}.`)) return false
+  const separator = fileID.indexOf('/', 'cloud://'.length)
+  return separator >= 'cloud://'.length + 1 && coverPath(fileID.slice(separator + 1), coupleId)
+}
+
+function coverFileInSpace(fileID, coupleId) {
+  const prefix = uploadPathPrefix()
+  return !!prefix && typeof fileID === 'string' && fileID.startsWith(prefix) &&
+    cloudFileInPath(fileID, `covers/${coupleId}/`) && coverPath(fileID.slice(prefix.length), coupleId)
+}
+
+function coverBytes(cover) {
+  return Number.isSafeInteger(cover?.bytes) && cover.bytes > 0 && cover.bytes <= MAX_COVER_BYTES ? cover.bytes : 0
+}
+
+function validCoverWriteId(id) {
+  return typeof id === 'string' && /^[\w.:-]{1,128}$/.test(id)
+}
+
+function coverFrame(frame) {
+  const { x, y, scale, fit } = frame || {}
+  if (![x, y, scale].every(Number.isFinite) || x < 0 || x > 1 || y < 0 || y > 1 ||
+      scale < 1 || scale > 2.5 || !['fill', 'contain'].includes(fit)) throw new BusinessRejection('扉页构图无效')
+  return { x, y, scale, fit }
+}
+
+function coverFields(input, coupleId, { allowUnverifiedBucket = false } = {}) {
+  const { schemaVersion = 1, fileID, width, height, home, profile, source } = input || {}
+  const validPath = allowUnverifiedBucket ? sameEnvCoverFileInSpace(fileID, coupleId) : coverFileInSpace(fileID, coupleId)
+  if (!validPath) throw new BusinessRejection('扉页文件路径无效')
+  if (schemaVersion !== 1 || !['album', 'moment'].includes(source)) throw new BusinessRejection('扉页来源无效')
+  if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 1440) || width * height > 1310720) {
+    throw new BusinessRejection('扉页图片尺寸无效')
+  }
+  return { schemaVersion, fileID, width, height, home: coverFrame(home), profile: coverFrame(profile), source }
+}
+
+function coverExcerpt(text) {
+  if (typeof text !== 'string') return ''
+  const clean = text.replace(/<[^>]*>/g, ' ').replace(/(?:[a-z][\w+.-]*:\/\/|www\.)\S+|\S+@\S+/gi, ' ')
+    .replace(/(?:\+?\d[\s-]*){7,}[xX]?/g, '***').replace(/[\s\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim()
+  return Array.from(clean).slice(0, 28).join('')
+}
+
+function sameEnvSourcePhotoInSpace(id, coupleId) {
+  const env = currentCloudEnv()
+  if (!cloudFileInPath(id, `moments/${coupleId}/`)) return false
+  if (env && !id.startsWith(`cloud://${env}.`)) return false
+  const separator = id.indexOf('/', 'cloud://'.length)
+  if (separator < 'cloud://'.length + 1) return false
+  const rel = id.slice(separator + 1 + `moments/${coupleId}/`.length)
+  return !/^(videos|voices|previews|picks)\//i.test(rel) &&
+    !/\.(mp4|mov|m4v|webm|avi|mkv|3gp|mp3|m4a|aac|wav)$/i.test(id)
+}
+
+function sourcePhotoInSpace(id, coupleId) {
+  const prefix = uploadPathPrefix()
+  return !!prefix && cloudFileInPath(id, `moments/${coupleId}/`) && id.startsWith(prefix) &&
+    !/^(videos|voices|previews|picks)\//i.test(id.slice(`${prefix}moments/${coupleId}/`.length)) &&
+    !/\.(mp4|mov|m4v|webm|avi|mkv|3gp|mp3|m4a|aac|wav)$/i.test(id)
+}
+
+function hasSourcePhoto(moment, id, coupleId) {
+  if (!moment || moment.coupleId !== coupleId || moment.kind === 'system' || isLockedCapsule(moment, todayKey()) ||
+      !cloudFileInPath(id, `moments/${coupleId}/`) || moment.videos?.includes(id)) return false
+  const live = Array.isArray(moment.livePhotos) ? moment.livePhotos : []
+  if (live.some(item => item?.video === id)) return false
+  return (Array.isArray(moment.images) && moment.images.includes(id)) || live.some(item => item?.cover === id &&
+    cloudFileInPath(item.video, `moments/${coupleId}/`) && item.video.startsWith(id.slice(0, id.indexOf('/', 8) + 1)))
+}
+
+async function coverSource(transaction, input, coupleId) {
+  const { sourceMomentId, sourceImageFileID } = input
+  const moment = typeof sourceMomentId === 'string' && /^[\w-]{1,128}$/.test(sourceMomentId)
+    ? await optionalDoc(transaction.collection('moments'), sourceMomentId) : null
+  if (!sourcePhotoInSpace(sourceImageFileID, coupleId) || !hasSourcePhoto(moment, sourceImageFileID, coupleId)) {
+    throw new BusinessRejection('来源回忆或照片不可用')
+  }
+  const created = momentTimestamp(moment.createdAt) ?? momentTimestamp(moment.time) ?? momentTimestamp(moment.sortAt)
+  const sourceDate = typeof moment.momentDate === 'string' && Number.isFinite(dateKeyEpoch(moment.momentDate))
+    ? moment.momentDate : created === undefined ? '' : dateKeyFromTs(created)
+  if (!sourceDate) throw new BusinessRejection('来源回忆日期无效')
+  return { sourceMomentId, sourceImageFileID, sourceDate, sourceExcerpt: coverExcerpt(moment.content) }
+}
+
+function publicCover(cover, coupleId) {
+  if (!coverBytes(cover)) return null
+  let fields
+  try { fields = coverFields(cover, coupleId, { allowUnverifiedBucket: true }) } catch { return null }
+  fields.bytes = cover.bytes
+  if (fields.source === 'moment') {
+    const { sourceMomentId, sourceImageFileID, sourceDate, sourceExcerpt } = cover
+    if (typeof sourceMomentId !== 'string' || !/^[\w-]{1,128}$/.test(sourceMomentId) ||
+        !sameEnvSourcePhotoInSpace(sourceImageFileID, coupleId) || typeof sourceDate !== 'string' || !Number.isFinite(dateKeyEpoch(sourceDate))) return null
+    Object.assign(fields, { sourceMomentId, sourceImageFileID, sourceDate, sourceExcerpt: coverExcerpt(sourceExcerpt) })
+  }
+  return fields
+}
+
+function coverMember(openid, couple) {
+  const role = roleOf(openid, couple)
+  if (!role) throw new BusinessRejection('无权访问该空间')
+  assertAccessActive(couple)
+  if (couple.status !== 'active') throw new BusinessRejection('空间尚未启用')
+  if (!couple.memberA?.openid || !couple.memberB?.openid || couple.memberA.openid === couple.memberB.openid) {
+    throw new BusinessRejection('双方绑定后才能更换扉页')
+  }
+  return role
+}
+
+function coverReceipt(couple, { expectedVersion, writeId, mode }) {
+  if (couple.coverWriteId === writeId) return { ok: true, applied: false, couple: serializeCouple(couple) }
+  if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) throw new BusinessRejection('扉页版本无效')
+  if ((couple.coverVersion || 0) !== expectedVersion) {
+    return { ok: false, conflict: true, couple: serializeCouple(couple), message: 'TA 刚刚换了扉页，先看看新的吧' }
+  }
+  if (mode === 'clear' && !couple.cover) return { ok: true, applied: false, couple: serializeCouple(couple) }
+  if (mode === 'frame' && !couple.cover) throw new BusinessRejection('请先设置扉页')
+}
+
+function coverRevision(couple, role, writeId) {
+  return { coverVersion: (couple.coverVersion || 0) + 1, coverUpdatedAt: Date.now(), coverUpdatedByRole: role, coverWriteId: writeId }
+}
+
+function retireCover(data, couple, coupleId, { allowUnverifiedPrefix = false } = {}) {
+  const fileID = couple.cover?.fileID
+  if (!sameEnvCoverFileInSpace(fileID, coupleId)) return
+  const prefix = uploadPathPrefix()
+  if (prefix && coverFileInSpace(fileID, coupleId)) {
+    // Reuse the intent slot. Retirement revokes pending signing and never queues the same page twice.
+    const key = uploadIntentKey(fileID.slice(prefix.length))
+    data[`mediaCleanup.${key}`] = _.set({ fileIDs: [fileID], readyAt: Date.now() })
+    return
+  }
+  if (!prefix && !allowUnverifiedPrefix) throw new BusinessRejection('无法核验扉页存储桶，请稍后重试')
+  const key = hashSecret(`retire-cover:${fileID}`).slice(0, 32)
+  data[`mediaCleanup.${key}`] = _.set({ fileIDs: [fileID], readyAt: Date.now(), unverifiedCoverBucket: true })
+}
+
+async function updateCoupleCover(openid, payload) {
+  const { coupleId, writeId, mode } = payload
+  if (!validCoverWriteId(writeId) || !['set', 'frame', 'clear'].includes(mode)) throw new BusinessRejection('扉页操作无效')
+  let lease
+  // A racing partner normally commits during the first wait. Read the receipt before probing any files.
+  for (let attempt = 0; !lease; attempt++) {
+    const { couple } = await requireMember(openid, coupleId)
+    coverMember(openid, couple)
+    const receipt = coverReceipt(couple, payload)
+    if (receipt) return receipt
+    try { lease = await acquireSpaceLease(openid, coupleId, { exclusive: true, coverWrite: true }) }
+    catch (error) {
+      if (!error.coverBusy || attempt >= 5) throw error
+      await new Promise(resolve => setTimeout(resolve, 25 * (2 ** attempt)))
+    }
+  }
+  try {
+    const { couple: locked } = await requireMember(openid, coupleId)
+    coverMember(openid, locked)
+    const receipt = coverReceipt(locked, payload)
+    if (receipt) return receipt
+    const input = payload.cover ?? payload
+    let next = null
+    if (mode === 'set') {
+      next = coverFields(input, coupleId)
+      next.bytes = await measureCloudFileBytes([next.fileID])
+      if (!coverBytes(next)) throw new BusinessRejection('扉页图片为空或超过 300 KB')
+    }
+    const rebuilt = mode !== 'frame' && !hasValidUsage(locked)
+      ? await rebuildUsage(coupleId) : null
+    return await db.runTransaction(async transaction => {
+      const spaces = transaction.collection('couples')
+      const couple = await optionalDoc(spaces, coupleId)
+      const role = coverMember(openid, couple)
+      assertExclusiveLease(couple, lease)
+      const receipt = coverReceipt(couple, payload)
+      if (receipt) return receipt
+      const changes = coverRevision(couple, role, writeId)
+      let cover = next
+      if (mode === 'frame') {
+        cover = { ...couple.cover, home: coverFrame(input.home), profile: coverFrame(input.profile) }
+        if (!['A', 'B'].includes(couple.coverPhotoByRole) && ['A', 'B'].includes(couple.coverUpdatedByRole)) {
+          changes.coverPhotoByRole = couple.coverUpdatedByRole
+        }
+      } else {
+        if (next?.source === 'moment') cover = { ...next, ...await coverSource(transaction, input, coupleId) }
+        const usage = rebuilt || (hasValidUsage(couple) ? usageOf(couple) : null)
+        if (!usage) throw new BusinessRejection('空间用量已更新，请重试')
+        const delta = coverBytes(cover) - coverBytes(couple.cover)
+        const storageBytes = Math.max(0, usage.storageBytes + delta)
+        if (delta > 0 && storageBytes > normalizeQuota(couple.quota || {}).maxStorageBytes) {
+          throw new BusinessRejection('已达到存储空间额度，请联系管理员')
+        }
+        changes.usage = { ...usage, storageBytes }
+        changes.usageVersion = USAGE_VERSION
+        if (cover) settleUploadIntents(changes, couple, coupleId, [cover.fileID])
+        if (cover?.fileID !== couple.cover?.fileID) {
+          if (cover) {
+            changes.coverPhotoVersion = (couple.coverPhotoVersion || 0) + 1
+            changes.coverPhotoByRole = role
+          } else {
+            changes.coverPhotoByRole = null
+          }
+          retireCover(changes, couple, coupleId)
+        } else if (cover && !['A', 'B'].includes(couple.coverPhotoByRole) && ['A', 'B'].includes(couple.coverUpdatedByRole)) {
+          changes.coverPhotoByRole = couple.coverUpdatedByRole
+        }
+        enforceCleanupCapacity(changes, couple)
+      }
+      // Replace the entire object so changing to album cannot leave source fields in storage.
+      const data = { ...changes, cover: cover ? _.set(cover) : null }
+      assertReadSucceeded(await spaces.doc(coupleId).update({ data }), 'couples')
+      return { ok: true, applied: true, couple: serializeCouple({ ...couple, ...changes, cover }) }
+    })
+  } finally { await safelyReleaseSpaceLease(lease) }
+}
+
+function clearDetachedCover(data, couple, coupleId, role, momentId, after) {
+  const cover = couple.cover
+  if (cover?.source !== 'moment' || cover.sourceMomentId !== momentId || hasSourcePhoto(after, cover.sourceImageFileID, coupleId)) return
+  Object.assign(data, coverRevision(couple, role, randomToken(16)), { cover: null, coverPhotoByRole: null })
+  // A deletion can reuse a pre-transaction rebuild on SDK retries. Keep that baseline immutable.
+  const bytes = coverBytes(cover)
+  if (data.usage) data.usage = { ...data.usage, storageBytes: Math.max(0, data.usage.storageBytes - bytes) }
+  else data['usage.storageBytes'] = Math.max(0, usageOf(couple).storageBytes - bytes)
+  retireCover(data, couple, coupleId, { allowUnverifiedPrefix: true })
 }
 
 function uploadIntentCreatedAt(task) {
@@ -3068,11 +3379,56 @@ function expiredUploadIntent(task, now, prefix) {
   return !prefix && task?.cloudPath && uploadIntentCreatedAt(task) <= now - UPLOAD_INTENT_RETENTION_MS
 }
 
+const cleanupRemovals = new WeakMap()
+
+function markCleanupRemoval(data, key) {
+  data[`mediaCleanup.${key}`] = _.remove()
+  let removed = cleanupRemovals.get(data)
+  if (!removed) {
+    removed = new Set()
+    cleanupRemovals.set(data, removed)
+  }
+  removed.add(key)
+}
+
+function intentCloudPath(fileID, coupleId) {
+  if (typeof fileID !== 'string' || !fileID.startsWith('cloud://')) return null
+  const prefix = uploadPathPrefix()
+  if (prefix) return fileID.startsWith(prefix) ? fileID.slice(prefix.length) : null
+  if (!cloudFileInPath(fileID, `moments/${coupleId}/`) && !cloudFileInPath(fileID, `avatars/${coupleId}/`)) return null
+  const separator = fileID.indexOf('/', 'cloud://'.length)
+  return separator >= 'cloud://'.length + 1 ? fileID.slice(separator + 1) : null
+}
+
+function settleUploadIntents(data, couple, coupleId, fileIDs = []) {
+  const cleanup = couple?.mediaCleanup
+  if (!cleanup || typeof cleanup !== 'object') return
+  for (const fileID of new Set(fileIDs)) {
+    if (!fileID || typeof fileID !== 'string') continue
+    const cloudPath = intentCloudPath(fileID, coupleId)
+    if (cloudPath) {
+      const intentKey = uploadIntentKey(cloudPath)
+      if (Object.hasOwn(cleanup, intentKey) && !Object.hasOwn(data, `mediaCleanup.${intentKey}`)) {
+        markCleanupRemoval(data, intentKey)
+      }
+    }
+    const uploadKey = hashSecret(`upload-file:${fileID}`).slice(0, 32)
+    if (Object.hasOwn(cleanup, uploadKey) && !Object.hasOwn(data, `mediaCleanup.${uploadKey}`)) {
+      markCleanupRemoval(data, uploadKey)
+    }
+  }
+}
+
 function enforceCleanupCapacity(data, couple) {
   const root = 'mediaCleanup.'
-  const additions = Object.keys(data).filter(field => field.startsWith(root) && !Object.hasOwn(couple.mediaCleanup || {}, field.slice(root.length)))
+  const removed = cleanupRemovals.get(data)
+  const additions = Object.keys(data).filter(field => {
+    if (!field.startsWith(root)) return false
+    const key = field.slice(root.length)
+    return !removed?.has(key) && !Object.hasOwn(couple.mediaCleanup || {}, key)
+  })
   if (!additions.length) return
-  const tasks = Object.entries(couple.mediaCleanup || {})
+  const tasks = Object.entries(couple.mediaCleanup || {}).filter(([key]) => !removed?.has(key))
   if (tasks.length + additions.length <= MAX_CLEANUP_QUEUE) return
   const now = Date.now()
   const prefix = uploadPathPrefix()
@@ -3080,8 +3436,8 @@ function enforceCleanupCapacity(data, couple) {
     (!task || task.completed === true || expiredUploadIntent(task, now, prefix)))
     .sort(([, a], [, b]) => (a?.readyAt || 0) - (b?.readyAt || 0))
   const excess = tasks.length + additions.length - MAX_CLEANUP_QUEUE
-  if (removable.length < excess) throw new Error('媒体清理队列已满，请清理后重试')
-  for (const [key] of removable.slice(0, excess)) data[root + key] = _.remove()
+  if (removable.length < excess) throw new BusinessRejection('媒体清理队列已满，请清理后重试')
+  for (const [key] of removable.slice(0, excess)) markCleanupRemoval(data, key)
 }
 
 function addMediaCleanupToUpdate(data, couple, fileIDs, readyAt, kind) {
@@ -3090,15 +3446,35 @@ function addMediaCleanupToUpdate(data, couple, fileIDs, readyAt, kind) {
   enforceCleanupCapacity(data, couple)
 }
 
-async function enqueueMediaCleanup(coupleId, tasks, openid) {
+function uploadIntentKey(path) {
+  return hashSecret(`upload-intent:${path}`).slice(0, 32)
+}
+
+async function enqueueMediaCleanup(coupleId, tasks, openid, { maxUploadIntents } = {}) {
   await db.runTransaction(async transaction => {
     const couples = transaction.collection('couples')
     const couple = await optionalDoc(couples, coupleId)
     if (openid !== undefined) assertSpaceWriteMember(openid, couple)
     else if (!couple) throw new Error('空间不存在')
     const data = {}
+    let newIntents = 0
     for (const [key, task] of tasks) {
-      if (!couple.mediaCleanup?.[key]) data[`mediaCleanup.${key}`] = task
+      const current = couple.mediaCleanup?.[key]
+      if (!current) {
+        data[`mediaCleanup.${key}`] = task
+        if (task?.cloudPath) newIntents++
+      } else if (current.cloudPath && task.fileIDs && coverPath(current.cloudPath, coupleId)) {
+        data[`mediaCleanup.${key}`] = _.set(task)
+      }
+    }
+    if (maxUploadIntents !== undefined && newIntents > 0) {
+      const now = Date.now()
+      const prefix = uploadPathPrefix()
+      const activeIntents = Object.values(couple.mediaCleanup || {}).filter(task =>
+        task?.cloudPath && !task.completed && !expiredUploadIntent(task, now, prefix)).length
+      if (activeIntents + newIntents > maxUploadIntents) {
+        throw new BusinessRejection('媒体清理队列已满，请清理后重试')
+      }
     }
     enforceCleanupCapacity(data, couple)
     if (Object.keys(data).length) assertReadSucceeded(await couples.doc(coupleId).update({ data }), 'couples')
@@ -3114,27 +3490,29 @@ async function registerUploadIntent(openid, payload = {}) {
   const uniquePaths = [...new Set(paths)]
   const createdAt = Date.now()
   const tasks = uniquePaths.map(path => {
-    if (typeof path !== 'string' || !path.startsWith(prefix) ||
-        !/^(images|videos|voices|previews|picks)\/\d{13}_[a-z0-9]{1,16}\.[a-zA-Z0-9_]{1,24}$/.test(path.slice(prefix.length))) {
+    const cover = coverPath(path, coupleId) && !!uploadPathPrefix()
+    if (!cover && (typeof path !== 'string' || !path.startsWith(prefix) ||
+        !/^(images|videos|voices|previews|picks)\/\d{13}_[a-z0-9]{1,16}\.[a-zA-Z0-9_]{1,24}$/.test(path.slice(prefix.length)))) {
       throw new Error('上传路径无效')
     }
-    const key = hashSecret(`upload-intent:${path}`).slice(0, 32)
-    return [key, { cloudPath: path, createdAt, readyAt: createdAt + UPLOAD_INTENT_LIFETIME_MS }]
+    return [uploadIntentKey(path), { cloudPath: path, createdAt, readyAt: createdAt + UPLOAD_INTENT_LIFETIME_MS }]
   })
-  await enqueueMediaCleanup(coupleId, tasks, openid)
+  await enqueueMediaCleanup(coupleId, tasks, openid, { maxUploadIntents: MAX_UPLOAD_INTENT_QUEUE })
   return batch ? { cloudPaths: uniquePaths } : { cloudPath }
 }
 
 async function cleanupUploadedFiles(openid, payload = {}) {
-  const { coupleId, fileIDs = [] } = payload
+  const { coupleId, fileIDs = payload.fileID ? [payload.fileID] : [] } = payload
   if (!Array.isArray(fileIDs) || fileIDs.length > CLOUD_DELETE_BATCH_SIZE) throw new Error('每批最多登记 50 个文件')
   const prefixes = [`moments/${coupleId}/`, `avatars/${coupleId}/`]
-  const acceptedFileIDs = [...new Set(fileIDs)].filter(id => prefixes.some(prefix => cloudFileInPath(id, prefix) &&
-    id.length <= 1024 && id.slice(id.indexOf('/', 'cloud://'.length) + 1).length > prefix.length))
+  const acceptedFileIDs = [...new Set(fileIDs)].filter(id => coverFileInSpace(id, coupleId) ||
+    prefixes.some(prefix => cloudFileInPath(id, prefix) && id.length <= 1024 && id.slice(id.indexOf('/', 'cloud://'.length) + 1).length > prefix.length))
   const readyAt = Date.now() + 3600000
-  await enqueueMediaCleanup(coupleId, acceptedFileIDs.map(fileID => [
-    hashSecret(`upload-file:${fileID}`).slice(0, 32), { fileIDs: [fileID], readyAt },
-  ]), openid)
+  await enqueueMediaCleanup(coupleId, acceptedFileIDs.map(fileID => {
+    const key = coverFileInSpace(fileID, coupleId) ? uploadIntentKey(fileID.slice(uploadPathPrefix().length))
+      : hashSecret(`upload-file:${fileID}`).slice(0, 32)
+    return [key, { fileIDs: [fileID], readyAt }]
+  }), openid)
   return { queued: acceptedFileIDs.length, acceptedFileIDs }
 }
 
@@ -3242,7 +3620,7 @@ async function drainMediaCleanup(coupleId, lease) {
   const isZip = id => cloudFileInPath(id, `backups/${coupleId}/`) && id.endsWith('.zip')
   const snapshotReads = new Map()
   const inspect = (fileID, pins = false) => {
-    if (!snapshotReads.has(fileID) && snapshotReads.size < CLEANUP_TASK_LIMIT) {
+    if (!snapshotReads.has(fileID) && snapshotReads.size < MAX_CLEANUP_SNAPSHOT_READS) {
       snapshotReads.set(fileID, readCleanupSnapshot(fileID, coupleId, pins))
     }
     return snapshotReads.get(fileID)
@@ -3261,10 +3639,13 @@ async function drainMediaCleanup(coupleId, lease) {
     for (const id of fileIDs) if (isSnapshot(id) && snapshotExpiry(task, id) === null) await inspect(id)
   }
   let unknown = Object.values(couple.backupCaptures || {}).some(capture => capture?.expiresAt > now)
-  const protectedFiles = new Set([couple.memberA?.avatarUrl, couple.memberB?.avatarUrl])
-  const isSpaceMedia = id => cloudFileInPath(id, `moments/${coupleId}/`) || cloudFileInPath(id, `avatars/${coupleId}/`)
+  // Active references finish an intent. Snapshot pins only postpone deletion of a detached file.
+  const activeFiles = new Set([couple.memberA?.avatarUrl, couple.memberB?.avatarUrl, couple.cover?.fileID])
+  const protectedFiles = new Set()
+  const isSpaceMedia = id => cloudFileInPath(id, `moments/${coupleId}/`) || cloudFileInPath(id, `avatars/${coupleId}/`) ||
+    coverFileInSpace(id, coupleId)
   const pendingMedia = [...new Set(candidates.flatMap(({ fileIDs }) => fileIDs))]
-    .filter(id => isSpaceMedia(id) && !protectedFiles.has(id))
+    .filter(id => isSpaceMedia(id) && !activeFiles.has(id))
   if (pendingMedia.length && !unknown) {
     for (const [, task] of tasks) {
       if (task.backupArtifacts) {
@@ -3309,7 +3690,7 @@ async function drainMediaCleanup(coupleId, lease) {
         if (!Number.isFinite(retainUntil) || retainUntil > now) { deferred.add(id); continue }
       } else if (!isZip(id)) {
         if (!isSpaceMedia(id)) { deferred.add(id); continue }
-        if (used.has(id) || id === couple.memberA?.avatarUrl || id === couple.memberB?.avatarUrl) continue
+        if (used.has(id) || activeFiles.has(id)) continue
         if (unknown || !mediaCandidates.has(id)) { deferred.add(id); continue }
       }
       if (deletable.size >= CLOUD_DELETE_BATCH_SIZE && !deletable.has(id)) { deferred.add(id); continue }
@@ -3397,11 +3778,20 @@ async function runScheduledMediaCleanup() {
 
 async function resolveMediaUrls(openid, payload = {}) {
   const { coupleId, fileIDs = [] } = payload
-  const { couple } = await requireMember(openid, coupleId)
   if (!Array.isArray(fileIDs) || fileIDs.length > 100) throw new Error('每次最多解析100个媒体文件')
+  const bucket = uploadPathPrefix()
+  const needsIntents = fileIDs.some(id => coverFileInSpace(id, coupleId))
+  const { couple } = await requireMember(openid, coupleId, needsIntents ? ['mediaCleanup'] : [])
   const allowed = [`moments/${coupleId}/`, `avatars/${coupleId}/`]
-  const safeFileIDs = [...new Set(fileIDs)]
-    .filter(id => allowed.some(prefix => cloudFileInPath(id, prefix)))
+  const safeFileIDs = [...new Set(fileIDs)].filter(id => {
+    if (allowed.some(prefix => cloudFileInPath(id, prefix))) return !bucket || id.startsWith(bucket)
+    if (!coverFileInSpace(id, coupleId)) return false
+    if (couple.cover?.fileID === id) return !!publicCover(couple.cover, coupleId)
+    const path = id.slice(bucket.length)
+    const task = couple.mediaCleanup?.[uploadIntentKey(path)]
+    return task?.cloudPath === path && !task.completed && task.readyAt > Date.now() &&
+      uploadIntentCreatedAt(task) + UPLOAD_INTENT_LIFETIME_MS > Date.now()
+  })
   return resolveSpaceMediaUrls(coupleId, couple, safeFileIDs)
 }
 
@@ -3459,7 +3849,7 @@ async function deleteMoment(openid, payload, lease, { couple, record }) {
   const fileIDs = collectMomentFileIDs(record)
   const mediaBytes = Number.isFinite(record.mediaBytes)
     ? record.mediaBytes : await measureCloudFileBytes(fileIDs).catch(() => null)
-  const needsRebuild = Number(couple.usageVersion) !== USAGE_VERSION
+  const needsRebuild = !hasValidUsage(couple)
   const reconciledUsage = mediaBytes !== null && needsRebuild
     ? await rebuildUsage(coupleId, { returnNullOnMediaError: true })
     : null
@@ -3478,9 +3868,10 @@ async function deleteMoment(openid, payload, lease, { couple, record }) {
     assertAccessActive(couple)
     if (!roleOf(openid, couple)) throw new Error('无权访问该空间')
     assertExclusiveLease(couple, lease)
-    const usage = Number(couple?.usageVersion) === USAGE_VERSION
+    const usage = hasValidUsage(couple)
       ? usageOf(couple)
       : reconciledUsage
+    if (!remainingUsage && !usage) throw new Error('空间用量已更新，请重试删除')
     const document = transaction.collection('moments').doc(momentId)
     if (moment.kind !== 'system' && /^[a-f0-9]{32}$/.test(momentId)) {
       await document.set({ data: requestDeletionMarker(coupleId) })
@@ -3499,11 +3890,12 @@ async function deleteMoment(openid, payload, lease, { couple, record }) {
           mediaItems: Math.max(0, usage.mediaItems - integerOr(moment.mediaItems, countMomentMedia(moment), 0)),
           storageBytes: Math.max(0, usage.storageBytes - mediaBytes),
         },
-        ...(Number(couple?.usageVersion) === USAGE_VERSION ? {} : { usageVersion: USAGE_VERSION }),
+        ...(hasValidUsage(couple) ? {} : { usageVersion: USAGE_VERSION }),
         [`mediaCleanup.${hashSecret(momentId).slice(0, 32)}`]: {
           fileIDs, momentId, readyAt: Date.now(),
         },
     }
+    clearDetachedCover(data, couple, coupleId, roleOf(openid, couple), momentId, null)
     enforceCleanupCapacity(data, couple)
     await transaction.collection('couples').doc(coupleId).update({ data })
   })
@@ -3692,7 +4084,10 @@ async function addAnniversary(openid, payload = {}, requireRequestId = false) {
       if (existing) return replay(existing)
     }
     await collection.doc(documentId).set({ data })
-    await couples.doc(coupleId).update({ data: { anniversaryRevision: randomToken(12) } })
+    await couples.doc(coupleId).update({ data: {
+      anniversaryRevision: randomToken(12),
+      anniversaryVersion: integerOr(couple.anniversaryVersion, 0) + 1,
+    } })
     return anniversaryResponse(documentId, data)
   }))
 }
@@ -3808,6 +4203,7 @@ async function updateAnniversary(openid, payload = {}, once = false) {
       }
       await collection.doc(anniversaryId).update({ data: updates })
       coupleChanges.anniversaryRevision = randomToken(12)
+      coupleChanges.anniversaryVersion = integerOr(couple.anniversaryVersion, 0) + 1
     }
     if (Object.keys(coupleChanges).length) await couples.doc(coupleId).update({ data: coupleChanges })
     const saved = anniversaryResponse(anniversaryId, { ...record, ...updates })
@@ -3849,7 +4245,10 @@ async function deleteAnniversary(openid, payload = {}) {
     const document = collection.doc(anniversaryId)
     if (/^[a-f0-9]{32}$/.test(anniversaryId)) await document.set({ data: requestDeletionMarker(coupleId) })
     else await document.remove()
-    await transaction.collection('couples').doc(coupleId).update({ data: { anniversaryRevision: randomToken(12) } })
+    await transaction.collection('couples').doc(coupleId).update({ data: {
+      anniversaryRevision: randomToken(12),
+      anniversaryVersion: integerOr(couple.anniversaryVersion, 0) + 1,
+    } })
     return { ok: true }
   }))
 }
@@ -3998,7 +4397,7 @@ async function readBackupRecords(coupleId, range) {
   }, range)
   const ids = records.moments.map(moment => moment._id)
   const interactionRows = interactions.map(() => [])
-  const groupSize = 20
+  const groupSize = 100
   const groupsPerWave = 4
   for (let offset = 0; offset < ids.length; offset += groupSize * groupsPerWave) {
     const queries = []
@@ -4119,7 +4518,7 @@ async function startBackup(openid, payload = {}) {
   }
   if (capture.receipt) return capture.receipt
   const { couple, createdAt } = capture
-  const { planFiles, planBackupBatches, mediaEntry, selectBackupRecords, backupBatchSummary } = require('./backup')
+  const { planFiles, planBackupBatches, mediaEntry, selectBackupRecords, backupBatchSummary, backupCoverForMoments } = require('./backup')
   // The verified bucket prefix allows pre-registration before any child upload.
   // An environment can pause new V6 writes while keeping existing V6 receipts usable.
   const artifactPrefix = process.env.OURS_BACKUP_SNAPSHOT_V6 === '0' ? null : uploadPathPrefix()
@@ -4144,20 +4543,22 @@ async function startBackup(openid, payload = {}) {
     records.moments = records.moments.map(backupRecord)
     records.rants = records.rants.map(backupRecord)
     const collectBackupFileIDs = record => collectStoredMedia(record).filter(inMediaPath)
+    const includedMoments = new Set(records.moments.map(row => row._id))
+    const cover = couple.cover && backupCoverForMoments(publicCover(couple.cover, coupleId), includedMoments)
     const fileIDs = [...new Set([
       ...records.moments.flatMap(collectBackupFileIDs), ...records.rants.flatMap(collectBackupFileIDs),
       ...[couple.memberA?.avatarUrl, couple.memberB?.avatarUrl].filter(inAvatarPath),
+      ...(cover ? [cover.fileID] : []),
     ])]
     let id = randomToken(12)
     const files = fileIDs.map(mediaEntry)
-    const includedMoments = new Set(records.moments.map(row => row._id))
     const curatedBooks = (couple.curatedBooks || []).map(({ id, title, ids }) => ({ id, title,
       ids: ids.filter(source => includedMoments.has(source)),
     })).filter(book => !range || book.ids.length)
     const archiveRecords = {
       exportedAt: createdAt,
       space: { startDate: couple.startDate, memberA: backupMember(couple.memberA), memberB: backupMember(couple.memberB),
-        ...(curatedBooks.length ? { curatedBooks } : {}) },
+        ...(cover ? { cover } : {}), ...(curatedBooks.length ? { curatedBooks } : {}) },
       ...records,
     }
     let snapshot
@@ -4327,8 +4728,11 @@ async function claimBackupBatch(openid, payload = {}) {
 }
 
 function assertBackupMediaOwnership(snapshot, coupleId, partFiles = []) {
-  if ([...(snapshot.files || []), ...partFiles].some(file => !['moments', 'avatars'].some(directory =>
-    cloudFileInPath(file?.fileID, directory + '/' + coupleId + '/')))) {
+  const coverID = snapshot.records?.space?.cover?.fileID
+  const owned = file => ['moments', 'avatars', 'covers'].some(directory => directory === 'covers'
+    ? file?.fileID === coverID && sameEnvCoverFileInSpace(coverID, coupleId)
+    : cloudFileInPath(file?.fileID, `${directory}/${coupleId}/`))
+  if ((coverID && !sameEnvCoverFileInSpace(coverID, coupleId)) || [...(snapshot.files || []), ...partFiles].some(file => !owned(file))) {
     throw new Error('备份包含非本空间的媒体，请重新生成备份')
   }
 }
@@ -4439,9 +4843,8 @@ async function listRants(openid, payload = {}) {
   } catch (e) {
     if (isCollectionMissingError(e)) return []
     try {
-      const res = await db.collection('rants').where({ coupleId }).limit(100).get()
-      const sorted = res.data.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-      return mapDocsWithId(sorted.slice(0, cap))
+      const rows = await getAllByWhere('rants', { coupleId }, { orderBy: [['createdAt', 'desc']] })
+      return mapDocsWithId(rows.slice(0, cap))
     } catch (e2) {
       if (isCollectionMissingError(e2)) return []
       throw e2
@@ -4476,7 +4879,7 @@ async function addRant(openid, payload = {}) {
     authorRole: role,
     createdAt: Date.now(),
   }
-  const legacyUsage = Number(couple?.usageVersion) === USAGE_VERSION ? null : usage
+  const legacyUsage = hasValidUsage(couple) ? null : usage
   let res
   await db.runTransaction(async transaction => {
     const coupleRes = await transaction.collection('couples').doc(coupleId).get()
@@ -4484,11 +4887,12 @@ async function addRant(openid, payload = {}) {
     if (!freshCouple) throw new Error('空间不存在')
     assertAccessActive(freshCouple)
     if (!roleOf(openid, freshCouple)) throw new Error('无权访问该空间')
-    const usageCurrent = Number(freshCouple?.usageVersion) === USAGE_VERSION
+    const usageCurrent = hasValidUsage(freshCouple)
     if (!usageCurrent && freshCouple.usageRevision !== couple.usageRevision) {
       throw new Error('空间用量已更新，请重试保存')
     }
-    const freshUsage = usageCurrent ? usageOf(freshCouple) : legacyUsage || usageOf(freshCouple)
+    const freshUsage = usageCurrent ? usageOf(freshCouple) : legacyUsage
+    if (!freshUsage) throw new Error('空间用量已更新，请重试保存')
     const freshQuota = normalizeQuota(freshCouple.quota || {})
     if (freshUsage.mediaItems + mediaItems > freshQuota.maxMediaItems) {
       throw new Error('已达到媒体数量额度，请联系管理员')
@@ -4497,15 +4901,17 @@ async function addRant(openid, payload = {}) {
       throw new Error('已达到存储空间额度，请联系管理员')
     }
     res = await transaction.collection('rants').add({ data })
-    await transaction.collection('couples').doc(coupleId).update({
-      data: {
-        usage: {
-          ...freshUsage,
-          mediaItems: freshUsage.mediaItems + mediaItems,
-          storageBytes: freshUsage.storageBytes + mediaBytes,
-        },
-        usageVersion: USAGE_VERSION,
+    const coupleUpdate = {
+      usage: {
+        ...freshUsage,
+        mediaItems: freshUsage.mediaItems + mediaItems,
+        storageBytes: freshUsage.storageBytes + mediaBytes,
       },
+      usageVersion: USAGE_VERSION,
+    }
+    settleUploadIntents(coupleUpdate, freshCouple, coupleId, imgs)
+    await transaction.collection('couples').doc(coupleId).update({
+      data: coupleUpdate,
     })
   })
   return { id: res._id, ...data }
@@ -4526,7 +4932,7 @@ async function deleteRant(openid, payload, lease, { couple: memberCouple, record
     if (!couple) throw new Error('空间不存在')
     assertAccessActive(couple)
     if (!roleOf(openid, couple)) throw new Error('无权访问该空间')
-    const usage = Number(couple?.usageVersion) === USAGE_VERSION
+    const usage = hasValidUsage(couple)
       ? usageOf(couple)
       : reconciledUsage
     assertExclusiveLease(couple, lease)
@@ -4537,7 +4943,7 @@ async function deleteRant(openid, payload, lease, { couple: memberCouple, record
           mediaItems: Math.max(0, usage.mediaItems - integerOr(rant.mediaItems, (rant.images || []).length, 0)),
           storageBytes: Math.max(0, usage.storageBytes - mediaBytes),
         },
-        ...(Number(couple?.usageVersion) === USAGE_VERSION ? {} : { usageVersion: USAGE_VERSION }),
+        ...(hasValidUsage(couple) ? {} : { usageVersion: USAGE_VERSION }),
         [`mediaCleanup.${hashSecret(rantId).slice(0, 32)}`]: { fileIDs, readyAt: Date.now() },
     }
     enforceCleanupCapacity(data, couple)
@@ -4561,9 +4967,8 @@ async function listNotes(openid, payload = {}) {
   } catch (e) {
     if (isCollectionMissingError(e)) return []
     try {
-      const res = await db.collection('notes').where({ coupleId }).limit(100).get()
-      const sorted = res.data.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-      return mapNotes(sorted)
+      const rows = await getAllByWhere('notes', { coupleId }, { orderBy: [['createdAt', 'desc']] })
+      return mapNotes(rows.slice(0, 100))
     } catch (e2) {
       if (isCollectionMissingError(e2)) return []
       throw e2
@@ -5016,6 +5421,8 @@ async function updateMoment(openid, payload = {}, compare = false, lease, remove
       attachmentFields.some(field => patch[field] !== undefined)
     const couplePatch = {}
     if (patch.mood !== undefined) couplePatch.hasMomentMood = true
+    // All edit actions reach this point after applying their own permissions and baseline checks.
+    clearDetachedCover(couplePatch, freshCouple, coupleId, role, momentId, { ...record, ...patch })
     if (mediaChanged) {
       const images = [...current.images]
       for (const id of patch.images || []) {
@@ -5060,7 +5467,7 @@ async function updateMoment(openid, payload = {}, compare = false, lease, remove
       if (removed.length || added.length || countDelta) {
         const oldIDs = collectMomentFileIDs(record)
         const beforeBytes = oldIDs.length ? (hasRecordedMediaBytes({ bytes: record.mediaBytes }) ? record.mediaBytes : null) : 0
-        const usageCurrent = Number(freshCouple.usageVersion) === USAGE_VERSION && Number.isSafeInteger(freshCouple.usage?.storageBytes) && freshCouple.usage.storageBytes >= 0
+        const usageCurrent = hasValidUsage(freshCouple)
         const rebuild = !usageCurrent || beforeBytes === null
         const key = JSON.stringify([before, after, beforeBytes, rebuild])
         if (measuredMedia?.key !== key) {
@@ -5071,11 +5478,12 @@ async function updateMoment(openid, payload = {}, compare = false, lease, remove
         const { afterBytes, otherUsage } = measuredMedia
         const usage = otherUsage || usageOf(freshCouple)
         const nextMediaItems = otherUsage ? usage.mediaItems + nextCount : Math.max(0, usage.mediaItems + countDelta)
-        const nextStorageBytes = Math.max(0, usage.storageBytes + afterBytes - (otherUsage ? 0 : beforeBytes))
+        const releasedCover = couplePatch.cover === null ? coverBytes(freshCouple.cover) : 0
+        const nextStorageBytes = Math.max(0, usage.storageBytes + afterBytes - (otherUsage ? 0 : beforeBytes) - releasedCover)
         if (countDelta > 0 && nextMediaItems > quota.maxMediaItems) {
           throw new Error('已达到媒体数量额度，请联系管理员')
         }
-        const mayIncreaseStorage = beforeBytes === null ? added.length > 0 : afterBytes > beforeBytes
+        const mayIncreaseStorage = beforeBytes === null ? added.length > 0 : afterBytes > beforeBytes + releasedCover
         if (mayIncreaseStorage && nextStorageBytes > quota.maxStorageBytes) {
           throw new Error('已达到存储空间额度，请联系管理员')
         }
@@ -5087,20 +5495,51 @@ async function updateMoment(openid, payload = {}, compare = false, lease, remove
           'usage.storageBytes': nextStorageBytes,
           usageVersion: USAGE_VERSION,
         })
+        if (added.length) settleUploadIntents(couplePatch, freshCouple, coupleId, added)
         const cleanupFiles = removed.filter(id => cloudFileInPath(id, `moments/${coupleId}/`))
         if (cleanupFiles.length) {
           const task = hashSecret(`edit:${momentId}:${JSON.stringify(cleanupFiles)}`).slice(0, 32)
           couplePatch[`mediaCleanup.${task}`] = { fileIDs: cleanupFiles, readyAt: Date.now() }
-          enforceCleanupCapacity(couplePatch, freshCouple)
         }
       }
+    } else if (couplePatch.cover === null && !hasValidUsage(freshCouple)) {
+      if (measuredMedia?.key !== 'cover-detach-rebuild') {
+        return { [needsMedia]: true, key: 'cover-detach-rebuild', after: [], retainedBytes: 0, rebuild: true }
+      }
+      const usage = measuredMedia.otherUsage
+      delete couplePatch['usage.storageBytes']
+      couplePatch.usage = { ...usage, storageBytes: Math.max(0, usage.storageBytes - coverBytes(freshCouple.cover)) }
+      couplePatch.usageVersion = USAGE_VERSION
     }
+    if (mediaChanged || couplePatch.cover === null) enforceCleanupCapacity(couplePatch, freshCouple)
     if (patch.content !== undefined && !patch.content && !countMomentMedia({ ...record, ...patch })) throw new Error('请保留文字或媒体内容')
     if (patch.momentDate !== undefined) {
       patch.momentDate = resolveMomentDate({ momentDate: patch.momentDate }, freshCouple)
       patch.sortAt = sortAtForMomentDate(patch.momentDate, record.createdAt)
     }
     if (!reviewed && patch.content !== undefined) return needsReview
+    const updatedMoment = { ...record, ...patch }
+    const activeCover = freshCouple.cover
+    if (activeCover?.source === 'moment' && activeCover.sourceMomentId === momentId &&
+        couplePatch.cover !== null && hasSourcePhoto(updatedMoment, activeCover.sourceImageFileID, coupleId)) {
+      const created = momentTimestamp(updatedMoment.createdAt) ?? momentTimestamp(updatedMoment.time) ?? momentTimestamp(updatedMoment.sortAt)
+      const nextSourceDate = typeof updatedMoment.momentDate === 'string' && Number.isFinite(dateKeyEpoch(updatedMoment.momentDate))
+        ? updatedMoment.momentDate : created === undefined ? '' : dateKeyFromTs(created)
+      const nextSourceExcerpt = coverExcerpt(updatedMoment.content)
+      if ((nextSourceDate && nextSourceDate !== activeCover.sourceDate) ||
+          nextSourceExcerpt !== (activeCover.sourceExcerpt ?? '')) {
+        Object.assign(couplePatch, coverRevision(freshCouple, role, randomToken(16)), {
+          cover: _.set({
+            ...activeCover,
+            ...(nextSourceDate ? { sourceDate: nextSourceDate } : {}),
+            sourceExcerpt: nextSourceExcerpt,
+          }),
+        })
+      }
+    }
+    if (!timelineChanged && Object.keys(couplePatch).length) {
+      await transaction.collection('couples').doc(coupleId).update({ data: couplePatch })
+    }
     if (Object.keys(patch).length) {
       patch.updatedAt = Date.now()
       if (patch.location !== undefined || mediaChanged || patch.content !== undefined) {
@@ -5469,7 +5908,10 @@ async function seedDemoData(openid, payload = {}) {
         await transaction.collection('anniversaries').doc(id).set({
           data: { coupleId, ...a, remind: true, createdAt: Date.now(), version: 1 },
         })
-        await couples.doc(coupleId).update({ data: { anniversaryRevision: randomToken(12) } })
+        await couples.doc(coupleId).update({ data: {
+          anniversaryRevision: randomToken(12),
+          anniversaryVersion: integerOr(current.anniversaryVersion, 0) + 1,
+        } })
       })
       annCount++
     } catch (e) {
@@ -5655,7 +6097,7 @@ exports.main = async (event = {}) => {
     let data
     switch (action) {
       case 'bootstrap':
-        data = await bootstrap(openid, payload)
+        data = { ...await bootstrap(openid, payload), capabilities: { coupleCover: Boolean(uploadPathPrefix()) } }
         break
       case 'createCouple':
         data = await createCouple(openid, payload)
@@ -5680,6 +6122,9 @@ exports.main = async (event = {}) => {
         break
       case 'updateStartDate':
         data = await updateStartDate(openid, payload)
+        break
+      case 'updateCoupleCover':
+        data = await updateCoupleCover(openid, payload)
         break
       case 'updateProfile':
         data = await updateProfile(openid, payload)
@@ -5764,6 +6209,7 @@ exports.main = async (event = {}) => {
       case 'registerUploadIntent':
         data = await registerUploadIntent(openid, payload)
         break
+      case 'reportFailedUpload':
       case 'cleanupUploadedFiles':
         data = await cleanupUploadedFiles(openid, payload)
         break
@@ -5846,8 +6292,40 @@ exports.main = async (event = {}) => {
       case 'updatePick':
       case 'deletePick':
       case 'recordPickDraw': {
-        const picks = require('./picks').picksService({ db, requireMember, optionalDoc, roleOf, assertAccessActive, assertSpaceWriteMember,
-          assertTextSafe, assertReadSucceeded, cloudFileInPath, resolveSpaceMediaUrls, addMediaCleanupToUpdate,
+        let pickCoupleSnapshot = null
+        const wrapCoupleDoc = (doc, coupleId) => ({
+          ...doc,
+          ...(doc.field ? { field: fields => wrapCoupleDoc(doc.field(fields), coupleId) } : {}),
+          async get() {
+            const res = await doc.get()
+            if (res?.data) pickCoupleSnapshot = res.data
+            return res
+          },
+          async update({ data, ...rest }) {
+            if (data?.picks && payload.photoFileId && pickCoupleSnapshot) {
+              settleUploadIntents(data, pickCoupleSnapshot, coupleId, [payload.photoFileId])
+            }
+            return doc.update({ data, ...rest })
+          },
+        })
+        const picksDb = {
+          command: db.command,
+          collection: name => name === 'couples' ? { doc: id => wrapCoupleDoc(db.collection(name).doc(id), id) } : db.collection(name),
+          runTransaction: fn => db.runTransaction(tx => fn({
+            collection: name => name === 'couples' ? { doc: id => wrapCoupleDoc(tx.collection(name).doc(id), id) } : tx.collection(name),
+          })),
+        }
+        const picksRequireMember = async (id, coupleId, fields) => {
+          const result = await requireMember(id, coupleId, fields)
+          if (result?.couple && !hasValidUsage(result.couple)) result.couple.usageVersion = 0
+          return result
+        }
+        const picksAddCleanup = (data, couple, fileIDs, readyAt, kind) => {
+          if (payload.photoFileId) settleUploadIntents(data, couple, payload.coupleId, [payload.photoFileId])
+          return addMediaCleanupToUpdate(data, couple, fileIDs, readyAt, kind)
+        }
+        const picks = require('./picks').picksService({ db: picksDb, requireMember: picksRequireMember, optionalDoc, roleOf, assertAccessActive, assertSpaceWriteMember,
+          assertTextSafe, assertReadSucceeded, cloudFileInPath, resolveSpaceMediaUrls, addMediaCleanupToUpdate: picksAddCleanup,
           acquireSpaceLease, safelyReleaseSpaceLease, assertExclusiveLease,
           measureCloudFileBytes, rebuildUsage, usageOf, usageVersion: USAGE_VERSION, normalizeQuota })
         data = action === 'listPicks' ? await picks.listPicks(openid, payload) : await picks.write(openid, payload, action)
@@ -5903,6 +6381,7 @@ exports.main = async (event = {}) => {
       case 'toggleMomentLike':
         data = await toggleMomentLike(openid, payload)
         break
+      case 'getTempFileURLs':
       case 'resolveMediaUrls':
         data = await resolveMediaUrls(openid, payload)
         break
@@ -5933,7 +6412,9 @@ exports.main = async (event = {}) => {
     const transientMessage = /\b(?:ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENETUNREACH)\b|timed?\s*out|temporary failure|temporarily unavailable|service unavailable|internal server error|socket hang up|网络超时|服务暂时不可用/i
     const transient = [err.code, err.errCode].some(code => transientCode.test(code)) ||
       transientMessage.test([err.errMsg, err.message].join(' '))
-    return { ok: false, error: err.message || String(err), ...(transient ? { transient: true } : {}) }
+    const uncertainCover = action === 'updateCoupleCover' && !(err instanceof BusinessRejection)
+    return { ok: false, error: err.message || String(err), ...(transient ? { transient: true } : {}),
+      ...(uncertainCover ? { resultUncertain: true } : {}) }
   } finally {
     await safelyReleaseSpaceLease(lease)
   }

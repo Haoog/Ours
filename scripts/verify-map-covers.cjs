@@ -117,7 +117,7 @@ function loadTS(fileName, modules, globals = {}) {
   const exports = {}
   vm.runInNewContext(source.get(fileName), {
     ...globals, exports, require(id) {
-      if (id === '../../utils/curated-sheet') return loadCuratedSheet(globals.wx)
+      if (id === '../../utils/curated-sheet') return loadCuratedSheet(globals.wx, globals.sheetTimers)
       assert.ok(Object.hasOwn(modules, id), `Unexpected dependency ${id} from ${fileName}`)
       return modules[id]
     },
@@ -126,7 +126,7 @@ function loadTS(fileName, modules, globals = {}) {
 }
 
 function mount(respond, sign = tempURLs, {
-  useReadDedup = false, navigateTo, switchTab, openLocation, setClipboardData, now = () => Date.parse('2026-11-20T04:00:00Z'),
+  useReadDedup = false, sheetTimers, navigateTo, switchTab, openLocation, setClipboardData, now = () => Date.parse('2026-11-20T04:00:00Z'),
 } = {}) {
   let spaceId = 'space'
   let readiness = 'ready'
@@ -222,18 +222,19 @@ function mount(respond, sign = tempURLs, {
     '../../services/store': store, '../../services/session': session, '../../services/cloud-api': cloud,
     '../../utils/cloud-url-cache': cloudURLCache, '../../utils/moment-time': momentTime,
     '../../utils/truncate-text': truncate,
-    '../../components/footprint-map/place-labels': loadTS('components/footprint-map/place-labels', {}),
+    '../../utils/place-labels': loadTS('utils/place-labels', {}),
     '../../utils/haptics': { lightHaptic() {} },
     '../../utils/moods': loadTS('utils/moods', {}),
     '../../services/theme': { getThemeStyle: () => '', getThemeId: () => '', syncTheme() {} },
     '../../services/moments-list-state': listState,
     '../../services/page-boot': { ensureCloudReady: async () => readiness === 'ready', ensureCloudReadyState: async () => readiness },
   }
+  shared['./map-store'] = loadTS('subpages/map/map-store', { ...shared, '../../services/date': date }, { wx })
   function page(fileName, deps) {
     const isMap = fileName === 'subpages/map/map'
     let definition = isMap ? mapDefinition : undefined
     if (!definition) loadTS(fileName, { ...shared, ...deps }, {
-      wx, Page: options => { definition = options }, setTimeout: () => 1, clearTimeout() {},
+      wx, sheetTimers, Page: options => { definition = options }, setTimeout: () => 1, clearTimeout() {},
     })
     if (isMap) mapDefinition = definition
     const page = { ...definition, data: structuredClone(definition.data) }
@@ -273,13 +274,79 @@ function mount(respond, sign = tempURLs, {
     },
     setReadiness: state => { readiness = state },
     map: () => page('subpages/map/map', { '../../services/date': date }),
-    moments: () => page('pages/moments/moments', {
-      '../../utils/tags': tags, '../../utils/moments-timeline': timeline,
-      '../../services/moments-feed-cache': {
-        invalidateMomentsFeedPrefetch() {}, feedCacheKey: () => '', takePrefetchedFeed: async () => null,
-      },
-      '../../services/date': { todayKey: () => '2026-11-20' }, '../../utils/moment-time': momentTime,
-    }),
+    moments: () => {
+      const momentsPage = page('pages/moments/moments', {
+        '../../utils/tags': tags, '../../utils/moments-timeline': timeline,
+        '../../services/moments-feed-cache': {
+          invalidateMomentsFeedPrefetch() {}, feedCacheKey: () => '', takePrefetchedFeed: async () => null,
+        },
+        '../../services/date': { todayKey: () => '2026-11-20' }, '../../utils/moment-time': momentTime,
+      })
+      let compDef
+      loadTS('subpages/map/components/embedded-map/embedded-map', {
+        '../../../../services/session': session,
+        '../../../../utils/haptics': shared['../../utils/haptics'],
+        '../../../../utils/place-labels': shared['../../utils/place-labels'],
+        '../../map-store': shared['./map-store'],
+      }, { wx, Component: options => { compDef = options }, setTimeout: () => 1, clearTimeout() {} })
+      const embeddedMap = {
+        properties: Object.fromEntries(Object.entries(compDef.properties).map(([k, v]) => [k, structuredClone(v.value)])),
+        data: structuredClone(compDef.data),
+        setData(patch, callback) {
+          for (const [key, value] of Object.entries(structuredClone(patch))) {
+            const row = /^mapPlaceChips\[(\d+)\]$/.exec(key)
+            if (row) this.data.mapPlaceChips[Number(row[1])] = value
+            else this.data[key] = value
+          }
+          callback?.()
+        },
+        triggerEvent(name, detail) {
+          const events = {
+            ready: 'onEmbeddedMapReady', read: 'onEmbeddedMapRead', placeselect: 'onEmbeddedMapPlaceSelect',
+            openfootprint: 'onEmbeddedMapOpenFootprint', openplace: 'onEmbeddedMapOpenPlace',
+            openstory: 'onEmbeddedMapOpenStory', recordvisit: 'onEmbeddedMapRecordVisit', compose: 'onTapCompose',
+          }
+          if (events[name] && typeof momentsPage[events[name]] === 'function') momentsPage[events[name]]({ detail })
+        },
+        ...compDef.methods,
+        _attached: false,
+        syncFromHost() {
+          const prev = { ...this.properties }
+          this.properties.active = momentsPage.data.bootState === 'ready' && momentsPage.data.viewMode === 'map'
+          this.properties.themeId = momentsPage.data.themeId
+          this.properties.deletedMoments = momentsPage.data.deletedMoments
+          this.properties.refreshToken = momentsPage.data.embeddedMapRefreshToken
+          this.properties.invalidateToken = momentsPage.data.embeddedMapInvalidateToken
+          this.properties.checkToken = momentsPage.data.embeddedMapCheckToken
+          this.properties.resetToken = momentsPage.data.embeddedMapResetToken
+          this.properties.hideToken = momentsPage.data.embeddedMapHideToken
+          this.properties.restorePlaceId = momentsPage.data.embeddedMapRestorePlaceId
+          this.properties.restoreToken = momentsPage.data.embeddedMapRestoreToken
+          this.properties.mountAttempt = momentsPage.data.embeddedMapAttempt
+          if (!this._attached && momentsPage.data.embeddedMapActivated) {
+            this._attached = true
+            compDef.lifetimes.attached.call(this)
+          } else if (this._attached) {
+            if (this.properties.mountAttempt !== prev.mountAttempt) compDef.observers.mountAttempt.call(this, this.properties.mountAttempt)
+            if (this.properties.active !== prev.active) compDef.observers.active.call(this, this.properties.active)
+            if (this.properties.resetToken !== prev.resetToken) compDef.observers.resetToken.call(this, this.properties.resetToken)
+            if (this.properties.invalidateToken !== prev.invalidateToken) compDef.observers.invalidateToken.call(this, this.properties.invalidateToken)
+            if (this.properties.checkToken !== prev.checkToken) compDef.observers.checkToken.call(this, this.properties.checkToken)
+            if (this.properties.refreshToken !== prev.refreshToken) compDef.observers.refreshToken.call(this, this.properties.refreshToken)
+            if (this.properties.hideToken !== prev.hideToken) compDef.observers.hideToken.call(this, this.properties.hideToken)
+            if (this.properties.restoreToken !== prev.restoreToken) compDef.observers.restoreToken.call(this, this.properties.restoreToken)
+          }
+        },
+      }
+      momentsPage.embeddedMap = embeddedMap
+      momentsPage.selectComponent = selector => selector === '#embedded-map' ? embeddedMap : null
+      momentsPage.setData = (patch, done) => {
+        Object.assign(momentsPage.data, structuredClone(patch))
+        embeddedMap.syncFromHost()
+        done?.()
+      }
+      return momentsPage
+    },
   }
 }
 
@@ -1029,29 +1096,31 @@ test('#51 回忆足迹使用延迟取链协议，按选中站兼容历史直链�
     return [{ id: 'legacy-b', location: placeB, images: [file('legacy-b')], content: '历史回忆' }]
   })
   const moments = app.moments()
-  moments.setData({ viewMode: 'map' })
-  await moments.loadMap()
+  const embedded = moments.embeddedMap
+  moments.pageVisible = true
+  moments.likeOwner = moments.currentLikeOwner()
+  moments.setData({ bootState: 'ready', viewMode: 'map', embeddedMapActivated: true })
   await flush()
   assert.deepEqual(app.calls, [['listMapPlaces', { coupleId: 'space', deferCoverUrls: true, versioned: true, mapProtocol: 2 }]])
   assert.deepEqual(cloud.signing, [])
   assert.deepEqual(app.signing, [[file('latest-a')]])
-  assert.equal(moments.data.mapCoverUrl, url('latest-a'))
-  moments.onTapMapPlace(tap(placeB.id))
+  assert.equal(embedded.data.mapCoverUrl, url('latest-a'))
+  embedded.onTapMapPlace(tap(placeB.id))
   await flush()
-  assert.equal(moments.data.mapCoverUrl, url('latest-b'))
+  assert.equal(embedded.data.mapCoverUrl, url('latest-b'))
   assert.deepEqual(app.signing, [[file('latest-a')], [file('latest-b')]])
 
   data = places(legacy, placeB)
-  await moments.loadMap()
+  await embedded.loadMap()
   await flush()
-  assert.equal(moments.data.mapCoverUrl, url('legacy-b'))
-  moments.onTapMapPlace(tap(placeA.id))
-  assert.equal(moments.data.mapCoverUrl, url('legacy-a'))
-  moments.onSelectMapPlace({ detail: { id: placeB.id } })
+  assert.equal(embedded.data.mapCoverUrl, url('legacy-b'))
+  embedded.onTapMapPlace(tap(placeA.id))
+  assert.equal(embedded.data.mapCoverUrl, url('legacy-a'))
+  embedded.onSelectMapPlace({ detail: { id: placeB.id } })
   await flush()
-  assert.equal(moments.data.mapCoverUrl, url('legacy-b'))
-  assert.equal(moments.data.selectedMapPlace.latestMomentContent, '历史回忆')
-  moments.onTapMapStory()
+  assert.equal(embedded.data.mapCoverUrl, url('legacy-b'))
+  assert.equal(embedded.data.selectedMapPlace.latestMomentContent, '历史回忆')
+  embedded.onTapMapStory()
   assert.equal(app.navigation.length, 1)
   assertStoryRoute(app.navigation[0], 'legacy-b')
 })
@@ -1440,29 +1509,32 @@ test('第170轮独立足迹地点往返：旧到访晚回不覆盖返页读到�
 test('第170轮内嵌足迹地点往返：统计在途时显示上次地点，恢复横滑与纵向位置', async t => {
   const { templates, app, b, held, started, holdReturn } = mountPlaceRoundTrip()
   const page = app.moments()
-  const render = () => templates.renderMoments(page.data)
-  const find = handler => templates.nodes(render()).find(node => node.attr?.bindtap === handler)
-  const mode = target => templates.nodes(render()).find(node => node.attr?.['data-mode'] === target)
-  const click = node => tapMapNode(page, node)
+  const embedded = page.embeddedMap
+  const renderHost = () => templates.renderMoments(page.data)
+  const renderEmbedded = () => templates.renderEmbeddedMap({ ...embedded.properties, ...embedded.data })
+  const find = handler => templates.nodes(renderEmbedded()).find(node => node.attr?.bindtap === handler)
+  const mode = target => templates.nodes(renderHost()).find(node => node.attr?.['data-mode'] === target)
+  const clickHost = node => tapMapNode(page, node)
+  const click = node => tapMapNode(embedded, node)
   await page.onShow()
-  click(mode('map'))
+  clickHost(mode('map'))
   await flush()
-  click(templates.nodes(render()).find(node => node.attr?.bindtap === 'onTapMapPlace' && node.attr['data-id'] === b.id))
+  click(templates.nodes(renderEmbedded()).find(node => node.attr?.bindtap === 'onTapMapPlace' && node.attr['data-id'] === b.id))
   page.onPageScroll({ scrollTop: 540 })
   click(find('onOpenMapPlace'))
   await flush()
-  const label = templates.text(templates.byClass(render(), 'context-filter'))
+  const label = templates.text(templates.byClass(renderHost(), 'context-filter'))
   assert.equal(page.data.locationKey, b.id)
   page.onPageScroll({ scrollTop: 130 })
   holdReturn()
-  click(mode('map'))
+  clickHost(mode('map'))
   try {
     await started.promise
     await flush()
-    const selected = templates.nodes(render()).find(node => node.attr?.bindtap === 'onTapMapPlace' && node.attr.class.includes('is-on'))
-    const pending = { selected: selected?.attr['data-id'], stations: page.data.mapPlaceCount, overview: page.data.mapOverview,
-      chip: templates.byClass(render(), 'map-place-chips')?.attr.scrollIntoView ?? '',
-      showsRefresh: /正在翻看足迹/.test(templates.text(render())), scrolls: structuredClone(app.scrolls) }
+    const selected = templates.nodes(renderEmbedded()).find(node => node.attr?.bindtap === 'onTapMapPlace' && node.attr.class.includes('is-on'))
+    const pending = { selected: selected?.attr['data-id'], stations: embedded.data.mapPlaceCount, overview: embedded.data.mapOverview,
+      chip: templates.byClass(renderEmbedded(), 'map-place-chips')?.attr.scrollIntoView ?? '',
+      showsRefresh: /正在翻看足迹/.test(templates.text(renderEmbedded())), scrolls: structuredClone(app.scrolls) }
     t.diagnostic(`地点标签=${label}；地图回包前 ${JSON.stringify(pending)}`)
     assert.deepEqual(pending, { selected: b.id, stations: 2, overview: false, chip: 'embedded-place-1',
       showsRefresh: true, scrolls: [{ scrollTop: 540, duration: 0 }] })
@@ -1471,21 +1543,23 @@ test('第170轮内嵌足迹地点往返：统计在途时显示上次地点，�
     held.resolve()
     await flush()
   }
-  assert.equal(page.data.selectedMapPlaceId, b.id)
-  assert.doesNotMatch(templates.text(render()), /正在翻看足迹/)
+  assert.equal(embedded.data.selectedMapPlaceId, b.id)
+  assert.doesNotMatch(templates.text(renderEmbedded()), /正在翻看足迹/)
 })
 
 test('第170轮内嵌足迹地点往返：快速切离后，旧滚动和重排的地图回包都不回写', async t => {
   const { templates, app, b, held, started, holdReturn } = mountPlaceRoundTrip({ dropPlace: true })
   const page = app.moments()
-  const find = predicate => templates.nodes(templates.renderMoments(page.data)).find(node => node.attr && predicate(node.attr))
-  const tapTab = mode => tapMapNode(page, find(attr => attr['data-mode'] === mode))
+  const embedded = page.embeddedMap
+  const findHost = predicate => templates.nodes(templates.renderMoments(page.data)).find(node => node.attr && predicate(node.attr))
+  const find = predicate => templates.nodes(templates.renderEmbeddedMap({ ...embedded.properties, ...embedded.data })).find(node => node.attr && predicate(node.attr))
+  const tapTab = mode => tapMapNode(page, findHost(attr => attr['data-mode'] === mode))
   await page.onShow()
   tapTab('map')
   await flush()
-  tapMapNode(page, find(attr => attr.bindtap === 'onTapMapPlace' && attr['data-id'] === b.id))
+  tapMapNode(embedded, find(attr => attr.bindtap === 'onTapMapPlace' && attr['data-id'] === b.id))
   page.onPageScroll({ scrollTop: 540 })
-  tapMapNode(page, find(attr => attr.bindtap === 'onOpenMapPlace'))
+  tapMapNode(embedded, find(attr => attr.bindtap === 'onOpenMapPlace'))
   await flush()
   page.onPageScroll({ scrollTop: 130 })
   const afterRender = []
@@ -1507,8 +1581,8 @@ test('第170轮内嵌足迹地点往返：快速切离后，旧滚动和重排�
   assert.deepEqual(app.scrolls.map(({ scrollTop, duration }) => [scrollTop, duration]), [[130, 0]], '迟到的地图结果不得追加滚动')
   assert.equal(page.data.viewMode, 'timeline')
   assert.equal(page.data.locationKey, b.id)
-  assert.equal(page.data.selectedMapPlaceId, b.id)
-  assert.equal(page.data.mapPlaceCount, 2)
+  assert.equal(embedded.data.selectedMapPlaceId, b.id)
+  assert.equal(embedded.data.mapPlaceCount, 2)
   t.diagnostic('时间线恢复 130px，离开后的地图额外回写和滚动均为 0')
 })
 
@@ -1676,7 +1750,7 @@ test('同空间切换账号后，旧足迹不可交接给回忆筛选或在断�
 })
 
 function coverHandlers(map, inTab = false) {
-  const relativePath = inTab ? 'pages/moments/moments.wxml' : 'subpages/map/map.wxml'
+  const relativePath = inTab ? 'subpages/map/components/embedded-map/embedded-map.wxml' : 'subpages/map/map.wxml'
   const markup = fs.readFileSync(path.join(root, 'miniprogram', relativePath), 'utf8')
   const image = markup.match(/<image\s[^>]+class="(?:map-story|story-card)__image(?: [^"]*)?"[^>]*>/)?.[0]
   assert.match(image, /wx:key="\*this"/)
@@ -1738,32 +1812,34 @@ test('#51 坏图重试保留旧协议原文件，忽略空结果和切站后的�
     return {}
   }, ids => available ? tempURLs(ids) : { fileList: [] })
   const moments = app.moments()
-  moments.setData({ viewMode: 'map' })
-  await moments.loadMap()
+  const embedded = moments.embeddedMap
+  moments.pageVisible = true
+  moments.likeOwner = moments.currentLikeOwner()
+  moments.setData({ bootState: 'ready', viewMode: 'map', embeddedMapActivated: true })
   await flush()
-  assert.equal(moments.data.mapCoverUrl, url('expired'))
+  assert.equal(embedded.data.mapCoverUrl, url('expired'))
   assert.deepEqual(app.signing, [])
-  const cover = coverHandlers(moments, true)
-  const expiredAttempt = moments.data.mapCoverAttempt
+  const cover = coverHandlers(embedded, true)
+  const expiredAttempt = embedded.data.mapCoverAttempt
   cover.error()
-  assert.equal(moments.data.mapCoverFailed, true)
+  assert.equal(embedded.data.mapCoverFailed, true)
   cover.retry()
   await flush()
-  assert.equal(moments.data.mapCoverUrl, '')
-  assert.equal(moments.data.mapCoverFailed, true)
+  assert.equal(embedded.data.mapCoverUrl, '')
+  assert.equal(embedded.data.mapCoverFailed, true)
   assert.deepEqual(app.signing, [[file('a')], [file('a')]])
   available = true
   cover.retry()
   await flush()
   cover.error(expiredAttempt)
-  assert.equal(moments.data.mapCoverUrl, url('a'))
-  assert.equal(moments.data.mapCoverFailed, false)
-  const recoveredAttempt = moments.data.mapCoverAttempt
-  moments.onTapMapPlace(tap(placeB.id))
+  assert.equal(embedded.data.mapCoverUrl, url('a'))
+  assert.equal(embedded.data.mapCoverFailed, false)
+  const recoveredAttempt = embedded.data.mapCoverAttempt
+  embedded.onTapMapPlace(tap(placeB.id))
   await flush()
   cover.error(recoveredAttempt)
-  assert.equal(moments.data.mapCoverUrl, url('b'))
-  assert.equal(moments.data.mapCoverFailed, false)
+  assert.equal(embedded.data.mapCoverUrl, url('b'))
+  assert.equal(embedded.data.mapCoverFailed, false)
   assert.deepEqual(app.signing, [[file('a')], [file('a')], [file('a')], [file('b')]])
   assert.deepEqual(app.navigation, [])
 })
@@ -1776,32 +1852,35 @@ test('#52 地点重排和故事更新保留选中编号，地点删除后回到�
     return result
   }, ids => ids[0] === file('b') ? pending.promise : tempURLs(ids))
   const moments = app.moments()
-  moments.setData({ viewMode: 'map' })
-  await moments.loadMap()
-  moments.onTapMapPlace(tap(placeB.id))
+  const embedded = moments.embeddedMap
+  moments.pageVisible = true
+  moments.likeOwner = moments.currentLikeOwner()
+  moments.setData({ bootState: 'ready', viewMode: 'map', embeddedMapActivated: true })
+  await flush()
+  embedded.onTapMapPlace(tap(placeB.id))
   await flush()
   result = places(story(placeB, 'b-first'), story(placeA, 'a'))
-  await moments.loadMap()
+  await embedded.loadMap()
   result = places(story(placeA, 'a'), story(placeB, 'b-new'))
-  await moments.loadMap()
+  await embedded.loadMap()
   await flush()
   pending.resolve(tempURLs([file('b')]))
   await flush()
-  assert.equal(moments.data.selectedMapPlaceId, placeB.id)
-  assert.equal(moments.data.selectedMapPlace.latestMomentId, 'b-new')
-  assert.equal(moments.data.mapCoverUrl, url('b-new'))
-  assert.equal(moments.data.mapOverview, false)
+  assert.equal(embedded.data.selectedMapPlaceId, placeB.id)
+  assert.equal(embedded.data.selectedMapPlace.latestMomentId, 'b-new')
+  assert.equal(embedded.data.mapCoverUrl, url('b-new'))
+  assert.equal(embedded.data.mapOverview, false)
   result = places(story(placeA, 'a'))
-  await moments.loadMap()
+  await embedded.loadMap()
   await flush()
-  assert.equal(moments.data.selectedMapPlaceId, placeA.id)
-  assert.equal(moments.data.mapCoverUrl, url('a'))
-  assert.equal(moments.data.mapOverview, true)
+  assert.equal(embedded.data.selectedMapPlaceId, placeA.id)
+  assert.equal(embedded.data.mapCoverUrl, url('a'))
+  assert.equal(embedded.data.mapOverview, true)
   result = places()
-  await moments.loadMap()
-  assert.equal(moments.data.selectedMapPlaceId, '')
-  assert.equal(moments.data.selectedMapPlace, null)
-  assert.equal(moments.data.mapCoverUrl, '')
+  await embedded.loadMap()
+  assert.equal(embedded.data.selectedMapPlaceId, '')
+  assert.equal(embedded.data.selectedMapPlace, null)
+  assert.equal(embedded.data.mapCoverUrl, '')
 })
 
 test('原生图片报错后可单独重签，旧事件不能隐藏重试或另一站的封面', async () => {
@@ -1867,13 +1946,14 @@ test('#54 首屏和查看全部适配跨城点，选中站使用聚焦视口，�
   const page = app.map()
   await page.onShow()
   let definition
-  const markup = fs.readFileSync(path.join(root, 'miniprogram/components/footprint-map/footprint-map.wxml'), 'utf8')
+  const markup = fs.readFileSync(path.join(root, 'miniprogram/subpages/map/components/footprint-map/footprint-map.wxml'), 'utf8')
   const fitted = []
-  loadTS('components/footprint-map/footprint-map', { '../../services/theme': { getMapTheme: () => ({ accent: '#897' }) } }, {
+  loadTS('subpages/map/components/footprint-map/footprint-map', { '../../../../services/theme': { getMapTheme: () => ({ accent: '#897' }) } }, {
     Component(options) { definition = options },
     wx: { createMapContext: () => ({ includePoints: ({ points }) => fitted.push(structuredClone(points)) }) },
   })
   const selections = []
+  let activeSurface = page
   const map = {
     ...definition.methods,
     data: structuredClone(definition.data),
@@ -1882,7 +1962,7 @@ test('#54 首屏和查看全部适配跨城点，选中站使用聚焦视口，�
     triggerEvent(name, detail) {
       assert.equal(name, 'select')
       selections.push(detail.id)
-      page.onSelectMapPlace({ detail })
+      activeSurface.onSelectMapPlace({ detail })
     },
   }
   const render = (input, selectedId) => renderMarkers(definition, map, input, selectedId)
@@ -1894,13 +1974,16 @@ test('#54 首屏和查看全部适配跨城点，选中站使用聚焦视口，�
   assert.equal([...markup.matchAll(/<map\s[^>]+>/g)].length, 1)
   assert.match(markup, /latitude="{{latitude}}" longitude="{{longitude}}" scale="{{overview \? overviewScale : 14}}"/)
   const moments = app.moments()
-  await moments.onShow()
-  moments.setData({ viewMode: 'map' })
-  await moments.loadMap()
+  moments.pageVisible = true
+  moments.likeOwner = moments.currentLikeOwner()
+  moments.setData({ bootState: 'ready', viewMode: 'map', embeddedMapActivated: true })
+  await flush()
+  const templates = compileMapTemplates()
   for (const [surface, template, selectedKey] of [
     [page, 'subpages/map/map.wxml', 'selectedPlaceId'],
-    [moments, 'pages/moments/moments.wxml', 'selectedMapPlaceId'],
+    [moments.embeddedMap, 'subpages/map/components/embedded-map/embedded-map.wxml', 'selectedMapPlaceId'],
   ]) {
+    activeSurface = surface
     const pageMarkup = fs.readFileSync(path.join(root, 'miniprogram', template), 'utf8')
     assert.match(pageMarkup, /<footprint-map[^>]*overview="{{mapOverview}}"/)
     const showAll = pageMarkup.match(surface === page
@@ -1923,8 +2006,9 @@ test('#54 首屏和查看全部适配跨城点，选中站使用聚焦视口，�
     map.properties.overview = false
     map.fitOverview()
     assert.equal(fitted.length, fitCount)
-    const templates = compileMapTemplates()
-    const renderSurface = surface === page ? templates.renderPage : templates.renderMoments
+    const renderSurface = data => surface === page
+      ? templates.renderPage(data)
+      : templates.renderEmbeddedMap({ ...surface.properties, ...data })
     const overview = () => templates.nodes(renderSurface(surface.data)).find(node => node.attr?.bindtap === showAll)
     const old = overview()
     assert.ok(old, `${template} 应渲染当前站点的总览入口`)
@@ -1936,6 +2020,7 @@ test('#54 首屏和查看全部适配跨城点，选中站使用聚焦视口，�
     assert.equal(surface.data[selectedKey], placeB.id)
     assert.equal(map.data.points.length, 2)
   }
+  activeSurface = page
   render([placeA, placeB], 'missing')
   const [first, second] = map.data.markers
   assert.equal(first.callout.display, 'ALWAYS')
@@ -2010,10 +2095,11 @@ function compileMapTemplates() {
     if (!(mode & 0o100)) fs.chmodSync(compiler, mode | 0o100)
   }
   const pageTemplate = 'subpages/map/map.wxml'
-  const componentTemplate = 'components/footprint-map/footprint-map.wxml'
+  const componentTemplate = 'subpages/map/components/footprint-map/footprint-map.wxml'
+  const embeddedTemplate = 'subpages/map/components/embedded-map/embedded-map.wxml'
   const momentsTemplate = 'pages/moments/moments.wxml'
   const context = { window: {}, console }
-  vm.runInNewContext(execFileSync(compiler, ['-d', '-cc', '0', pageTemplate, componentTemplate, momentsTemplate], {
+  vm.runInNewContext(execFileSync(compiler, ['-d', '-cc', '0', pageTemplate, componentTemplate, embeddedTemplate, momentsTemplate], {
     cwd: path.join(root, 'miniprogram'), encoding: 'utf8',
   }), context)
   const nodes = node => node && typeof node === 'object' ? [node, ...node.children.flatMap(nodes)] : []
@@ -2023,10 +2109,328 @@ function compileMapTemplates() {
     renderPage: context.$gwx(pageTemplate),
     renderStationMenu: data => context.$gwx(pageTemplate)({ ...data, stationMenuOpen: true }),
     renderComponent: context.$gwx(componentTemplate),
+    renderEmbeddedMap: context.$gwx(embeddedTemplate),
     renderMoments: context.$gwx(momentsTemplate),
     nodes, byClass, text,
   }
 }
+
+test('护照月刊传递本月口径，省略首访推断，放映与护照入口至少 44px', async () => {
+  const app = mount(async () => ({ places: [placeA], cities: [{ name: '杭州', count: 1, firstDate: '2021-01-01' }] }))
+  const page = app.map()
+  await page.onShow()
+  page.setData({ monthKey: '2026-12' })
+  page.onOpenPassport()
+  assert.equal(page.data.passportPeriod, 'DEC 2026 · TRAVEL PASSPORT')
+  assert.equal(page.data.passportCities[0].firstDate, '')
+  const { renderPage, byClass, text } = compileMapTemplates()
+  assert.match(text(byClass(renderPage(page.data), 'passport-paper')), /本月到访/)
+  const css = fs.readFileSync(path.join(root, 'miniprogram/subpages/map/map.wxss'), 'utf8')
+  for (const name of ['passport-trigger', 'station-reel', 'station-menu__item']) {
+    assert.match(css.split('button.' + name + ' {')[1].split('}')[0], /min-height:\s*44px/)
+  }
+  const xml = fs.readFileSync(path.join(root, 'miniprogram/subpages/map/map.wxml'), 'utf8')
+  assert.match(xml, /passport-period="{{passportPeriod}}"/)
+  assert.match(xml, /image-url="{{postcardFrame.printSource[^>]+expect-photo="{{true}}"/)
+  assert.match(xml, /bind:loadmore="onLoadMoreReel" bind:retrymore="onRetryMoreReel"/)
+  assert.match(xml, /<memory-reel[^>]+loading-more="{{reelLoading}}" restart-required="{{reelRestart}}"/)
+  page.onUnload()
+})
+
+function cursorVolumeFixture({ respond, sign = tempURLs } = {}) {
+  const station = { ...placeA, momentCount: 100, latestMomentId: 'm0', latestMomentCoverFileID: '' }
+  const reads = []
+  const app = mount(async (action, payload) => {
+    if (action === 'listMapPlaces') return places(station)
+    if (action !== 'listMoments') throw new Error(action)
+    reads.push(payload)
+    const start = payload.cursor ? Number(payload.cursor.id.slice(1)) + 1 : 0
+    const momentDate = '2026-11-01'
+    const items = Array.from({ length: 20 }, (_, i) => ({ id: 'm' + (start + i), momentDate,
+      location: station, images: [file('m' + (start + i))] }))
+    const hasMore = start < 80
+    const page = { items, hasMore, timelineVersion: 0, ...(start ? {} : { total: 100 }),
+      nextCursor: hasMore ? { momentDate, createdAt: 100 - start, id: items.at(-1).id } : null }
+    return respond ? respond(start, page, reads.length) : page
+  }, sign)
+  const page = app.map()
+  const open = () => page.onOpenStationReel({ currentTarget: { dataset: { placeActionRevision: page.data.placeActionRevision } } })
+  return { app, page, reads, open }
+}
+
+test('地点旧封面、签名缺位不能错配原图，明确映射和完整顺序仍保留原图', async () => {
+  const a = file('a'), b = file('b'), preview = url('preview-b')
+  const { page, open } = cursorVolumeFixture({ respond(start, result) {
+    const rows = [
+      { images: [b] },
+      { images: [a, b], coverUrl: preview, previewImages: [preview] },
+      { images: [a, b], previewImages: [preview], previewOriginals: { [preview]: b } },
+      { images: [a, b], previewImages: [url('a'), url('b')] },
+      { images: [a], coverUrl: preview, previewImages: [url('a')], previewOriginals: { [url('a')]: a } },
+    ]
+    return { ...result, hasMore: false, items: rows.map((row, i) => ({ ...result.items[i], ...row })) }
+  } })
+  await page.onShow()
+  Object.assign(page.data.selectedPlace, { latestCover: url('old'), latestMomentCoverFileID: file('old') })
+  await open()
+  assert.deepEqual(page.data.reelSlides.map(s => [s.src, s.printSource, s.fileID]), [
+    [url('b'), b, b], [preview, preview, ''], [preview, b, b], [url('a'), a, a], [preview, preview, ''],
+  ])
+  page.onReelPostcard({ detail: { slide: page.data.reelSlides[1] } })
+  assert.equal(page.data.postcardFrame.printSource, preview)
+  page.onUnload()
+})
+
+test('换卷渲染完成才释放加载，过期回调不解锁新请求', async () => {
+  const { page, open } = cursorVolumeFixture()
+  await page.onShow()
+  await open()
+  const set = page.setData
+  const rendered = []
+  page.setData = (patch, done) => {
+    if (patch.reelSlides?.length && patch.reelStart === null && page.data.reelSlides.length) {
+      rendered.push(done)
+      set(patch)
+    } else set(patch, done)
+  }
+  await page.onLoadMoreReel()
+  assert.equal(page.data.reelLoading, true)
+  rendered[0]()
+  assert.equal(page.data.reelLoading, false)
+  await page.onLoadMoreReel()
+  rendered[0]()
+  assert.equal(page.data.reelLoading, true)
+  rendered[1]()
+  assert.equal(page.data.reelLoading, false)
+  page.onUnload()
+})
+
+test('续播断网保留书签，重试确认目标已删除才清空', async () => {
+  const { page, open } = cursorVolumeFixture({ respond(start, result, call) {
+    if (call === 3) throw new Error('offline')
+    if (call > 3) result.items = result.items.filter(row => row.id !== 'm5')
+    return result
+  } })
+  await page.onShow()
+  await open()
+  page.rememberFrame({ detail: { slide: page.data.reelSlides[5] } })
+  page.onCloseStationReel()
+  const event = { currentTarget: { dataset: { placeActionRevision: page.data.placeActionRevision } } }
+  await page.resumeReel(event)
+  assert.equal(page.data.bookmark.id, 'm5')
+  assert.equal(page.data.reelLoading, false)
+  await page.resumeReel(event)
+  assert.equal(page.data.bookmark, null)
+  assert.equal(page.data.reelLoading, false)
+  assert.equal(page.data.reelSlides.length, 0)
+  page.onUnload()
+})
+
+test('游标从 null 开始，版本 0、日期、总数跨卷复用，一张签名失败不丢帧不阻断', async () => {
+  const { page, reads, open } = cursorVolumeFixture({ sign: ids => tempURLs(ids.filter(id => id !== file('m1'))) })
+  await page.onShow()
+  await open()
+  assert.equal(reads[0].cursor, null)
+  assert.equal(reads[0].expectedTimelineVersion, undefined)
+  assert.equal(page.data.reelSlides.length, 40)
+  assert.equal(page.data.reelSlides[1].fileID, file('m1'))
+  assert.equal(page.data.reelSlides[1].src, '')
+  assert.equal(page.data.reelSlides[2].src, url('m2'))
+  assert.equal(page.data.reelLoadMoreFailed, false)
+  assert.equal(page.nextReelCursor.knownTotal, 100)
+  const ids = page.data.reelSlides.map(x => x.id)
+  for (let i = 0; i < 2; i++) {
+    await page.onLoadMoreReel()
+    ids.push(...page.data.reelSlides.map(x => x.id))
+  }
+  assert.deepEqual(ids, Array.from({ length: 100 }, (_, i) => 'm' + i))
+  assert.equal(page.data.reelHasMore, false)
+  assert.equal(reads.length, 5)
+  for (const [i, read] of reads.entries()) {
+    assert.equal(read.reelProjection, true)
+    assert.equal(read.skip, 0)
+    if (i === 0) continue
+    assert.deepEqual(read.cursor, { momentDate: '2026-11-01', createdAt: 120 - i * 20, id: 'm' + (i * 20 - 1) })
+    assert.equal(read.expectedTimelineVersion, 0)
+    assert.equal(read.expectedDate, '2026-11-20')
+    assert.equal(read.includeTotal, false)
+  }
+  page.onUnload()
+})
+
+test('卷中版本变化或收到无行变更通知，保留当前卷，重放从新时间线首屏开始', async () => {
+  for (const change of [{ timelineChanged: true }, { timelineVersion: 1 }]) {
+    // Only explicit change notifications may omit rows. A silent version drift returns a normal page.
+    const { app, page, reads, open } = cursorVolumeFixture({ respond: (start, result) =>
+      start !== 60 ? result : change.timelineChanged ? change : { ...result, ...change } })
+    await page.onShow()
+    await open()
+    const previous = page.data.reelSlides
+    await page.onLoadMoreReel()
+    assert.equal(page.data.reelSlides, previous)
+    assert.equal(page.data.reelVolumeLabel, '第 1 卷')
+    assert.equal(page.data.reelRestart, true)
+    assert.equal(page.data.reelLoading, false)
+    assert.equal(app.toasts.at(-1), '这里有了新回忆，重新放映')
+    await page.onLoadMoreReel()
+    assert.equal(reads[4].cursor, null)
+    assert.equal(reads[4].expectedTimelineVersion, undefined)
+    assert.equal(page.data.reelRestart, false)
+    page.onUnload()
+  }
+})
+
+test('续卷第二页掉线不替换当前画面，重试从未放映的卷首开始，续播复用同一版本', async () => {
+  const { page, reads, open } = cursorVolumeFixture({ respond: (start, result, call) => {
+    if (call === 4) throw new Error('offline')
+    return result
+  } })
+  await page.onShow()
+  await open()
+  const previous = page.data.reelSlides
+  await page.onLoadMoreReel()
+  assert.equal(page.data.reelSlides, previous)
+  assert.equal(page.data.reelLoadMoreFailed, true)
+  await page.onRetryMoreReel()
+  assert.deepEqual(reads[4], reads[2])
+  assert.deepEqual(reads[5], reads[3])
+  assert.equal(page.data.reelSlides[0].id, 'm40')
+  assert.equal(page.data.reelSlides.at(-1).id, 'm79')
+  assert.equal(page.data.reelLoadMoreFailed, false)
+  page.rememberFrame({ detail: { slide: page.data.reelSlides[5], paused: true } })
+  page.onCloseStationReel()
+  await page.resumeReel({ currentTarget: { dataset: { placeActionRevision: page.data.placeActionRevision } } })
+  assert.deepEqual(reads[6], reads[2])
+  assert.equal(page.data.reelSlides[page.data.reelStart.index].id, 'm45')
+  page.onUnload()
+})
+
+test('全卷签名失败仍推进游标，列表掉线只重试原页，连点与关闭后的慢回执无效', async () => {
+  const slow = deferred()
+  const { page, reads, open } = cursorVolumeFixture({ sign: () => ({ fileList: [] }),
+    respond: async (start, result, call) => {
+      if (call === 3) throw new Error('offline')
+      if (call === 4) await slow.promise
+      return result
+    } })
+  await page.onShow()
+  await open()
+  assert.equal(page.data.reelSlides.length, 40)
+  assert.ok(page.data.reelSlides.every(frame => !frame.src && frame.fileID === file(frame.id)))
+  assert.equal(page.data.reelLoadMoreFailed, false)
+  assert.equal(page.data.reelHasMore, true)
+  const previous = page.data.reelSlides
+  await page.onLoadMoreReel()
+  assert.equal(page.data.reelLoadMoreFailed, true)
+  assert.equal(page.data.reelSlides, previous)
+  const pending = page.onRetryMoreReel()
+  await page.onRetryMoreReel()
+  assert.equal(page.data.reelLoading, true)
+  assert.equal(reads.length, 4)
+  assert.deepEqual(reads[3], reads[2])
+  assert.equal(reads[3].cursor.id, 'm39')
+  page.onCloseStationReel()
+  slow.resolve()
+  await pending
+  assert.equal(page.data.reelSlides.length, 0)
+  assert.equal(page.data.reelLoading, false)
+  assert.equal(reads.length, 4)
+  page.onUnload()
+})
+
+function volumeFixture({ emptyFirst = false, failAt = -1 } = {}) {
+  const station = { ...placeA, momentCount: 230, latestMomentId: 'm0', latestMomentCoverFileID: '' }
+  const reads = []
+  const timers = new Map()
+  const sheetTimers = { setTimeout(fn, delay) { timers.set(delay, fn); return delay }, clearTimeout(id) { timers.delete(id) } }
+  const app = mount(async (action, payload) => {
+    if (action === 'listMapPlaces') return places(station)
+    if (action !== 'listMoments') throw new Error(action)
+    const { skip, limit } = payload
+    reads.push([skip, limit])
+    if (skip === failAt) { failAt = -1; throw new Error('offline') }
+    const items = Array.from({ length: Math.min(20, 230 - skip) }, (_, i) => {
+      const id = 'm' + (skip + i)
+      if (id === 'm1' && !emptyFirst) return { id, location: station, momentDate: '2026-01-02',
+        images: [file('full')], imagePreviews: [{ image: file('full'), fileID: file('thumb') }] }
+      const src = url(id)
+      return { id, location: station, momentDate: '2026-01-02', images: emptyFirst && skip < 40 ? [] : [src],
+        previewOriginals: { [src]: file('original-' + id) } }
+    })
+    return { items, hasMore: skip + items.length < 230, total: 230 }
+  }, tempURLs, { sheetTimers })
+  const page = app.map()
+  const event = () => ({ currentTarget: { dataset: { placeActionRevision: page.data.placeActionRevision } } })
+  const ready = attempt => page.onReelReady({ detail: { attempt } })
+  return { page, reads, timers, event, ready }
+}
+
+test('230 条只读两页即开映，第二卷替换，续播超时与旧 ready 不消费书签', async () => {
+  const { page, reads, timers, event, ready } = volumeFixture()
+  await page.onShow()
+  await page.onOpenStationReel(event())
+  assert.deepEqual(reads, [[0, 20], [20, 20]])
+  assert.equal(page.data.reelSlides.length, 40)
+  assert.equal(page.data.reelSlides[0].src, url('m0'))
+  assert.equal(page.data.reelSlides[0].printSource, file('original-m0'))
+  assert.equal(page.data.reelSlides[1].src, url('thumb'))
+  assert.equal(page.data.reelSlides[1].printSource, file('full'))
+  assert.equal(page.data.reelSlides[1].fileID, file('full'))
+  assert.equal(page.data.reelHasMore, true)
+  ready(page.data.sheetAttempt)
+  await page.onLoadMoreReel()
+  assert.deepEqual(reads.slice(2), [[40, 20], [60, 20]])
+  assert.equal(page.data.reelVolumeLabel, '第 2 卷')
+  assert.equal(page.data.reelSlides[0].id, 'm40')
+  page.rememberFrame({ detail: { slide: page.data.reelSlides[3], paused: true, pace: 'brisk', ambient: 'rain' } })
+  const mark = structuredClone(page.data.bookmark)
+  page.onCloseStationReel()
+  await page.resumeReel(event())
+  const old = page.data.sheetAttempt
+  assert.deepEqual(page.data.bookmark, mark)
+  timers.get(8000)()
+  assert.deepEqual(page.data.bookmark, mark)
+  assert.equal(page.data.reelSlides.length, 0)
+  await page.resumeReel(event())
+  ready(old)
+  assert.deepEqual(page.data.bookmark, mark)
+  assert.equal(page.data.reelSlides[page.data.reelStart.index].id, 'm43')
+  ready(page.data.sheetAttempt)
+  assert.equal(page.data.bookmark, null)
+  assert.equal(timers.size, 0)
+  page.onUnload()
+})
+
+test('第二页离线明确显示失败，只重试缺页，不跳过或重复第一页', async () => {
+  const { page, reads, event, ready } = volumeFixture({ failAt: 20 })
+  await page.onShow()
+  await page.onOpenStationReel(event())
+  ready(page.data.sheetAttempt)
+  assert.equal(page.data.reelLoadMoreFailed, true)
+  assert.equal(page.data.reelSlides.length, 20)
+  await page.onRetryMoreReel()
+  assert.deepEqual(reads, [[0, 20], [20, 20], [20, 20]])
+  assert.equal(page.data.reelSlides[0].id, 'm20')
+  assert.equal(page.data.reelLoadMoreFailed, false)
+  await page.onLoadMoreReel()
+  assert.equal(page.data.reelSlides[0].id, 'm40')
+  page.onUnload()
+})
+
+test('前两页无图仍能从站点继续翻到下一卷', async () => {
+  const { page, reads, event } = volumeFixture({ emptyFirst: true })
+  await page.onShow()
+  await page.onOpenStationReel(event())
+  assert.equal(reads.length, 2)
+  assert.equal(page.data.reelSlides.length, 0)
+  assert.match(page.data.reelNotice, /继续往前翻/)
+  const { renderPage, byClass, text } = compileMapTemplates()
+  assert.match(text(byClass(renderPage(page.data), 'station-volume')), /继续往前翻/)
+  await page.onLoadMoreReel()
+  assert.equal(page.data.reelSlides[0].id, 'm40')
+  assert.equal(page.data.reelNotice, '')
+  page.onUnload()
+})
 
 test('旅行护照取用本地足迹，保存、印章筛选及离页清理不增加请求', async () => {
   const first = { ...placeA, address: '浙江省杭州市西湖区', latestMomentDate: '2025-04-09',
@@ -2048,8 +2452,9 @@ test('旅行护照取用本地足迹，保存、印章筛选及离页清理不�
   const before = app.calls.length
   page.onOpenPassport()
   assert.equal(page.data.passportOpen, true)
+  assert.equal(page.data.passportPeriod, 'OUR JOURNEYS')
   assert.deepEqual(page.data.passportCities.map(({ name, count, firstDate }) => [name, count, firstDate]),
-    [['杭州市', 4, '2024.02'], ['上海市', 2, '2023.10'], ['苏州市', 1, '2025.11']])
+    [['杭州市', 4, ''], ['上海市', 2, '2023.10'], ['苏州市', 1, '2025.11']])
   const { renderPage, byClass, text } = compileMapTemplates()
   assert.match(text(byClass(renderPage(page.data), 'passport-trigger')), /旅行护照 · 3 城/)
   assert.match(text(byClass(renderPage(page.data), 'passport-summary')), /走过 3 座城 · 5 处足迹 · 7 篇故事/)
@@ -2087,7 +2492,7 @@ test('护照预览与导出每页最多九枚章，汇总线前标页码，余�
     '../../../../services/theme': { getThemeId: () => '', getThemeColor: () => '#000' },
     '../../../../services/date': {}, '../../../../utils/cloud-url-cache': {}, '../../../../utils/haptics': { lightHaptic() {} },
     '../../../../utils/truncate-text': loadTS('utils/truncate-text', {}),
-    '../../../../utils/canvas-text': loadTS('utils/canvas-text', { './truncate-text': loadTS('utils/truncate-text', {}) }),
+    './canvas-text': loadTS('subpages/curated/components/postcard-sheet/canvas-text', { '../../../../utils/truncate-text': loadTS('utils/truncate-text', {}) }),
   }, { Component: definition => { component = definition }, wx })
   const cities = Array.from({ length: 12 }, (_, index) => ({ name: `城${index + 1}`, count: 1 }))
   const view = { ...component.methods, properties: { mode: 'passport', visible: true, passportCities: cities },
@@ -2399,7 +2804,7 @@ const mapStackFull = { errMsg: 'navigateTo:fail webview count limit exceed' }
 const mapNavigationSuccess = { errMsg: 'navigateTo:ok' }
 
 async function mountMapNavigation(surface, { empty = false, navigateTo } = {}) {
-  const { renderPage, renderMoments, byClass, nodes, text } = compileMapTemplates()
+  const { renderPage, renderMoments, renderEmbeddedMap, byClass, nodes, text } = compileMapTemplates()
   const rows = empty ? [] : [
     post(placeA, 'first', '2024-10-01', { locationKey: placeA.id, content: '首访原文' }),
     post(placeA, 'latest', '2024-10-02', { locationKey: placeA.id, content: '近期原文' }),
@@ -2408,12 +2813,20 @@ async function mountMapNavigation(surface, { empty = false, navigateTo } = {}) {
   const app = mount(cloud.call, tempURLs, { navigateTo })
   const embedded = surface === '内嵌'
   const page = embedded ? app.moments() : app.map()
-  const render = () => (embedded ? renderMoments : renderPage)(page.data)
-  const click = node => tapMapNode(page, node)
+  const target = embedded ? page.embeddedMap : page
+  const renderHost = () => renderMoments(page.data)
+  const render = () => embedded
+    ? renderEmbeddedMap({ ...target.properties, ...target.data })
+    : renderPage(page.data)
+  const click = node => {
+    const handler = node?.attr?.bindtap || node?.attr?.catchtap || node?.attr?.['bind:action']
+    const receiver = embedded && typeof target[handler] === 'function' ? target : page
+    return dispatchMapNode(receiver, node, handler)
+  }
   await page.onLoad?.()
   await page.onShow()
   if (embedded) {
-    const mapTab = nodes(render()).find(node => node.attr?.['data-mode'] === 'map')
+    const mapTab = nodes(renderHost()).find(node => node.attr?.['data-mode'] === 'map')
     click(mapTab)
     await flush()
   }
@@ -2429,7 +2842,7 @@ async function mountMapNavigation(surface, { empty = false, navigateTo } = {}) {
   }
   const storyNode = () => byClass(render(), embedded ? 'map-story' : 'story-card')
   return {
-    app, page, route, visit, click, text,
+    app, page, target, route, visit, click, text, render,
     confirmLatestDeletion() {
       rows.pop()
       cloud.setTimelineVersion(2)
@@ -2446,10 +2859,10 @@ async function mountMapNavigation(surface, { empty = false, navigateTo } = {}) {
 for (const surface of ['独立', '内嵌']) {
   for (const late of [true, false]) {
     test(`#60 删除确认${late ? '晚于' : '早于'}返回：${surface}地图补读一次并保留地点`, async t => {
-      const { app, page, route, story, storyNode, text, click, focusPlace, confirmLatestDeletion } = await mountMapNavigation(surface)
+      const { app, page, target, route, story, storyNode, text, click, focusPlace, confirmLatestDeletion } = await mountMapNavigation(surface)
       const reads = () => app.calls.filter(([action]) => action === 'listMapPlaces').length
       focusPlace()
-      assert.equal(page.data.mapOverview, false)
+      assert.equal(target.data.mapOverview, false)
       const oldCard = storyNode()
       story()
       route('latest')
@@ -2483,7 +2896,7 @@ for (const surface of ['独立', '内嵌']) {
       click(oldCard)
       await flush()
       assert.deepEqual([reads() - before, app.navigationRequests.length], [1, 1], '已替换的旧卡和重复回执都应失效')
-      assert.equal(page.data.mapOverview, false)
+      assert.equal(target.data.mapOverview, false)
       story()
       route('first')
     })
@@ -2627,12 +3040,14 @@ test('第8轮足迹：内嵌发布栈满后可重试，换会话后旧回调静�
 })
 
 test('第334轮：回忆足迹从编译后的本站操作打开到访草稿', async () => {
-  const { renderMoments, byClass, nodes } = compileMapTemplates()
+  const { renderEmbeddedMap, byClass, nodes } = compileMapTemplates()
   const { app, page, click } = await mountMapNavigation('内嵌')
-  const station = nodes(renderMoments(page.data)).find(node => node.attr?.bindtap === 'onTapMapPlace')
+  const embedded = page.embeddedMap
+  const renderEmbedded = () => renderEmbeddedMap({ ...embedded.properties, ...embedded.data })
+  const station = nodes(renderEmbedded()).find(node => node.attr?.bindtap === 'onTapMapPlace')
   click(station)
-  assert.equal(page.data.selectedMapPlaceId, placeA.id)
-  const action = byClass(renderMoments(page.data), 'map-visit-action')
+  assert.equal(embedded.data.selectedMapPlaceId, placeA.id)
+  const action = byClass(renderEmbedded(), 'map-visit-action')
   assert.ok(action, '回忆足迹的已选站点应能打开到访草稿')
   click(action)
   click(action)
@@ -3018,7 +3433,7 @@ for (const embedded of [true, false]) {
     const surface = embedded ? '回忆页足迹' : '独立足迹'
     const transition = switchPlace ? '切站后' : '本站重试再次失败后'
     test(`round 84 ${surface}：${transition}只接受当前的最近回忆重试`, async () => {
-      const { renderPage, renderMoments, byClass, nodes, text } = compileMapTemplates()
+      const { renderPage, renderMoments, renderEmbeddedMap, byClass, nodes, text } = compileMapTemplates()
       const current = switchPlace ? placeB : placeA
       const recovered = { id: 'recovered-story', location: current, content: '补查恢复的本站原文' }
       let online = false
@@ -3033,15 +3448,20 @@ for (const embedded of [true, false]) {
         return { items: online && locationKey === current.id ? [recovered] : [], hasMore: false }
       })
       const page = embedded ? app.moments() : app.map()
-      const render = () => (embedded ? renderMoments : renderPage)(page.data)
-      const click = node => tapMapNode(page, node)
+      const target = embedded ? page.embeddedMap : page
+      const renderHost = () => renderMoments(page.data)
+      const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
+      const click = node => {
+        const handler = node?.attr?.bindtap || node?.attr?.catchtap || node?.attr?.['bind:action']
+        return dispatchMapNode(embedded && typeof target[handler] === 'function' ? target : page, node, handler)
+      }
       const retry = () => nodes(render()).find(node =>
         node.attr?.catchtap && /最近回忆.*重试/.test(text(node)))
       const storyCard = () => byClass(render(), embedded ? 'map-story' : 'story-card')
 
       await page.onLoad?.()
       await page.onShow()
-      if (embedded) click(nodes(render()).find(node => node.attr?.['data-mode'] === 'map'))
+      if (embedded) click(nodes(renderHost()).find(node => node.attr?.['data-mode'] === 'map'))
       await flush()
       const oldRetry = retry()
       assert.ok(oldRetry, '初次查找失败后应渲染重试按钮')
@@ -3087,7 +3507,7 @@ for (const [embedded, transition] of [
 ]) {
   const surface = embedded ? '回忆页足迹' : '独立足迹'
   test(`round 85 ${surface}：${transition}只接受当前的最近回忆重试`, async t => {
-    const { renderPage, renderMoments, byClass, nodes, text } = compileMapTemplates()
+    const { renderPage, renderMoments, renderEmbeddedMap, byClass, nodes, text } = compileMapTemplates()
     const recovered = { id: 'round-85-story', location: placeA, momentDate: '2024-10-01', content: '本站恢复的原文' }
     let storyOnline = false
     const app = mount(async (action, { locationKey, expectedTimelineVersion, limit }) => {
@@ -3103,10 +3523,16 @@ for (const [embedded, transition] of [
       return { items, total: items.length, hasMore: false }
     })
     const page = embedded ? app.moments() : app.map()
-    const render = () => (embedded ? renderMoments : renderPage)(page.data)
+    const target = embedded ? page.embeddedMap : page
+    const renderHost = () => renderMoments(page.data)
+    const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
     const find = predicate => nodes(render()).find(node => predicate(node.attr || {}))
-    const click = node => tapMapNode(page, node)
-    const mode = value => find(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === value)
+    const findHost = predicate => nodes((embedded ? renderHost : renderPage)(page.data)).find(node => predicate(node.attr || {}))
+    const click = node => {
+      const handler = node?.attr?.bindtap || node?.attr?.catchtap || node?.attr?.['bind:action']
+      return dispatchMapNode(embedded && typeof target[handler] === 'function' ? target : page, node, handler)
+    }
+    const mode = value => findHost(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === value)
     const storyCard = () => byClass(render(), embedded ? 'map-story' : 'story-card')
     const retry = () => find(attr => attr.catchtap === (embedded ? 'onRetryMapStory' : 'onRetryStory'))
     const reads = () => [
@@ -3131,7 +3557,7 @@ for (const [embedded, transition] of [
       click(storyCard())
       await flush()
       assert.equal(page.data.locationKey, placeA.id)
-      click(find(attr => attr.bindtap === 'onTapScene' && attr['data-id'] === recovered.id))
+      click(findHost(attr => attr.bindtap === 'onTapScene' && attr['data-id'] === recovered.id))
     } else if (transition === '到访原文返回') {
       await click(byClass(renderPage({ ...page.data, stationMenuOpen: true }), 'revisit-toggle'))
       click(find(attr => attr.bindtap === 'onOpenVisit'))
@@ -3186,7 +3612,7 @@ for (const embedded of [false, true]) {
   for (const transition of ['后台返回', '原文详情返回', '同站再次失败', '换站往返']) {
     const surface = embedded ? '回忆页足迹' : '独立足迹'
     test(`round 86 ${surface}：${transition}只接受当前的封面重试`, async t => {
-      const { renderPage, renderMoments, byClass, nodes } = compileMapTemplates()
+      const { renderPage, renderMoments, renderEmbeddedMap, byClass, nodes } = compileMapTemplates()
       const first = story(placeA, 'round-86-first')
       const second = story(placeB, 'round-86-second')
       let coverOnline = true
@@ -3206,16 +3632,21 @@ for (const embedded of [false, true]) {
         return { fileList: [{ fileID, status: 0, tempFileURL: url(name) }] }
       }, { useReadDedup: true })
       const page = embedded ? app.moments() : app.map()
-      const render = () => (embedded ? renderMoments : renderPage)(page.data)
+      const target = embedded ? page.embeddedMap : page
+      const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
       const find = predicate => nodes(render()).find(node => predicate(node.attr || {}))
-      const click = node => tapMapNode(page, node)
+      const findHost = predicate => nodes((embedded ? renderMoments : renderPage)(page.data)).find(node => predicate(node.attr || {}))
+      const click = node => {
+        const handler = node?.attr?.bindtap || node?.attr?.catchtap || node?.attr?.['bind:action']
+        return dispatchMapNode(embedded && typeof target[handler] === 'function' ? target : page, node, handler)
+      }
       const byHandler = (attribute, handler) => find(attr => attr[attribute] === handler)
       const retry = () => byHandler('catchtap', embedded ? 'onRetryMapCover' : 'onRetryCover')
       const image = () => byHandler('binderror', embedded ? 'onMapCoverError' : 'onCoverError')
       const breakImage = () => {
         const node = image()
         assert.ok(node, '应有可投递加载错误的编译图片节点')
-        dispatchMapNode(page, node, node.attr.binderror)
+        dispatchMapNode(target, node, node.attr.binderror)
         assert.ok(retry(), '图片报错后应渲染封面重试')
       }
       const pick = place => click(find(attr => attr.bindtap === (embedded ? 'onTapMapPlace' : 'onTapPlace') &&
@@ -3228,7 +3659,7 @@ for (const embedded of [false, true]) {
 
       await page.onLoad?.()
       await page.onShow()
-      if (embedded) click(find(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === 'map'))
+      if (embedded) click(findHost(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === 'map'))
       await flush()
       assert.equal(image()?.attr.src, url('round-86-first-1'))
       breakImage()
@@ -3290,7 +3721,7 @@ for (const embedded of [false, true]) {
   for (const transition of ['后台签名成功', '后台图片报错后足迹更新']) {
     const surface = embedded ? '回忆页足迹' : '独立足迹'
     test(`round 87 ${surface}：${transition}`, async t => {
-      const { renderPage, renderMoments, nodes, byClass, text } = compileMapTemplates()
+      const { renderPage, renderMoments, renderEmbeddedMap, nodes, byClass, text } = compileMapTemplates()
       const first = { ...story(placeA, 'round-87-first'), latestMomentContent: '原来的本站回忆' }
       const updated = { ...first, momentCount: 2, latestMomentContent: '编辑后的本站回忆' }
       const replacement = story(placeA, 'round-87-replacement')
@@ -3312,7 +3743,8 @@ for (const embedded of [false, true]) {
         return { fileList: [{ fileID, status: 0, tempFileURL: url(`round-87-first-${signed}`) }] }
       }, { useReadDedup: true })
       const page = embedded ? app.moments() : app.map()
-      const render = () => (embedded ? renderMoments : renderPage)(page.data)
+      const target = embedded ? page.embeddedMap : page
+      const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
       const find = (attribute, handler) => nodes(render()).find(node => node.attr?.[attribute] === handler)
       const image = () => find('binderror', embedded ? 'onMapCoverError' : 'onCoverError')
       const retry = () => find('catchtap', embedded ? 'onRetryMapCover' : 'onRetryCover')
@@ -3323,7 +3755,7 @@ for (const embedded of [false, true]) {
       await page.onLoad?.()
       await show()
       if (embedded) {
-        const tab = nodes(render()).find(node => node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === 'map')
+        const tab = nodes(renderMoments(page.data)).find(node => node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === 'map')
         tapMapNode(page, tab)
         await flush()
       }
@@ -3351,7 +3783,7 @@ for (const embedded of [false, true]) {
       const loaded = image()
       assert.equal(loaded?.attr.src, url('round-87-first-1'))
       page.onHide()
-      dispatchMapNode(page, loaded, loaded.attr.binderror)
+      dispatchMapNode(target, loaded, loaded.attr.binderror)
       const previousRetry = retry()
       assert.ok(previousRetry, '原图片报错后应保留封面重试入口')
       selected = updated
@@ -3365,10 +3797,10 @@ for (const embedded of [false, true]) {
       assert.equal(app.signing.length, 1)
       assert.equal(returnedSrc, undefined, '刷新本站元数据不得重新挂载刚报错的链接')
       assert.ok(currentRetry, '同一封面的失败应在刷新后保留重试入口')
-      tapMapNode(page, previousRetry)
+      tapMapNode(target, previousRetry)
       await flush()
       assert.equal(app.signing.length, 1, '旧失败按钮不应发起签名')
-      tapMapNode(page, currentRetry)
+      tapMapNode(target, currentRetry)
       await flush()
       assert.equal(image()?.attr.src, url('round-87-first-2'))
       assert.equal(retry(), undefined)
@@ -3391,7 +3823,7 @@ for (const embedded of [false, true]) {
   for (const scenario of ['换图后旧签名成功', '换图后旧签名失败', '同图更新时重签尚未返回', '点当前地点重试坏图']) {
     const surface = embedded ? '回忆页足迹' : '独立足迹'
     test(`round 88 ${surface}：${scenario}`, async t => {
-      const { renderPage, renderMoments, nodes, byClass, text } = compileMapTemplates()
+      const { renderPage, renderMoments, renderEmbeddedMap, nodes, byClass, text } = compileMapTemplates()
       const original = {
         ...story(placeA, 'round-88-story'), latestMomentCover: url('round-88-expired'), latestMomentContent: '原文',
       }
@@ -3419,20 +3851,21 @@ for (const embedded of [false, true]) {
         return { fileList: oldFails ? [] : [{ fileID, status: 0, tempFileURL: url('round-88-renewed') }] }
       }, { useReadDedup: true })
       const page = embedded ? app.moments() : app.map()
-      const render = () => (embedded ? renderMoments : renderPage)(page.data)
+      const target = embedded ? page.embeddedMap : page
+      const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
       const find = predicate => nodes(render()).find(node => node.attr && predicate(node.attr))
-      const tab = () => find(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === 'map')
+      const tab = () => nodes(renderMoments(page.data)).find(node => node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === 'map')
       const chip = () => embedded ? find(attr => attr.bindtap === 'onTapMapPlace' && attr['data-id'] === original.id)
         : visibleStationChip(page, render, nodes, original.id)
       const image = () => find(attr => attr.binderror === (embedded ? 'onMapCoverError' : 'onCoverError'))
       const retry = () => find(attr => attr.catchtap === (embedded ? 'onRetryMapCover' : 'onRetryCover'))
       const card = () => byClass(render(), embedded ? 'map-story' : 'story-card')
-      const breakImage = node => dispatchMapNode(page, node, node.attr.binderror)
+      const breakImage = node => dispatchMapNode(target, node, node.attr.binderror)
       await page.onLoad?.()
       await page.onShow()
       if (embedded) tapMapNode(page, tab())
       await flush()
-      tapMapNode(page, chip())
+      tapMapNode(target, chip())
       await flush()
       const expired = image()
       assert.equal(expired?.attr.src, original.latestMomentCover)
@@ -3440,7 +3873,7 @@ for (const embedded of [false, true]) {
       assert.ok(retry())
 
       if (scenario === '点当前地点重试坏图') {
-        tapMapNode(page, chip())
+        tapMapNode(target, chip())
         await flush()
         const whilePending = image()?.attr.src
         delayed.resolve()
@@ -3454,7 +3887,7 @@ for (const embedded of [false, true]) {
         return
       }
 
-      tapMapNode(page, retry())
+      tapMapNode(target, retry())
       await flush()
       assert.equal(image(), undefined)
       assert.deepEqual(app.signing, [[original.latestMomentCoverFileID]])
@@ -3486,7 +3919,7 @@ for (const embedded of [false, true]) {
       assert.equal(originalSignatures, oldFails ? 2 : 1)
       assert.equal(fallback, oldFails ? 1 : 0)
       assert.equal(app.calls.filter(([action]) => action === 'listMapPlaces').length, 2)
-      tapMapNode(page, card())
+      tapMapNode(target, card())
       const route = app.navigation.at(-1)
       assertStoryRoute(route, original.latestMomentId)
       assert.deepEqual(JSON.parse(new URL(route, 'https://app.test').searchParams.get('filters')), { locationKey: original.id })
@@ -3499,7 +3932,7 @@ for (const embedded of [false, true]) {
     const surface = embedded ? '回忆页足迹' : '独立足迹'
     const transition = switchStation ? '快速换站再返回' : '重复选择本站'
     test(`round 89 ${surface}：${transition}保留已确认的最近回忆`, async t => {
-      const { renderPage, renderMoments, nodes, byClass, text } = compileMapTemplates()
+      const { renderPage, renderMoments, renderEmbeddedMap, nodes, byClass, text } = compileMapTemplates()
       const first = { id: 'round-89-a', location: placeA, content: '第一站的已确认原文' }
       const second = { id: 'round-89-b', location: placeB, content: '第二站的迟到原文' }
       const delayedSecond = deferred()
@@ -3523,16 +3956,20 @@ for (const embedded of [false, true]) {
         return { items: [first], total: 1, hasMore: false }
       }, undefined, { useReadDedup: true })
       const page = embedded ? app.moments() : app.map()
-      const render = () => (embedded ? renderMoments : renderPage)(page.data)
+      const target = embedded ? page.embeddedMap : page
+      const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
       const find = predicate => nodes(render()).find(node => node.attr && predicate(node.attr))
       const card = () => byClass(render(), embedded ? 'map-story' : 'story-card')
-      const pick = place => tapMapNode(page, find(attr =>
+      const pick = place => tapMapNode(target, find(attr =>
         attr.bindtap === (embedded ? 'onTapMapPlace' : 'onTapPlace') && attr['data-id'] === place.id))
-      const click = node => tapMapNode(page, node)
+      const click = node => {
+        const handler = node?.attr?.bindtap || node?.attr?.catchtap || node?.attr?.['bind:action']
+        return dispatchMapNode(embedded && typeof target[handler] === 'function' ? target : page, node, handler)
+      }
 
       await page.onLoad?.()
       await page.onShow()
-      if (embedded) click(find(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === 'map'))
+      if (embedded) click(nodes(renderMoments(page.data)).find(node => node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === 'map'))
       await flush()
       assert.match(text(card()), /第一站的已确认原文/)
       if (switchStation) {
@@ -3574,7 +4011,7 @@ for (const embedded of [false, true]) {
   for (const scenario of ['地点查询在途', '全量兜底在途并快速切站', '过期地点查询返回空结果']) {
     const surface = embedded ? '回忆页足迹' : '独立足迹'
     test(`round 90 ${surface}：${scenario}时按新足迹版本查找原文`, async t => {
-      const { renderPage, renderMoments, nodes, byClass, text } = compileMapTemplates()
+      const { renderPage, renderMoments, renderEmbeddedMap, nodes, byClass, text } = compileMapTemplates()
       const old = { id: 'round-90-old', location: placeA, content: '旧版本站原文' }
       const current = { id: 'round-90-current', location: placeA, content: '新版本站原文' }
       const second = { id: 'round-90-second', location: placeB, content: '第二站原文' }
@@ -3605,15 +4042,16 @@ for (const embedded of [false, true]) {
         return result(current)
       }, undefined, { useReadDedup: true })
       const page = embedded ? app.moments() : app.map()
-      const render = () => (embedded ? renderMoments : renderPage)(page.data)
+      const target = embedded ? page.embeddedMap : page
+      const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
       const find = predicate => nodes(render()).find(node => node.attr && predicate(node.attr))
       const card = () => byClass(render(), embedded ? 'map-story' : 'story-card')
-      const pick = place => tapMapNode(page, find(attr =>
+      const pick = place => tapMapNode(target, find(attr =>
         attr.bindtap === (embedded ? 'onTapMapPlace' : 'onTapPlace') && attr['data-id'] === place.id))
 
       await page.onLoad?.()
       await page.onShow()
-      if (embedded) tapMapNode(page, find(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === 'map'))
+      if (embedded) tapMapNode(page, nodes(renderMoments(page.data)).find(node => node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === 'map'))
       await flush()
       const oldReads = switchStation ? [[7, placeA.id], [7, '全量']] : [[7, placeA.id]]
       assert.deepEqual(stationReads, oldReads)
@@ -3639,7 +4077,7 @@ for (const embedded of [false, true]) {
       delayed.resolve()
       await flush()
       const afterOldReceipt = text(card())
-      if (/打开回忆/.test(afterOldReceipt)) tapMapNode(page, card())
+      if (/打开回忆/.test(afterOldReceipt)) tapMapNode(target, card())
       const route = app.navigation.at(-1)
       t.diagnostic(JSON.stringify({ stationReads, beforeSwitch, beforeOldReceipt, afterOldReceipt, route }))
       assert.deepEqual(stationReads, [...oldReads, [8, placeA.id], ...(switchStation ? [[8, '全量'], [8, placeB.id]] : [])])
@@ -3657,7 +4095,7 @@ for (const embedded of [false, true]) {
   for (const scenario of ['保留封面失败', '沿用在途重签', '已换封面']) {
     const surface = embedded ? '回忆页足迹' : '独立足迹'
     test(`round 91 ${surface}：旧协议返页${scenario}`, async t => {
-      const { renderPage, renderMoments, nodes, byClass, text } = compileMapTemplates()
+      const { renderPage, renderMoments, renderEmbeddedMap, nodes, byClass, text } = compileMapTemplates()
       const expired = url('round-91-expired')
       const renewed = url('round-91-renewed')
       const replacement = url('round-91-replacement')
@@ -3691,23 +4129,24 @@ for (const embedded of [false, true]) {
         return { fileList: [{ fileID, status: 0, tempFileURL: renewed }] }
       }, { useReadDedup: true })
       const page = embedded ? app.moments() : app.map()
-      const render = () => (embedded ? renderMoments : renderPage)(page.data)
+      const target = embedded ? page.embeddedMap : page
+      const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
       const find = predicate => nodes(render()).find(node => node.attr && predicate(node.attr))
       const image = () => find(attr => attr.binderror === (embedded ? 'onMapCoverError' : 'onCoverError'))
       const retry = () => find(attr => attr.catchtap === (embedded ? 'onRetryMapCover' : 'onRetryCover'))
       const card = () => byClass(render(), embedded ? 'map-story' : 'story-card')
-      const breakImage = node => dispatchMapNode(page, node, node.attr.binderror)
+      const breakImage = node => dispatchMapNode(target, node, node.attr.binderror)
 
       await page.onLoad?.()
       await page.onShow()
-      if (embedded) tapMapNode(page, find(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === 'map'))
+      if (embedded) tapMapNode(page, nodes(renderMoments(page.data)).find(node => node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === 'map'))
       await flush()
       const oldImage = image()
       assert.equal(oldImage?.attr.src, expired)
       breakImage(oldImage)
       const oldRetry = retry()
       assert.ok(oldRetry)
-      if (retryInFlight) tapMapNode(page, oldRetry)
+      if (retryInFlight) tapMapNode(target, oldRetry)
       await flush()
       assert.equal(image(), undefined)
       assert.equal(app.signing.length, Number(retryInFlight))
@@ -3726,17 +4165,17 @@ for (const embedded of [false, true]) {
       assert.equal(refreshedSrc, changesCover ? replacement : undefined)
       assert.equal(Boolean(refreshedRetry), !retryInFlight)
       assert.match(text(card()), /2 条回忆.*编辑后的旧协议原文/)
-      tapMapNode(page, oldRetry)
+      tapMapNode(target, oldRetry)
       await flush()
       assert.equal(app.signing.length, Number(retryInFlight), '旧按钮不得再次签名')
-      if (refreshedRetry) tapMapNode(page, refreshedRetry)
+      if (refreshedRetry) tapMapNode(target, refreshedRetry)
       signing.resolve()
       await flush()
       assert.equal(image()?.attr.src, changesCover ? replacement : renewed)
       breakImage(oldImage)
       assert.equal(retry(), undefined)
       assert.deepEqual(app.signing, [[originalFile]])
-      tapMapNode(page, card())
+      tapMapNode(target, card())
       const route = app.navigation.at(-1)
       assertStoryRoute(route, 'round-91-story')
       assert.deepEqual(JSON.parse(new URL(route, 'https://app.test').searchParams.get('filters')), { locationKey: placeA.id })
@@ -3748,7 +4187,7 @@ for (const embedded of [false, true]) {
   for (const scenario of ['封面已报错', '重签已发出', '补查恢复后确认已换图']) {
     const surface = embedded ? '回忆页足迹' : '独立足迹'
     test(`round 92 ${surface}：最近回忆补查失败后重试，${scenario}`, async t => {
-      const { renderPage, renderMoments, nodes, byClass, text } = compileMapTemplates()
+      const { renderPage, renderMoments, renderEmbeddedMap, nodes, byClass, text } = compileMapTemplates()
       const expired = url('round-92-expired')
       const renewed = url('round-92-renewed')
       const replacement = url('round-92-replacement')
@@ -3784,24 +4223,25 @@ for (const embedded of [false, true]) {
         return { fileList: [{ fileID, status: 0, tempFileURL: renewed }] }
       }, { useReadDedup: true })
       const page = embedded ? app.moments() : app.map()
-      const render = () => (embedded ? renderMoments : renderPage)(page.data)
+      const target = embedded ? page.embeddedMap : page
+      const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
       const find = predicate => nodes(render()).find(node => node.attr && predicate(node.attr))
       const image = () => find(attr => attr.binderror === (embedded ? 'onMapCoverError' : 'onCoverError'))
       const coverRetry = () => find(attr => attr.catchtap === (embedded ? 'onRetryMapCover' : 'onRetryCover'))
       const storyRetry = () => find(attr => attr.catchtap === (embedded ? 'onRetryMapStory' : 'onRetryStory'))
       const card = () => byClass(render(), embedded ? 'map-story' : 'story-card')
-      const breakImage = node => dispatchMapNode(page, node, node.attr.binderror)
+      const breakImage = node => dispatchMapNode(target, node, node.attr.binderror)
 
       await page.onLoad?.()
       await page.onShow()
-      if (embedded) tapMapNode(page, find(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === 'map'))
+      if (embedded) tapMapNode(page, nodes(renderMoments(page.data)).find(node => node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === 'map'))
       await flush()
       const oldImage = image()
       assert.equal(oldImage?.attr.src, expired)
       breakImage(oldImage)
       const oldCoverRetry = coverRetry()
       assert.ok(oldCoverRetry)
-      if (retryInFlight) tapMapNode(page, oldCoverRetry)
+      if (retryInFlight) tapMapNode(target, oldCoverRetry)
       await flush()
       assert.equal(app.signing.length, Number(retryInFlight))
 
@@ -3815,7 +4255,7 @@ for (const embedded of [false, true]) {
       assert.equal(image(), undefined)
       assert.equal(coverRetry(), undefined)
       if (retryInFlight) signing.resolve()
-      tapMapNode(page, oldStoryRetry)
+      tapMapNode(target, oldStoryRetry)
       await flush()
       const currentStoryRetry = storyRetry()
       assert.ok(currentStoryRetry, '补查再次失败后应保留重试入口')
@@ -3823,10 +4263,10 @@ for (const embedded of [false, true]) {
       assert.equal(coverRetry(), undefined)
 
       lookupOnline = true
-      tapMapNode(page, oldStoryRetry)
+      tapMapNode(target, oldStoryRetry)
       await flush()
       assert.equal(reads.length, 5, '旧的最近回忆重试不得重新补查')
-      tapMapNode(page, currentStoryRetry)
+      tapMapNode(target, currentStoryRetry)
       await flush()
       const recoveredSrc = image()?.attr.src
       const recoveredCoverRetry = coverRetry()
@@ -3836,17 +4276,17 @@ for (const embedded of [false, true]) {
       assert.match(text(card()), /2 条回忆.*恢复后的新版原文/)
       assert.equal(recoveredSrc, changesCover ? replacement : retryInFlight ? renewed : undefined)
       assert.equal(Boolean(recoveredCoverRetry), !retryInFlight)
-      tapMapNode(page, oldCoverRetry)
+      tapMapNode(target, oldCoverRetry)
       await flush()
       assert.equal(app.signing.length, Number(retryInFlight), '旧的封面按钮不得触发签名')
-      if (recoveredCoverRetry) tapMapNode(page, recoveredCoverRetry)
+      if (recoveredCoverRetry) tapMapNode(target, recoveredCoverRetry)
       signing.resolve()
       await flush()
       assert.equal(image()?.attr.src, changesCover ? replacement : renewed)
       breakImage(oldImage)
       assert.equal(coverRetry(), undefined)
       assert.deepEqual(app.signing, [[originalFile]])
-      tapMapNode(page, card())
+      tapMapNode(target, card())
       const [route] = app.navigation
       assert.equal(app.navigation.length, 1)
       assertStoryRoute(route, 'round-92-story')
@@ -3863,7 +4303,7 @@ for (const embedded of [false, true]) {
     const surface = embedded ? '回忆页足迹' : '独立足迹'
     const signingFails = /失败|显式重签/.test(scenario)
     test(`round ${signingFails ? 94 : 93} ${surface}：最近回忆补查失败后换站往返，${scenario}`, async t => {
-      const { renderPage, renderMoments, nodes, byClass, text } = compileMapTemplates()
+      const { renderPage, renderMoments, renderEmbeddedMap, nodes, byClass, text } = compileMapTemplates()
       const expired = url('round-93-expired')
       const renewed = url('round-93-renewed')
       const replacement = url('round-93-replacement')
@@ -3918,26 +4358,27 @@ for (const embedded of [false, true]) {
         return { fileList: [{ fileID, status: 0, tempFileURL: renewed }] }
       }, { useReadDedup: true })
       const page = embedded ? app.moments() : app.map()
-      const render = () => (embedded ? renderMoments : renderPage)(page.data)
+      const target = embedded ? page.embeddedMap : page
+      const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
       const find = predicate => nodes(render()).find(node => node.attr && predicate(node.attr))
       const image = () => find(attr => attr.binderror === (embedded ? 'onMapCoverError' : 'onCoverError'))
       const coverRetry = () => find(attr => attr.catchtap === (embedded ? 'onRetryMapCover' : 'onRetryCover'))
       const storyRetry = () => find(attr => attr.catchtap === (embedded ? 'onRetryMapStory' : 'onRetryStory'))
       const card = () => byClass(render(), embedded ? 'map-story' : 'story-card')
-      const pick = place => tapMapNode(page, find(attr =>
+      const pick = place => tapMapNode(target, find(attr =>
         attr.bindtap === (embedded ? 'onTapMapPlace' : 'onTapPlace') && attr['data-id'] === place.id))
-      const breakImage = node => dispatchMapNode(page, node, node.attr.binderror)
+      const breakImage = node => dispatchMapNode(target, node, node.attr.binderror)
 
       await page.onLoad?.()
       await page.onShow()
-      if (embedded) tapMapNode(page, find(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === 'map'))
+      if (embedded) tapMapNode(page, nodes(renderMoments(page.data)).find(node => node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === 'map'))
       await flush()
       const oldImage = image()
       assert.equal(oldImage?.attr.src, expired)
       breakImage(oldImage)
       const oldCoverRetry = coverRetry()
       assert.ok(oldCoverRetry)
-      if (retryInFlight) tapMapNode(page, oldCoverRetry)
+      if (retryInFlight) tapMapNode(target, oldCoverRetry)
       await flush()
       assert.equal(app.signing.length, Number(retryInFlight))
 
@@ -3953,7 +4394,7 @@ for (const embedded of [false, true]) {
       await flush()
       assert.match(text(card()), /第二站原文/)
       assert.equal(image()?.attr.src, secondCover)
-      tapMapNode(page, oldStoryRetry)
+      tapMapNode(target, oldStoryRetry)
       if (signWhileAway) signing.resolve()
       await flush()
       assert.equal(image()?.attr.src, secondCover, '本站旧回执和按钮均不得改写第二站')
@@ -3970,12 +4411,12 @@ for (const embedded of [false, true]) {
       assert.match(text(card()), /2 条回忆.*恢复后的新版原文/)
       assert.equal(srcOnReturn, changesCover ? replacement : signWhileAway && !signingFails ? renewed : undefined)
       assert.equal(Boolean(currentCoverRetry), !retryInFlight || (signingFails && signWhileAway))
-      tapMapNode(page, oldCoverRetry)
+      tapMapNode(target, oldCoverRetry)
       breakImage(oldImage)
       await flush()
       assert.equal(app.signing.length, signWhileAway && signingFails ? 2 : Number(retryInFlight), '旧封面事件不得触发签名')
       assert.equal(Boolean(coverRetry()), Boolean(currentCoverRetry))
-      if (!signingFails && currentCoverRetry) tapMapNode(page, currentCoverRetry)
+      if (!signingFails && currentCoverRetry) tapMapNode(target, currentCoverRetry)
       signing.resolve()
       await flush()
       if (signingFails) {
@@ -3992,7 +4433,7 @@ for (const embedded of [false, true]) {
           assert.equal(coverRetry(), undefined)
           pick(placeA)
           await flush()
-          tapMapNode(page, previousRetry)
+          tapMapNode(target, previousRetry)
           await flush()
           t.diagnostic(JSON.stringify({ afterFailureRoundTrip: image()?.attr.src ?? null,
             retry: Boolean(coverRetry()), signing: app.signing.length, fallback, reads }))
@@ -4001,8 +4442,8 @@ for (const embedded of [false, true]) {
           assert.ok(coverRetry(), '再次切回时当前显式重试仍应可用')
         }
         const retry = coverRetry()
-        tapMapNode(page, retry)
-        tapMapNode(page, retry)
+        tapMapNode(target, retry)
+        tapMapNode(target, retry)
         await flush()
         assert.equal(image(), undefined)
         assert.equal(coverRetry(), undefined)
@@ -4028,7 +4469,7 @@ for (const embedded of [false, true]) {
       assert.equal(image()?.attr.src, changesCover ? replacement : renewed)
       assert.equal(coverRetry(), undefined)
       assert.deepEqual(app.signing, Array.from({ length: signingFails ? 3 : 1 }, () => [originalFile]))
-      tapMapNode(page, card())
+      tapMapNode(target, card())
       assert.equal(app.navigation.length, 1)
       const [route] = app.navigation
       assertStoryRoute(route, 'round-93-story')
@@ -4058,7 +4499,7 @@ for (const embedded of [false, true]) {
       const trip = removesSecond ? `${force ? '下拉强刷' : '返页刷新'}移除第二站` : round === 97 ? '在第二站刷新统计' : '普通往返'
       const followUp = failsLookup ? `，最近回忆补查失败后重试${refreshRecovered ? '并再次返页' : ''}${replaceOnRefresh ? '且换图' : ''}` : ''
       test(`round ${round} ${surface}：${legacy ? '旧统计已补原文' : '新统计有原文ID'}${trip}，${scenario}${followUp}`, async t => {
-        const { renderPage, renderMoments, renderComponent, nodes, byClass, text } = compileMapTemplates()
+        const { renderPage, renderMoments, renderEmbeddedMap, renderComponent, nodes, byClass, text } = compileMapTemplates()
         const original = story(placeA, 'round-95-original')
         const expired = url('round-95-expired')
         const renewed = url('round-95-renewed')
@@ -4128,15 +4569,16 @@ for (const embedded of [false, true]) {
           return { fileList: [{ fileID, status: 0, tempFileURL: renewed }] }
         }, { useReadDedup: true })
         const page = embedded ? app.moments() : app.map()
-        const render = () => (embedded ? renderMoments : renderPage)(page.data)
+        const target = embedded ? page.embeddedMap : page
+        const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
         const find = predicate => nodes(render()).find(node => node.attr && predicate(node.attr))
         const image = () => find(attr => attr.binderror === (embedded ? 'onMapCoverError' : 'onCoverError'))
         const retry = () => find(attr => attr.catchtap === (embedded ? 'onRetryMapCover' : 'onRetryCover'))
-        const pickList = place => tapMapNode(page, find(attr =>
+        const pickList = place => tapMapNode(target, find(attr =>
           attr.bindtap === (embedded ? 'onTapMapPlace' : 'onTapPlace') && attr['data-id'] === place.id))
         let definition
-        loadTS('components/footprint-map/footprint-map', {
-          '../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
+        loadTS('subpages/map/components/footprint-map/footprint-map', {
+          '../../../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
         }, { Component: options => { definition = options } })
         const component = {
           ...definition.methods,
@@ -4145,28 +4587,28 @@ for (const embedded of [false, true]) {
           triggerEvent: (name, detail) => {
             assert.equal(name, 'select')
             const map = find(attr => attr.bindselect === 'onSelectMapPlace')
-            page[map.attr.bindselect]({ detail })
+            target[map.attr.bindselect]({ detail })
           },
         }
         const pickMarker = place => {
-          const selectedId = embedded ? page.data.selectedMapPlaceId : page.data.selectedPlaceId
-          renderMarkers(definition, component, page.data.places, selectedId)
+          const selectedId = embedded ? target.data.selectedMapPlaceId : page.data.selectedPlaceId
+          renderMarkers(definition, component, target.data.places, selectedId)
           const map = nodes(renderComponent({ ...component.data, overview: false })).find(node => node.tag === 'wx-map')
           const marker = component.data.markers.find(marker => marker.latitude === place.latitude)
           component[map.attr.bindmarkertap]({ detail: { markerId: marker.id } })
         }
-        const breakImage = node => dispatchMapNode(page, node, node.attr.binderror)
+        const breakImage = node => dispatchMapNode(target, node, node.attr.binderror)
 
         await page.onLoad?.()
         await page.onShow()
-        if (embedded) tapMapNode(page, find(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === 'map'))
+        if (embedded) tapMapNode(page, nodes(renderMoments(page.data)).find(node => node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === 'map'))
         await flush()
         const expiredImage = image()
         assert.equal(expiredImage?.attr.src, expired)
         breakImage(expiredImage)
         const oldRetry = retry()
         assert.ok(oldRetry)
-        if (startsRetry) tapMapNode(page, oldRetry)
+        if (startsRetry) tapMapNode(target, oldRetry)
         await flush()
         assert.equal(signCount, Number(startsRetry))
 
@@ -4179,7 +4621,7 @@ for (const embedded of [false, true]) {
           const secondImage = image()
           breakImage(secondImage)
           const secondRetry = retry()
-          tapMapNode(page, secondRetry)
+          tapMapNode(target, secondRetry)
           if (failsAway || succeedsAway) completion.resolve()
           await flush()
           assert.equal(app.signing.filter(ids => ids.includes(second.latestMomentCoverFileID)).length, 1)
@@ -4192,8 +4634,8 @@ for (const embedded of [false, true]) {
           const storyRetry = () => find(attr => attr.catchtap === (embedded ? 'onRetryMapStory' : 'onRetryStory'))
           if (failsAway) finishFailure = true
           const imageWrites = []
-          const setData = page.setData.bind(page)
-          page.setData = (patch, done) => {
+          const setData = target.setData.bind(target)
+          target.setData = (patch, done) => {
             setData(patch, done)
             imageWrites.push(image()?.attr.src)
           }
@@ -4205,9 +4647,9 @@ for (const embedded of [false, true]) {
             await page.onShow()
           }
           await flush()
-          assert.equal(page.mapSnapshot.timelineVersion, 8)
-          assert.deepEqual(page.data.places.map(place => place.id), [placeA.id])
-          assert.ok(page.data.mapOverview)
+          if (!embedded) assert.equal(page.mapSnapshot.timelineVersion, 8)
+          assert.deepEqual(target.data.places.map(place => place.id), [placeA.id])
+          assert.ok(target.data.mapOverview)
           assert.equal(legacyReadCount() - legacyReadsBeforeReturn, Number(legacy))
           assert.equal(app.calls.filter(([action]) => action === 'listMapPlaces').at(-1)[1].expectedTimelineVersion,
             force ? undefined : 7)
@@ -4220,14 +4662,14 @@ for (const embedded of [false, true]) {
             page.onHide()
             await page.onShow()
             await flush()
-            tapMapNode(page, failedLookup)
+            tapMapNode(target, failedLookup)
             await flush()
             assert.equal(legacyReadCount() - legacyReadsBeforeReturn, 1, '未变更快照和过期按钮不得新增补查')
             lookupBlocked = false
             const currentLookup = storyRetry()
             assert.ok(currentLookup)
-            tapMapNode(page, currentLookup)
-            tapMapNode(page, currentLookup)
+            tapMapNode(target, currentLookup)
+            tapMapNode(target, currentLookup)
             await flush()
             assert.equal(storyRetry(), undefined)
             assert.equal(legacyReadCount() - legacyReadsBeforeReturn, 2)
@@ -4238,9 +4680,9 @@ for (const embedded of [false, true]) {
           const retryOnReturn = Boolean(retry())
           const mountedExpired = imageWrites.filter(src => src === expired).length
           const signingAfterReturn = signCount
-          tapMapNode(page, secondCard)
-          tapMapNode(page, secondRetry)
-          tapMapNode(page, oldRetry)
+          tapMapNode(target, secondCard)
+          tapMapNode(target, secondRetry)
+          tapMapNode(target, oldRetry)
           breakImage(secondImage)
           breakImage(expiredImage)
           secondCompletion.resolve()
@@ -4262,7 +4704,7 @@ for (const embedded of [false, true]) {
           assert.equal(signCount, signingBeforeReturn, '旧图片和重试按钮不得重新签名')
           assert.equal(app.signing.filter(ids => ids.includes(second.latestMomentCoverFileID)).length, 1)
           if (force) breakImage(image())
-          if (retry()) tapMapNode(page, retry())
+          if (retry()) tapMapNode(target, retry())
           completion.resolve()
           await flush()
           assert.equal(image()?.attr.src, changed ? replacement : renewed)
@@ -4279,7 +4721,8 @@ for (const embedded of [false, true]) {
             const remountedExpired = writesAfterRefresh.filter(src => src === expired).length
             t.diagnostic(JSON.stringify({ remountedExpired, refreshedSrc: image()?.attr.src ?? null,
               additionalReads: legacyReadCount() - legacyReadsBeforeReturn, additionalSignatures: signCount - signed }))
-            assert.equal(page.mapSnapshot.timelineVersion, 9)
+            if (!embedded) assert.equal(page.mapSnapshot.timelineVersion, 9)
+            else assert.equal(app.calls.filter(([action]) => action === 'listMapPlaces').at(-1)[1].expectedTimelineVersion, 8)
             assert.equal(legacyReadCount() - legacyReadsBeforeReturn, 3)
             assert.equal(remountedExpired, 0, '再次返页不得重新挂载已失败的图片')
             assert.equal(image()?.attr.src, changed || replaceOnRefresh ? replacement : renewed)
@@ -4288,7 +4731,7 @@ for (const embedded of [false, true]) {
             assert.match(text(card()), /2 条回忆.*第一站更新后的合成原文/)
           }
           assert.match(text(card()), /第一站/)
-          tapMapNode(page, card())
+          tapMapNode(target, card())
           assert.equal(app.navigation.length, 1)
           const [route] = app.navigation
           assertStoryRoute(route, firstPlace().latestMomentId)
@@ -4300,9 +4743,9 @@ for (const embedded of [false, true]) {
           version++
           await page.onShow()
           await flush()
-          assert.equal(page.mapSnapshot.timelineVersion, 8)
-          assert.equal((embedded ? page.data.selectedMapPlace : page.data.selectedPlace).id, placeB.id)
-          assert.equal((embedded ? page.data.selectedMapPlace : page.data.selectedPlace).momentCount, 2)
+          if (!embedded) assert.equal(page.mapSnapshot.timelineVersion, 8)
+          assert.equal((embedded ? target.data.selectedMapPlace : page.data.selectedPlace).id, placeB.id)
+          assert.equal((embedded ? target.data.selectedMapPlace : page.data.selectedPlace).momentCount, 2)
         }
         if (failsAway || succeedsAway) completion.resolve()
         await flush()
@@ -4311,8 +4754,8 @@ for (const embedded of [false, true]) {
         const signingBeforeReturn = signCount
         if (failsAway) finishFailure = true
         const imageWrites = []
-        const setData = page.setData.bind(page)
-        page.setData = (patch, done) => {
+        const setData = target.setData.bind(target)
+        target.setData = (patch, done) => {
           setData(patch, done)
           imageWrites.push(image()?.attr.src)
         }
@@ -4328,11 +4771,11 @@ for (const embedded of [false, true]) {
         assert.equal(signCount, signingBeforeReturn, '被动切站不得重新签名')
         assert.equal(fallback, Number(failsAway))
         breakImage(expiredImage)
-        tapMapNode(page, oldRetry)
+        tapMapNode(target, oldRetry)
         await flush()
         assert.equal(signCount, signingBeforeReturn)
         assert.equal(Boolean(retry()), Boolean(retryOnReturn))
-        if (retryOnReturn) tapMapNode(page, retryOnReturn)
+        if (retryOnReturn) tapMapNode(target, retryOnReturn)
         completion.resolve()
         await flush()
         assert.equal(image()?.attr.src, changed ? replacement : renewed)
@@ -4340,7 +4783,7 @@ for (const embedded of [false, true]) {
         assert.equal(signCount, signingBeforeReturn + Number(Boolean(retryOnReturn)))
         const card = byClass(render(), embedded ? 'map-story' : 'story-card')
         assert.match(text(card), /第一站/)
-        tapMapNode(page, card)
+        tapMapNode(target, card)
         const route = app.navigation.at(-1)
         assertStoryRoute(route, firstPlace().latestMomentId)
         if (round === 97) assert.deepEqual(JSON.parse(new URL(route, 'https://app.test').searchParams.get('filters')), { locationKey: placeA.id })
@@ -4354,7 +4797,7 @@ for (const embedded of [false, true]) {
     for (const scenario of ['新链接迟到', '旧链接进入缓存', '迟到回执返回已报错链接']) {
       const surface = embedded ? '回忆页足迹' : '独立足迹'
       test(`round 96 ${surface}：${legacy ? '旧统计' : '新统计'}，${scenario}`, async t => {
-        const { renderPage, renderMoments, nodes } = compileMapTemplates()
+        const { renderPage, renderMoments, renderEmbeddedMap, nodes } = compileMapTemplates()
         const original = url('round-96-original')
         const renewed = url('round-96-renewed')
         const recovered = url('round-96-recovered')
@@ -4385,23 +4828,24 @@ for (const embedded of [false, true]) {
           }] }
         }, { useReadDedup: true })
         const page = embedded ? app.moments() : app.map()
-        const render = () => (embedded ? renderMoments : renderPage)(page.data)
+        const target = embedded ? page.embeddedMap : page
+        const render = () => embedded ? renderEmbeddedMap({ ...target.properties, ...target.data }) : renderPage(page.data)
         const find = predicate => nodes(render()).find(node => node.attr && predicate(node.attr))
         const image = () => find(attr => attr.binderror === (embedded ? 'onMapCoverError' : 'onCoverError'))
         const retry = () => find(attr => attr.catchtap === (embedded ? 'onRetryMapCover' : 'onRetryCover'))
-        const pick = place => tapMapNode(page, find(attr =>
+        const pick = place => tapMapNode(target, find(attr =>
           attr.bindtap === (embedded ? 'onTapMapPlace' : 'onTapPlace') && attr['data-id'] === place.id))
-        const breakImage = node => dispatchMapNode(page, node, node.attr.binderror)
+        const breakImage = node => dispatchMapNode(target, node, node.attr.binderror)
 
         await page.onLoad?.()
         await page.onShow()
-        if (embedded) tapMapNode(page, find(attr => attr.bindtap === 'onSwitchView' && attr['data-mode'] === 'map'))
+        if (embedded) tapMapNode(page, nodes(renderMoments(page.data)).find(node => node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === 'map'))
         await flush()
         const originalImage = image()
         assert.equal(originalImage?.attr.src, original)
         breakImage(originalImage)
         const firstRetry = retry()
-        tapMapNode(page, firstRetry)
+        tapMapNode(target, firstRetry)
         await flush()
         const renewedImage = image()
         assert.equal(renewedImage?.attr.src, renewed)
@@ -4413,8 +4857,8 @@ for (const embedded of [false, true]) {
           assert.equal(await app.resolveCoverFile(first.latestMomentCoverFileID), original)
         }
         const mounted = []
-        const setData = page.setData.bind(page)
-        page.setData = (patch, done) => {
+        const setData = target.setData.bind(target)
+        target.setData = (patch, done) => {
           setData(patch, done)
           mounted.push(image()?.attr.src)
         }
@@ -4426,12 +4870,12 @@ for (const embedded of [false, true]) {
         await flush()
         assert.equal(image(), undefined)
         assert.ok(retry())
-        tapMapNode(page, firstRetry)
+        tapMapNode(target, firstRetry)
         breakImage(originalImage)
         breakImage(renewedImage)
         await flush()
         assert.equal(signing, beforeReturn)
-        tapMapNode(page, retry())
+        tapMapNode(target, retry())
         await flush()
         if (!oldCache) {
           assert.equal(signing, 2)
@@ -4452,7 +4896,7 @@ for (const embedded of [false, true]) {
         if (oldReceipt) {
           assert.equal(image(), undefined)
           assert.equal(signing, 2)
-          tapMapNode(page, retry())
+          tapMapNode(target, retry())
           await flush()
         }
         assert.equal(image()?.attr.src, recovered)
@@ -4490,8 +4934,8 @@ test('编译后的足迹、回忆地图和地点合辑使用同一历史地点�
   assert.equal(page.data.selectedPlaceId, placeB.id)
 
   let definition
-  loadTS('components/footprint-map/footprint-map', {
-    '../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
+  loadTS('subpages/map/components/footprint-map/footprint-map', {
+    '../../../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
   }, { Component: options => { definition = options } })
   const mapBinding = nodes(tree).find(node => node.tag === 'wx-footprint-map').attr.bindselect
   const component = {
@@ -4553,12 +4997,16 @@ test('编译后的足迹、回忆地图和地点合辑使用同一历史地点�
     allAria: `查看${address}的全部回忆`, label: address,
   })
 
+  const { renderEmbeddedMap } = compileMapTemplates()
   const moments = app.moments()
+  const embedded = moments.embeddedMap
   const renderMomentsPage = () => renderMoments(moments.data)
+  const renderEmbedded = () => renderEmbeddedMap({ ...embedded.properties, ...embedded.data })
   const shown = {}
   const openTimeline = async (node, dataset, key, expectedIds) => {
     const start = app.calls.length
-    moments[node.attr.bindtap]({ currentTarget: { dataset } })
+    const owner = typeof embedded[node.attr.bindtap] === 'function' ? embedded : moments
+    owner[node.attr.bindtap]({ currentTarget: { dataset } })
     await flush()
     const requests = app.calls.slice(start).filter(([action]) => action === 'listMoments')
     assert.equal(requests.length, 1)
@@ -4571,39 +5019,43 @@ test('编译后的足迹、回忆地图和地点合辑使用同一历史地点�
     assert.deepEqual(Array.from(renderedIds), expectedIds)
     return text(byClass(timeline, 'context-filter').children[0])
   }
-  const embeddedChip = id => nodes(renderMomentsPage()).find(node => node.attr?.['data-id'] === id)
+  const embeddedChip = id => nodes(renderEmbedded()).find(node => node.attr?.['data-id'] === id)
   const embeddedStory = id => {
     const stop = embeddedChip(id)
-    moments[stop.attr.bindtap](tap(id))
-    return byClass(renderMomentsPage(), 'map-story')
+    embedded[stop.attr.bindtap](tap(id))
+    return byClass(renderEmbedded(), 'map-story')
   }
-  const showMap = () => moments.setData({ bootState: 'ready', viewMode: 'map' })
-  showMap()
+  const showMap = () => {
+    moments.pageVisible = true
+    moments.likeOwner = moments.currentLikeOwner()
+    moments.setData({ bootState: 'ready', viewMode: 'map' })
+    moments.beginEmbeddedMapLoad(false)
+  }
   const start = app.calls.length
-  await moments.loadMap()
+  showMap()
   await flush()
   assert.deepEqual(app.calls.slice(start).map(([action]) => action), ['listMapPlaces'])
   shown.sameNameAddresses = [placeA, placeB].map(place => text(byClass(embeddedChip(place.id), 'map-place-chip__address')))
-  const embeddedMap = nodes(renderMomentsPage()).find(node => node.tag === 'wx-footprint-map')
+  const embeddedFootprintMap = nodes(renderEmbedded()).find(node => node.tag === 'wx-footprint-map')
   component.triggerEvent = (name, detail) => {
     assert.equal(name, 'select')
-    moments[embeddedMap.attr.bindselect]({ detail })
+    embedded[embeddedFootprintMap.attr.bindselect]({ detail })
   }
-  renderMarkers(definition, component, moments.data.places, moments.data.selectedMapPlaceId)
+  renderMarkers(definition, component, embedded.data.places, embedded.data.selectedMapPlaceId)
   const embeddedMarker = component.data.markers.find(marker => marker.latitude === unnamed.latitude)
   shown.marker = embeddedMarker.title
   shown.callout = embeddedMarker.callout.content
   component[nativeMap.attr.bindmarkertap]({ detail: { markerId: embeddedMarker.id } })
   await flush()
   shown.addressChip = text(byClass(embeddedChip(unnamed.id), 'map-place-chip__name'))
-  const story = byClass(renderMomentsPage(), 'map-story')
+  const story = byClass(renderEmbedded(), 'map-story')
   shown.addressStory = text(byClass(story, 'map-story__title'))
   shown.duplicateAddress = text(byClass(story, 'map-story__address'))
-  moments[story.attr.bindtap]()
+  embedded[story.attr.bindtap]()
   assertStoryRoute(app.navigation.at(-1), 'legacy-photo')
   assert.deepEqual(JSON.parse(new URL(app.navigation.at(-1), 'https://app.test').searchParams.get('filters')), { locationKey: unnamed.id })
   app.finishDetail()
-  const mapLink = () => nodes(renderMomentsPage()).find(node => node.attr?.bindtap === 'onOpenMapPlace')
+  const mapLink = () => nodes(renderEmbedded()).find(node => node.attr?.bindtap === 'onOpenMapPlace')
   moments.setData({ mediaFilter: 'image' })
   shown.addressTimeline = await openTimeline(mapLink(), {}, unnamed.id, ['legacy-photo', 'older-at-same-stop'])
   assert.equal(moments.data.mediaFilter, '')
@@ -4622,6 +5074,7 @@ test('编译后的足迹、回忆地图和地点合辑使用同一历史地点�
   assert.deepEqual(Array.from(moments.rawMoments, item => item.id), ['legacy-photo'])
   moments.onHide()
   showMap()
+  await flush()
   shown.coordinateChip = text(byClass(embeddedChip(anonymous.id), 'map-place-chip__name'))
   shown.coordinateStory = text(byClass(embeddedStory(anonymous.id), 'map-story__title'))
   shown.coordinateTimeline = await openTimeline(mapLink(), {}, anonymous.id, ['no-name-or-address'])
@@ -5274,7 +5727,7 @@ test('切站或卸载后忽略旧重访结果，旧站按钮事件不能打开�
 })
 
 test('回忆足迹标签回访轻量核对；版本改变后保留选中站并刷新地点和城市', async () => {
-  const { renderMoments, nodes, byClass, text } = compileMapTemplates()
+  const { renderMoments, renderEmbeddedMap, nodes, byClass, text } = compileMapTemplates()
   const rows = [
     post(placeA, 'a', '2024-10-02', { location: { ...placeA, city: '杭州市' } }),
     post(placeB, 'b', '2024-10-01', { location: { ...placeB, address: '河岸路' } }),
@@ -5282,10 +5735,14 @@ test('回忆足迹标签回访轻量核对；版本改变后保留选中站并�
   const { call, queries, setTimelineVersion } = loadCloud(rows)
   const app = mount(call)
   const page = app.moments()
+  const embedded = page.embeddedMap
+  page.pageVisible = true
+  page.likeOwner = page.currentLikeOwner()
   page.setData({ bootState: 'ready', feedLoaded: true })
-  const render = () => renderMoments(page.data)
+  const renderHost = () => renderMoments(page.data)
+  const render = () => renderEmbeddedMap({ ...embedded.properties, ...embedded.data })
   const switchTab = async mode => {
-    const tab = nodes(render()).find(node => node.attr?.['data-mode'] === mode)
+    const tab = nodes(renderHost()).find(node => node.attr?.['data-mode'] === mode)
     page[tab.attr.bindtap]({ currentTarget: { dataset: { mode } } })
     await flush()
   }
@@ -5293,22 +5750,22 @@ test('回忆足迹标签回访轻量核对；版本改变后保留选中站并�
   assert.match(text(render()), /杭州市/)
   assert.match(text(byClass(render(), 'map-city-unknown')), /1 段回忆的城市未识别/)
   const chip = nodes(render()).find(node => node.attr?.bindtap === 'onTapMapPlace' && node.attr['data-id'] === placeB.id)
-  page[chip.attr.bindtap](tap(placeB.id))
+  embedded[chip.attr.bindtap](tap(placeB.id))
   await flush()
   await switchTab('timeline')
   const beforeReturn = queries.length
   await switchTab('map')
   assert.equal(app.calls.at(-1)[1].expectedTimelineVersion, 0)
   assert.equal(queries.length, beforeReturn)
-  assert.equal(page.data.selectedMapPlaceId, placeB.id)
+  assert.equal(embedded.data.selectedMapPlaceId, placeB.id)
 
   await switchTab('timeline')
   rows[1].location = { ...rows[1].location, name: '苏州新站名', city: '苏州市' }
   setTimelineVersion(1)
   await switchTab('map')
-  assert.equal(page.data.selectedMapPlaceId, placeB.id)
-  assert.equal(page.data.mapOverview, false)
-  assert.equal(page.data.mapMemoryCount, 2)
+  assert.equal(embedded.data.selectedMapPlaceId, placeB.id)
+  assert.equal(embedded.data.mapOverview, false)
+  assert.equal(embedded.data.mapMemoryCount, 2)
   assert.equal(text(byClass(render(), 'map-story__title')), '苏州新站名')
   assert.match(text(render()), /苏州市/)
   assert.equal(byClass(render(), 'map-city-unknown'), undefined)
@@ -5329,6 +5786,9 @@ test('FB-2 足迹标签切回独立核对版本，迟到的 V1 不能覆盖页�
     return result
   }, tempURLs, { useReadDedup: true })
   const page = app.moments()
+  const embedded = page.embeddedMap
+  page.pageVisible = true
+  page.likeOwner = page.currentLikeOwner()
   page.setData({ bootState: 'ready', feedLoaded: true })
   const switchTab = async mode => {
     const tab = nodes(renderMoments(page.data)).find(node => node.attr?.['data-mode'] === mode)
@@ -5342,13 +5802,13 @@ test('FB-2 足迹标签切回独立核对版本，迟到的 V1 不能覆盖页�
     setTimelineVersion(1)
     await switchTab('map')
     assert.equal(firstSnapshot.timelineVersion, 1)
-    assert.equal(page.data.secondaryLoading, true)
+    assert.equal(embedded.data.loading, true)
     await switchTab('timeline')
     rows[0].location.name = latestName
     setTimelineVersion(2)
     await switchTab('map')
-    assert.equal(page.data.selectedMapPlace?.name, latestName)
-    assert.equal(page.data.secondaryLoading, false)
+    assert.equal(embedded.data.selectedMapPlace?.name, latestName)
+    assert.equal(embedded.data.loading, false)
 
     await switchTab('timeline')
     const beforeReturn = app.calls.length
@@ -5362,7 +5822,7 @@ test('FB-2 足迹标签切回独立核对版本，迟到的 V1 不能覆盖页�
     releaseFirst.resolve()
     await flush()
   }
-  assert.equal(page.data.selectedMapPlace.name, latestName)
+  assert.equal(embedded.data.selectedMapPlace.name, latestName)
 
   const standalone = app.map()
   const beforeStandalone = momentQueries()
@@ -5415,13 +5875,15 @@ test('FB-2 两个足迹页共享同账户快照，同空间换账户时隔离已
   assert.equal(standalone.data.selectedPlace.name, '新账户站点')
 
   const moments = app.moments()
+  moments.pageVisible = true
+  moments.likeOwner = moments.currentLikeOwner()
   moments.setData({ bootState: 'ready', feedLoaded: true })
   moments.onSwitchView({ currentTarget: { dataset: { mode: 'map' } } })
   await flush()
   assert.deepEqual(app.calls.map(([action, payload]) => [action, payload.expectedTimelineVersion]), [
     ['listMapPlaces', undefined], ['listMapPlaces', 1], ['listMapPlaces', undefined], ['listMapPlaces', 1],
   ])
-  assert.equal(moments.data.selectedMapPlace.name, '新账户站点')
+  assert.equal(moments.embeddedMap.data.selectedMapPlace.name, '新账户站点')
 })
 
 test('#67 相同时间轴版本可从 V1 升到 V2，V2 同版零重读，轻读超时不降级', async () => {
@@ -5521,7 +5983,7 @@ test('#68 100 站各 800 个中文字，对照旧协议 JSON，原文仍由 ID �
 
 test('#68 切换百站标记时只发中心与前后标记变更', t => {
   let definition
-  loadTS('components/footprint-map/footprint-map', { '../../services/theme': { getMapTheme: () => ({ accent: '#897', text: '#123' }) } }, {
+  loadTS('subpages/map/components/footprint-map/footprint-map', { '../../../../services/theme': { getMapTheme: () => ({ accent: '#897', text: '#123' }) } }, {
     Component(options) { definition = options },
   })
   const patches = []
@@ -5674,16 +6136,18 @@ test('整改 T2 同名同址两站的标签、全文查找和原站回程', asyn
   recap.likeOwner = recap.currentLikeOwner()
   recap.pageVisible = true
   recap.setData({ bootState: 'ready', viewMode: 'map' })
-  await recap.loadMap()
-  const embedded = () => templates.nodes(templates.renderMoments(recap.data))
+  recap.beginEmbeddedMapLoad(false)
+  await flush()
+  const embeddedComp = recap.embeddedMap
+  const embedded = () => templates.nodes(templates.renderEmbeddedMap({ ...embeddedComp.properties, ...embeddedComp.data }))
   const map = app.map()
   const ui = mapActions(map, templates)
   try {
     const chip = embedded().find(node => node.attr?.bindtap === 'onTapMapPlace' && node.attr['data-id'] === second.id)
-    tapMapNode(recap, chip)
+    tapMapNode(embeddedComp, chip)
     const open = embedded().find(node => node.attr?.bindtap === 'onOpenFullFootprint' && node.attr['data-place-id'] === second.id)
     assert.ok(open)
-    tapMapNode(recap, open)
+    tapMapNode(embeddedComp, open)
     const destination = new URL(app.navigation.at(-1), 'https://fixture.invalid')
     assert.equal(destination.pathname, '/subpages/map/map')
     assert.equal(destination.searchParams.get('place'), second.id)
@@ -5692,10 +6156,10 @@ test('整改 T2 同名同址两站的标签、全文查找和原站回程', asyn
     assert.equal(map.data.selectedPlaceId, second.id)
     assert.equal(map.data.mapOverview, false)
     const labels = source => Array.from(source.data.places, item => [item.id, item.chipAddress])
-    assert.deepEqual(labels(recap), labels(map))
+    assert.deepEqual(labels(embeddedComp), labels(map))
     assert.notEqual(labels(map)[0][1], labels(map)[1][1])
     const native = {}
-    loadTS('components/footprint-map/footprint-map', { '../../services/theme': { getMapTheme: () => ({ accent: '#897', text: '#123' }) } }, {
+    loadTS('subpages/map/components/footprint-map/footprint-map', { '../../../../services/theme': { getMapTheme: () => ({ accent: '#897', text: '#123' }) } }, {
       Component: component => Object.assign(native, component),
     })
     const pins = { data: structuredClone(native.data), properties: { selectedId: second.id },
@@ -5715,7 +6179,7 @@ test('整改 T2 同名同址两站的标签、全文查找和原站回程', asyn
     await flush()
     assert.equal(recap.data.resultSearchKeyword, star)
     assert.deepEqual(Array.from(recap.rawMoments, item => item.id), ['first'])
-    const back = embedded().find(node => node.attr?.bindtap === 'onReturnToFullFootprint')
+    const back = templates.nodes(templates.renderMoments(recap.data)).find(node => node.attr?.bindtap === 'onReturnToFullFootprint')
     tapMapNode(recap, back)
     const returnUrl = new URL(app.navigation.at(-1), 'https://fixture.invalid')
     assert.equal(returnUrl.searchParams.get('place'), second.id)
@@ -7010,8 +7474,8 @@ test('第175轮独立足迹：返回原文途中晚到的地图标记点击不�
   app.finishDetail()
   page.onHide()
   let definition
-  loadTS('components/footprint-map/footprint-map', {
-    '../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
+  loadTS('subpages/map/components/footprint-map/footprint-map', {
+    '../../../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
   }, { Component: options => { definition = options } })
   const mapNode = templates.nodes(templates.renderPage(page.data)).find(node => node.tag === 'wx-footprint-map')
   const component = {
@@ -7108,8 +7572,8 @@ test('第177轮组C：地图卡内直接打开选中站的照片，同名站按 
   const page = app.map()
   await page.onShow()
   let definition
-  loadTS('components/footprint-map/footprint-map', {
-    '../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
+  loadTS('subpages/map/components/footprint-map/footprint-map', {
+    '../../../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
   }, { Component: options => { definition = options } })
   const mapNode = templates.nodes(templates.renderPage(page.data)).find(node => node.tag === 'wx-footprint-map')
   const component = {
@@ -7496,8 +7960,8 @@ test('第193轮同名站：同地址或无地址时，地点按钮和地图标�
   const chips = templates.nodes(templates.renderPage(page.data)).filter(node => node.attr?.bindtap === 'onTapPlace')
   const labels = chips.map(chip => templates.text(templates.byClass(chip, 'place-chip__address')))
   let definition
-  loadTS('components/footprint-map/footprint-map', {
-    '../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
+  loadTS('subpages/map/components/footprint-map/footprint-map', {
+    '../../../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
   }, { Component: options => { definition = options } })
   const markers = { data: structuredClone(definition.data), setData: patch => applyMarkerPatch(markers.data, patch) }
   renderMarkers(definition, markers, page.data.places, b.id)
@@ -7630,8 +8094,8 @@ function mountPhotoFootprint() {
 
 function mapNativeTaps(page, templates) {
   let definition
-  loadTS('components/footprint-map/footprint-map', {
-    '../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
+  loadTS('subpages/map/components/footprint-map/footprint-map', {
+    '../../../../services/theme': { getMapTheme: () => ({ accent: '#897' }) },
   }, { Component: options => { definition = options } })
   const component = {
     ...definition.methods,
@@ -9431,7 +9895,9 @@ test('第307轮内嵌足迹：横滑标签在选站前显示各站最近日期�
     assert.fail(`意外读取 ${action}`)
   })
   const page = app.moments()
-  const render = () => templates.renderMoments(page.data)
+  const embedded = page.embeddedMap
+  const renderHost = () => templates.renderMoments(page.data)
+  const render = () => templates.renderEmbeddedMap({ ...embedded.properties, ...embedded.data })
   const scroller = () => templates.byClass(render(), 'map-place-chips')
   const chips = () => templates.nodes(scroller()).filter(node => node.attr?.bindtap === 'onTapMapPlace')
   const chip = place => chips().find(node => node.attr['data-id'] === place.id)
@@ -9441,10 +9907,10 @@ test('第307轮内嵌足迹：横滑标签在选站前显示各站最近日期�
 
   await page.onShow()
   const beforeMap = readCount()
-  tapMapNode(page, templates.nodes(render()).find(node => node.attr?.['data-mode'] === 'map'))
+  tapMapNode(page, templates.nodes(renderHost()).find(node => node.attr?.['data-mode'] === 'map'))
   await flush()
   assert.deepEqual(app.calls.slice(beforeMap).map(([action]) => action), ['listMapPlaces'])
-  assert.equal(page.data.mapOverview, true)
+  assert.equal(embedded.data.mapOverview, true)
   assert.equal(scroller().tag, 'wx-scroll-view')
   assert.equal(scroller().attr.scrollX, true)
   assert.equal(scroller().attr.scrollIntoView, '')
@@ -9459,14 +9925,14 @@ test('第307轮内嵌足迹：横滑标签在选站前显示各站最近日期�
   const target = chips().find(node => templates.text(node).includes(b.latestMomentDate))
   const beforePick = readCount()
   const beforeStory = storyText()
-  tapMapNode(page, target || chip(b))
+  tapMapNode(embedded, target || chip(b))
   await flush()
   const afterStory = storyText()
   t.diagnostic(JSON.stringify({ knownLabels, oldLabels, beforeStory, afterStory,
     recognitionClicks: target ? 0 : 1, selectionReads: readCount() - beforePick, scrollIntoView: scroller().attr.scrollIntoView }))
 
-  assert.equal(page.data.selectedMapPlaceId, b.id)
-  assert.equal(page.data.mapOverview, false)
+  assert.equal(embedded.data.selectedMapPlaceId, b.id)
+  assert.equal(embedded.data.mapOverview, false)
   assert.match(afterStory, /最近记录 · 2025-01-08/)
   assert.equal(scroller().attr.scrollIntoView, '', '横滑后点标签不会强制重新定位')
   assert.equal(readCount() - beforePick, 0)
@@ -9966,4 +10432,55 @@ test('第282轮独立足迹：旧站、总览往返与离页旧入口不误跳�
   assert.match(actions.panelText(), /乙区首次.*乙区最近/)
   assert.deepEqual(app.calls.map(([action]) => action), ['listMapPlaces', 'listMapPlaces', 'listMapPlaceVisits'])
   assert.deepEqual(app.navigation, [])
+})
+
+test('S2：1200 处不同地点时独立地图视图层保持 slim markers 与窗口化 chips，单次 setData 远低于 1 MiB', async () => {
+  const largePlaces = Array.from({ length: 1200 }, (_, idx) => ({
+    id: `${(30 + idx * 0.001).toFixed(4)},${(120 + idx * 0.001).toFixed(4)}`,
+    name: `地点-${idx}-${'A'.repeat(24)}`,
+    address: `江苏省苏州市测试路 ${idx} 号详情街道扩展地址`.repeat(4),
+    latitude: 30 + idx * 0.001,
+    longitude: 120 + idx * 0.001,
+    momentCount: (idx % 9) + 1,
+    latestMomentId: `m-${idx}`,
+    latestMomentDate: '2024-12-01',
+    latestMomentContent: '这是一段非常长的前端瘦身测试回忆正文，确保不会被整包发往视图层。'.repeat(12),
+  }))
+  const app = mount(async action => {
+    if (action === 'listMapPlaces') return { places: largePlaces, cities: [{ name: '苏州市', count: 1200 }] }
+    if (action === 'getMoment') return { moment: { _id: 'm-900', momentDate: '2024-12-01', content: '详情原文' } }
+    return {}
+  }, tempURLs)
+  const page = app.map()
+  const payloadSizes = []
+  page.setData = function (patch, cb) {
+    payloadSizes.push(Buffer.byteLength(JSON.stringify(patch), 'utf8'))
+    for (const [key, value] of Object.entries(patch)) {
+      const m = /^(\w+)\[(\d+)\]$/.exec(key)
+      if (m && Array.isArray(this.data[m[1]])) this.data[m[1]][Number(m[2])] = value
+      else this.data[key] = value
+    }
+    cb?.()
+  }
+  page.onLoad()
+  await page.onShow()
+  const maxBytes = Math.max(...payloadSizes)
+  assert.ok(maxBytes < 512 * 1024, `expected setData payload < 512 KiB for 1200 places, got ${maxBytes}`)
+  assert.equal(page.data.places.length, 1200)
+  assert.equal(page.data.places[0].latestMomentContent, undefined)
+  assert.equal(page.data.places[0].address, undefined)
+  assert.equal(page.data.placeChips.length, 60)
+  assert.equal(page.data.placeChipsHasMore, true)
+  assert.equal(page.data.selectedPlace.id, largePlaces[0].id)
+  assert.ok(page.data.selectedPlace.latestMomentContent)
+  const beforeMore = page.data.placeChips.length
+  page.onLoadMorePlaceChips()
+  assert.equal(page.data.placeChips.length, beforeMore + 60)
+  page.onPickPlaceSearchResult ? null : null
+  page.selectPlace(largePlaces[900].id)
+  await flush()
+  assert.equal(page.data.selectedPlace.id, largePlaces[900].id)
+  assert.ok(page.data.selectedPlace.latestMomentContent.includes('非常长'))
+  assert.ok(page.data.placeChips.length > 900)
+  page.onUnload()
 })

@@ -24,7 +24,7 @@
         bindload="onImgLoad"
         bindanimationend="onPolaroidDeveloped"
         binderror="onMediaError" />
-      <text wx:if="{{single && !image.failed && !loadedImgs[image.key]}}" class="gallery__loading" aria-role="status">正在加载照片…</text>
+      <text wx:if="{{single && !image.failed && !loadedImgs[image.key]}}" class="gallery__loading" aria-role="status" aria-label="正在加载照片"></text>
     </view>
     <view class="gallery__gif" wx:if="{{!image.failed && image.isGif}}">GIF</view>
   </view>
@@ -141,7 +141,7 @@
       <button wx:if="{{item.sameDayDate && !sameDayRelated && !item.isSystem}}"
         class="detail-control head__date serif" hover-class="u-press" aria-label="{{item.dateLabel}}，查看同一天的其他回忆"
         disabled="{{loading || neighborNavigationStatus === 'loading'}}" data-same-day-revision="{{sameDayRevision}}"
-        data-moment-revision="{{neighborMomentRevision}}" bindtap="onTapHeadDate">{{item.dateLabel}}</button>
+        data-moment-revision="{{neighborMomentRevision}}" bindtap="onTapHeadDate">{{item.dateLabel}}<ui-icon name="chevron-down" size="20" color="muted" aria-hidden="true" /></button>
       <text wx:else class="head__date serif">{{item.dateLabel}}</text>
       <view wx:if="{{!item.isSystem && item.author}}" class="head__author-meta">
         <image wx:if="{{item.authorAvatar}}" class="head__avatar" src="{{item.authorAvatar}}" mode="aspectFill" webp="{{true}}"
@@ -163,7 +163,7 @@
   </view>
   <template wx:if="{{commentReadingReturn && !loading}}" is="comment-reading-return"
     data="{{commentReadingReturn, neighborMomentRevision, neighborNavigationStatus}}" />
-  <bottom-sheet wx:if="{{moreOpen && !item.isSystem}}" visible="{{moreOpen && !item.isSystem}}" title="这条回忆"
+  <bottom-sheet wx:if="{{moreOpen && !item.isSystem}}" visible="{{moreOpen && !item.isSystem}}" title="这条回忆" draggable="{{true}}"
     data-moment-id="{{item.id}}" data-moment-revision="{{neighborMomentRevision}}" bind:close="onToggleMore">
     <scroll-view class="detail-sheet" scroll-y="{{true}}" enhanced show-scrollbar="{{false}}" scroll-into-view="{{moreScrollTarget}}">
       <view class="detail-more__actions">
@@ -190,6 +190,11 @@
           class="detail-control detail-more__action" hover-class="u-press" disabled="{{loading || neighborNavigationStatus === 'loading'}}"
           data-moment-id="{{item.id}}" data-moment-revision="{{neighborMomentRevision}}" bindtap="onOpenFilmStrip">
           <ui-icon name="film" size="32" color="text" /><text>暗房冲印</text>
+        </button>
+        <button wx:if="{{canSetCover && canInteract && !item.capsuleLocked && !capsuleCover && item.photoCount > 0}}"
+          class="detail-control detail-more__action" hover-class="u-press" disabled="{{loading || neighborNavigationStatus === 'loading'}}"
+          data-moment-id="{{item.id}}" data-moment-revision="{{neighborMomentRevision}}" data-gallery-index="{{galleryIndex}}" bindtap="onSetCoupleCover">
+          <ui-icon name="book" size="32" color="text" /><text>把这张放上扉页</text>
         </button>
         <button wx:if="{{item.photoCount > 0 && !capsuleCover}}" class="detail-control detail-more__action" hover-class="u-press"
           disabled="{{savingPhoto || loading || neighborNavigationStatus === 'loading'}}"
@@ -284,13 +289,13 @@
       <view class="detail-sheet__bottom" aria-hidden="{{true}}" />
     </scroll-view>
   </bottom-sheet>
-  <postcard-sheet mount-attempt="{{sheetAttempt}}" bind:sheetready="onCuratedSheetReady" wx:if="{{postcardOpen}}" visible="{{postcardOpen}}" mode="moment"
-    image-url="{{postcardImageUrl}}" caption="{{item.content}}" date-label="{{item.dateLabel}}"
+  <postcard-sheet id="detail-postcard" bind:retryphoto="onRetryPostcardPhoto" mount-attempt="{{sheetAttempt}}" bind:sheetready="onCuratedSheetReady" wx:if="{{postcardOpen}}" visible="{{postcardOpen}}" mode="moment"
+    image-url="{{postcardImageUrl}}" expect-photo="{{postcardExpectPhoto}}" caption="{{item.content}}" date-label="{{item.dateLabel}}"
     media-hint="{{!postcardImageUrl && item.voiceFileID ? ('留声 · ' + (item.voiceDuration > 0 ? item.voiceDuration + '″' : '语音')) : ''}}"
     location="{{item.location}}" author="{{item.author}}" mood-label="{{moodLabel}}" bind:close="onClosePostcard" bind:previewstart="onPostcardPreviewStart"
     bind:previewcancel="onPostcardPreviewCancel" />
   <film-strip-sheet wx:if="{{filmPhotos.length && canInteract && !item.capsuleLocked && !capsuleCover}}" visible="{{true}}"
-    photos="{{filmPhotos}}" initial-index="{{filmInitialIndex}}" date-label="{{item.dateLabel}}" location="{{item.location}}" author-line="{{item.author}}"
+    photos="{{filmPhotos}}" fixed-date="{{true}}" initial-index="{{filmInitialIndex}}" date-label="{{item.dateLabel}}" location="{{item.location}}" author-line="{{item.author}}"
     bind:close="onCloseFilmStrip" />
   <button wx:if="{{loadError}}" class="detail-control detail-retry" hover-class="u-press" data-load-error-revision="{{loadErrorRevision}}"
     disabled="{{loading || !!placeMemories.openingId}}" bindtap="onRetry">{{loading ? '正在重试…' : loadError + ' · 点此重试'}}</button>
@@ -299,7 +304,7 @@
   </view>
   <view wx:if="{{item.capsuleLocked}}" class="capsule-letter capsule-letter--locked">
     <view class="capsule-letter__flap" aria-hidden="{{true}}" />
-    <view class="capsule-letter__seal" aria-hidden="{{true}}"><ui-icon name="heart" size="37" color="text" /></view>
+    <view class="capsule-letter__seal" aria-hidden="{{true}}"><ui-icon name="seal" size="37" color="#FFE5CC" /></view>
     <text class="capsule-letter__title serif">寄给未来的信</text>
     <view class="capsule-letter__countdown serif">还有 <text>{{item.capsuleDaysLeft}}</text> 天</view>
     <text class="capsule-letter__date">将于 {{item.capsuleDate}} 拆封</text>
@@ -309,7 +314,7 @@
     disabled="{{capsuleOpening || loading || neighborNavigationStatus === 'loading'}}" hover-class="u-press"
     data-moment-revision="{{neighborMomentRevision}}" bindtap="onOpenCapsule">
     <view class="capsule-letter__flap" aria-hidden="{{true}}" />
-    <view class="capsule-letter__seal" aria-hidden="{{true}}"><ui-icon name="envelope" size="36" color="text" /></view>
+    <view class="capsule-letter__seal" aria-hidden="{{true}}"><ui-icon name="seal" size="36" color="#FFE5CC" /></view>
     <text class="capsule-letter__title serif">{{capsuleCover ? '时光胶囊已到达开启日' : '再读一次信笺'}}</text>
     <text class="capsule-letter__date">轻点拆开火漆</text>
   </button>
@@ -374,7 +379,7 @@
               </view>
               <template wx:elif="{{slot.imageIndex >= 0}}" is="photo-tile"
                 data="{{image: item.images[slot.imageIndex], loadedImgs, neighborNavigationStatus, single: false, polaroidDeveloping}}" />
-              <view wx:else class="gallery__loading" aria-role="status">{{mediaLoading ? '正在加载照片…' : '照片暂不可用'}}</view>
+              <view wx:else class="gallery__loading" aria-role="status" aria-label="{{mediaLoading ? '正在加载照片' : '照片暂不可用'}}">{{mediaLoading ? '' : '照片暂不可用'}}</view>
             </swiper-item>
           </swiper>
           <view class="gallery__badge gallery__counter" aria-role="status" aria-label="第 {{galleryIndex + 1}} 张，共 {{item.photoCount}} 张">

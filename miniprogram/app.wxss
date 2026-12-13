@@ -50,6 +50,8 @@ page {
   -webkit-font-smoothing: antialiased;
 }
 
+.page { color: var(--c-text); }
+
 .anim-heart-pop {
   animation: heart-pop 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }

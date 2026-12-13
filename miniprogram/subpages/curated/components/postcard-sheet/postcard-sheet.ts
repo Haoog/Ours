@@ -1,7 +1,7 @@
 import { getThemeColor, getThemeId, getThemeStyle, subscribeThemeChange } from '../../../../services/theme'
 import { todayKey } from '../../../../services/date'
 import { invalidateCachedUrl, resolveCloudUrl } from '../../../../utils/cloud-url-cache'
-import { fitText, wrapText } from '../../../../utils/canvas-text'
+import { fitText, wrapText } from './canvas-text'
 import { truncateText } from '../../../../utils/truncate-text'
 import { lightHaptic } from '../../../../utils/haptics'
 
@@ -53,6 +53,7 @@ function visitMonth(date: string): string {
 function artwork(mode: string, caption: string, date: string, location: string, author: string,
   days: number, start: string, you: string, them: string, monthLabel: string, summaryLine: string,
   metaLine: string, editionLabel: string, mediaHint = '', extras: {
+    milestoneTitle?: string; passportPeriod?: string
     moodLabel?: string; passportCities?: PassportCity[]; passportSummary?: string; page?: number
   } = {}) {
   const names = [clean(you) || '我', clean(them) || 'TA']
@@ -65,7 +66,7 @@ function artwork(mode: string, caption: string, date: string, location: string, 
   const edition = visitMonth(clean(monthLabel)) || stampDate
   const [year, month] = edition.split('.')
   const issue = edition ? `OURS · ${months[Number(month) - 1]} ${year}` : 'OURS'
-  const heading = passport ? '旅行护照' : couple ? '两个人的纪念卡' :
+  const heading = passport ? '旅行护照' : couple ? clean(extras.milestoneTitle ?? '') || '两个人的纪念卡' :
     clean(editionLabel) || (recap ? issue : '回忆明信片')
   const cities = passport ? (extras.passportCities ?? []).filter(city => clean(city?.name)).map(city => ({
     name: clean(city.name),
@@ -73,7 +74,7 @@ function artwork(mode: string, caption: string, date: string, location: string, 
     firstVisit: visitMonth(clean(city.firstDate ?? '')),
   })) : []
   const pages = Math.max(1, Math.ceil(cities.length / 9))
-  const page = Math.min(extras.page ?? 1, pages)
+  const page = Math.max(1, Math.min(extras.page ?? 1, pages))
   const visibleCities = cities.slice((page - 1) * 9, page * 9)
   const pageLabel = pages > 1 ? `第 ${page} / ${pages} 页` : ''
   const passportSummary = clean(extras.passportSummary ?? '') ||
@@ -82,7 +83,8 @@ function artwork(mode: string, caption: string, date: string, location: string, 
   const monthTitle = clean(monthLabel) || clean(date) || '我们的这一月'
   const namesLabel = names.join(' 与 ')
   return {
-    couple,
+    mode, couple,
+    passportPeriod: clean(extras.passportPeriod ?? ''),
     canLockscreen: supportsLockscreen(mode),
     location: clean(location),
     recap,
@@ -141,6 +143,17 @@ function drawPhoto(ctx: Context, photo: Photo, x: number, y: number, w: number, 
   } finally {
     ctx.restore()
   }
+}
+
+function drawWave(ctx: Context, center: number, top: number, unit: number) {
+  ctx.save()
+  ctx.globalAlpha = 0.78
+  const bars = [6, 11, 16, 22, 16, 11, 6]
+  bars.forEach((bar, index) => {
+    roundedPath(ctx, center + ((index - 3) * 6 - 1) * unit, top + (22 - bar) * unit / 2, 2 * unit, bar * unit, unit)
+    ctx.fill()
+  })
+  ctx.restore()
 }
 
 function drawLockscreen(ctx: Context, art: Artwork, preview: PostcardPreview, crop: number) {
@@ -213,8 +226,26 @@ function drawLockscreen(ctx: Context, art: Artwork, preview: PostcardPreview, cr
     ctx.font = `180px ${serif}`
     const countSize = Math.min(180, Math.floor(550 * 180 / ctx.measureText(art.count).width))
     text(art.count, 1156, countSize, 'text', 550)
-    text('在一起的日子', 1300, 34, 'accent-deep', 540)
+    text(art.heading, 1300, 34, 'accent-deep', 540, 2)
     text(art.since, 1405, 26, 'muted', 520)
+  } else if (!cover && !preview.photoPending) {
+    const copy = art.caption || (art.mediaHint ? '这一刻的声音，留在纸上' : '把这一刻留在纸上')
+    if (art.mediaHint) {
+      ctx.fillStyle = color('accent-deep')
+      drawWave(ctx, center, 708, 2)
+      text(art.mediaHint, 798, 29, 'accent-deep', 668)
+    }
+    const cy = art.mediaHint ? 1110 : 1030
+    for (const [size, limit] of [[62, 3], [56, 4], [50, 5], [46, 6]]) {
+      ctx.font = size + 'px ' + serif
+      const lines = wrapText(s => ctx.measureText(s).width, copy, 672, limit + 1)
+      if (lines.length > limit && limit < 6) continue
+      const body = lines.length > limit ? wrapText(s => ctx.measureText(s).width, copy, 672, limit) : lines
+      ctx.fillStyle = color('text')
+      body.forEach((line, index) => ctx.fillText(line, center, cy + (index - (body.length - 1) / 2) * size * 1.65))
+      break
+    }
+    text([art.date, art.mood].filter(Boolean).join(' · '), 1480, 28, 'muted', 676, 2)
   } else {
     frame(89, 632, 722, 640)
     if (!mount(cover, aperture.x, aperture.y, aperture.width, aperture.height, 0)) {
@@ -246,6 +277,14 @@ function drawCard(ctx: Context, art: Artwork, preview: PostcardPreview, layout: 
   const themeId = getThemeId()
   const color = (name: string) => getThemeColor(`--c-${name}`, themeId)
   const [cover, ...avatars] = preview.photos
+  let drawn = 0
+  function mount(photo: Photo, x: number, y: number, w: number, h: number, r: number) {
+    try {
+      drawPhoto(ctx, photo, x, y, w, h, r)
+      drawn++
+      return true
+    } catch { return false }
+  }
   const hasPhotoFrame = !!cover || preview.photoPending
   const editorial = !art.passport && layout === 'editorial'
   const ruleAlpha = themeId === 'darkroom' ? 0.24 : 0.18
@@ -295,14 +334,11 @@ function drawCard(ctx: Context, art: Artwork, preview: PostcardPreview, layout: 
   }
 
   function photoFrame(x: number, y: number, w: number, h: number, radius: number) {
-    if (cover) {
-      drawPhoto(ctx, cover, x, y, w, h, radius)
-      return
-    }
+    if (cover && mount(cover, x, y, w, h, radius)) return
     ctx.fillStyle = color('surface-soft')
     roundedPath(ctx, x, y, w, h, radius)
     ctx.fill()
-    text('正在冲洗相纸…', y + h / 2 - 9.8, 14, 'muted', 1, w)
+    text(cover ? '照片未加载成功' : '正在冲洗相纸…', y + h / 2 - 9.8, 14, 'muted', 1, w)
   }
 
   function rule(left: number, right: number, y: number) {
@@ -319,7 +355,7 @@ function drawCard(ctx: Context, art: Artwork, preview: PostcardPreview, layout: 
 
   if (art.passport) {
     const edge = 31
-    text('OURS · TRAVEL PASSPORT', 33, 12, 'accent-deep')
+    text(art.passportPeriod || 'OURS · TRAVEL PASSPORT', 33, 12, 'accent-deep')
     text('旅行护照', 53, 23, 'text')
     rule(edge, width - edge, 91)
     rule(edge, width - edge, 95)
@@ -356,15 +392,25 @@ function drawCard(ctx: Context, art: Artwork, preview: PostcardPreview, layout: 
       ctx.globalAlpha = 0.43
       ctx.stroke()
       ctx.globalAlpha = 1
+      // Measure the chord at the far edge of the glyph, inside the inner ink ring.
+      function chord(cy: number, font: number) {
+        const rx = outer - 6 + (shape === 1 ? 3 : 0)
+        const ry = outer - 6 - (shape === 1 ? 6 : 0)
+        const dy = Math.abs(cy) + font * 0.55
+        return shape === 2 ? 2 * rx : 2 * rx * Math.sqrt(Math.max(0, 1 - (dy / ry) ** 2))
+      }
       let size = outer === 62 ? 22 : 16
-      const room = 2 * outer - 20
       ctx.font = size + 'px ' + serif
-      while (size > 13 && ctx.measureText(city.name).width > room) ctx.font = --size + 'px ' + serif
-      const multiline = ctx.measureText(city.name).width > room
-      const lines = measure(city.name, size, multiline ? room - 14 : room, 2)
-      print(lines, multiline ? -28 : -12 - size * 0.7, size, 'accent-deep', 0)
-      text(city.firstVisit || '—', multiline ? 7 : -1, 9, 'muted', 1, 66, 0)
-      text(`${city.count} 篇故事`, multiline ? 18 : 12, 9, 'text', 1, 48, 0)
+      while (size > 13 && ctx.measureText(city.name).width > chord(-11, size)) ctx.font = --size + 'px ' + serif
+      const multiline = ctx.measureText(city.name).width > chord(-11, size)
+      // Without a date, balance the outer edges of the city and count around the stamp centre.
+      const firstY = city.firstVisit ? (multiline ? -18 : -11) : (multiline ? -14 : -6)
+      const room = multiline ? Math.min(2 * outer - 34, chord(firstY, size)) : chord(firstY, size)
+      print(measure(city.name, size, room, 2), firstY - size * 0.7, size, 'accent-deep', 0)
+      const dateY = multiline ? 12 : 5
+      const countY = city.firstVisit ? (multiline ? 22 : 17) : -firstY + (size - 9) / 2
+      if (city.firstVisit) text(city.firstVisit, dateY - 6.3, 9, 'muted', 1, chord(dateY, 9), 0)
+      text(city.count + ' 篇故事', countY - 6.3, 9, 'text', 1, chord(countY, 9), 0)
       ctx.restore()
     })
     if (!art.cities.length) text('旅程从第一枚印章开始', 233, 17, 'muted')
@@ -373,7 +419,7 @@ function drawCard(ctx: Context, art: Artwork, preview: PostcardPreview, layout: 
     rule(edge, width - edge, 420)
     text(art.passportSummary, 436, 15, 'accent-deep', 1, width - edge * 2)
     text(art.namesLabel, 471, 17, 'text', 1, width - edge * 2)
-    return
+    return drawn
   }
 
   const margin = editorial ? 42 : 24
@@ -390,9 +436,7 @@ function drawCard(ctx: Context, art: Artwork, preview: PostcardPreview, layout: 
     art.initials.forEach((initial, index) => {
       const photo = avatars[index]
       const x = (width - 2 * diameter - 21) / 2 + index * (diameter + 21)
-      if (photo) {
-        drawPhoto(ctx, photo, x, avatarTop, diameter, diameter, diameter / 2)
-      } else {
+      if (!photo || !mount(photo, x, avatarTop, diameter, diameter, diameter / 2)) {
         ctx.fillStyle = color('surface-soft')
         roundedPath(ctx, x, avatarTop, diameter, diameter, diameter / 2)
         ctx.fill()
@@ -480,13 +524,7 @@ function drawCard(ctx: Context, art: Artwork, preview: PostcardPreview, layout: 
     const markTop = boxTop + (boxHeight - blockHeight) / 2 - opticalLift
     if (art.mediaHint) {
       ctx.fillStyle = color('accent-deep')
-      ctx.globalAlpha = 0.78
-      const bars = [6, 11, 16, waveHeight, 16, 11, 6]
-      bars.forEach((barHeight, index) => {
-        roundedPath(ctx, width / 2 + (index - 3) * 6 - 1, markTop + (waveHeight - barHeight) / 2, 2, barHeight, 1)
-        ctx.fill()
-      })
-      ctx.globalAlpha = 1
+      drawWave(ctx, width / 2, markTop, 1)
       text(art.mediaHint, markTop + hintOffset, hintSize, 'accent-deep', 1, innerWidth)
     } else {
       text('—', markTop, dashSize, 'accent-deep')
@@ -523,6 +561,7 @@ function drawCard(ctx: Context, art: Artwork, preview: PostcardPreview, layout: 
   ctx.restore()
   ctx.textAlign = 'center'
   text(art.stamp, editorial ? 484 : 483.3, editorial ? 10 : 11, 'accent-deep', 1, stampWidth - 15, stampRight - stampWidth / 2)
+  return drawn
 }
 
 async function loadCardPhoto(canvas: Canvas, source: string, preview: PostcardPreview): Promise<Photo | undefined> {
@@ -615,7 +654,9 @@ interface PostcardPreview {
   photoPending: boolean
   photoFailed: boolean
   requestedPhotos: number
-  lockscreenBlocked: boolean
+  blocked: boolean
+  textOnly: boolean
+  pending: number
   ready: Promise<void>
   aborted: boolean
   cancelMedia: Set<() => void>
@@ -638,6 +679,9 @@ Component({
     mode: { type: String, value: 'moment' },
     title: { type: String, value: '存为相纸明信片' },
     editionLabel: String,
+    milestoneTitle: { type: String, value: '' },
+    expectPhoto: { type: Boolean, value: false },
+    passportPeriod: { type: String, value: '' },
     imageUrl: String,
     caption: String,
     mediaHint: { type: String, value: '' },
@@ -666,13 +710,16 @@ Component({
     cropLabels: [] as string[],
     busy: '',
     photoFailed: false,
+    initialsOnly: false,
+    blocked: false,
+    textOnly: false,
   },
   observers: {
-    'mode, caption, mediaHint, dateLabel, location, moodLabel, author, days, startDate, youName, themName, monthLabel, summaryLine, metaLine, editionLabel, passportCities, passportSummary': function () {
+    'mode, caption, mediaHint, dateLabel, location, moodLabel, author, days, startDate, youName, themName, monthLabel, summaryLine, metaLine, editionLabel, milestoneTitle, passportPeriod, passportCities, passportSummary': function () {
       this.updateArt()
       this.paintPreview()
     },
-    'visible, mode, imageUrl, youAvatar, themAvatar': function (visible: boolean) {
+    'visible, mode, imageUrl, youAvatar, themAvatar, expectPhoto': function (visible: boolean) {
       if (visible) {
         this.refreshPreview()
       } else {
@@ -706,26 +753,31 @@ Component({
     },
   },
   methods: {
-    updateArt(page = 1) {
+    updateArt(page?: number) {
+      const { milestoneTitle, passportPeriod } = this.properties
+      const previous = this.data.art
+      const sameIssue = previous.mode === this.properties.mode && previous.passportPeriod === clean(passportPeriod)
+      page = page ?? (sameIssue ? previous.page : 1)
       const { mode, caption, dateLabel, location, author, days, startDate, youName, themName,
         monthLabel, summaryLine, metaLine, editionLabel, mediaHint, moodLabel, passportCities, passportSummary } = this.properties
       this.setData({ art: artwork(mode, caption, dateLabel, location, author, days, startDate, youName, themName,
-        monthLabel, summaryLine, metaLine, editionLabel, mediaHint, { moodLabel, passportCities, passportSummary, page }) })
+        monthLabel, summaryLine, metaLine, editionLabel, mediaHint, { moodLabel, passportCities, passportSummary, milestoneTitle, passportPeriod, page }) })
     },
     refreshPreview() {
-      if (!previews.has(this)) this.updateArt()
+      if (!previews.has(this)) this.updateArt(1)
       this.setData({ crop: 1, cropLabels: [] })
       cancelPreview(this)
       const { imageUrl, youAvatar, themAvatar, mode } = this.properties
       const inputs = mode === 'passport' ? [] : mode === 'couple' ? ['', clean(youAvatar), clean(themAvatar)] : [clean(imageUrl)]
       if (!supportsLockscreen(mode) && this.data.layout === 'lockscreen') this.setData({ layout: 'classic' })
+      const requestedPhotos = inputs.filter(Boolean).length
       const preview: PostcardPreview = {
         photos: [], photoPending: !!inputs[0], photoFailed: false,
-        requestedPhotos: inputs.filter(Boolean).length, lockscreenBlocked: false,
+        requestedPhotos, pending: requestedPhotos, blocked: false, textOnly: false,
         ready: Promise.resolve(), aborted: false, cancelMedia: new Set(),
       }
       previews.set(this, preview)
-      if (this.data.photoFailed) this.setData({ photoFailed: false })
+      this.setData({ photoFailed: false, blocked: false, textOnly: false })
       preview.ready = (async () => {
         await new Promise<void>(resolve => wx.nextTick(resolve))
         if (previews.get(this) !== preview) return
@@ -741,6 +793,7 @@ Component({
             preview.photoPending = false
             if (mode === 'moment') this.setData({ cropLabels: cropOptions(photo) })
           }
+          preview.pending--
           if (!photo) preview.photoFailed = true
           preview.photos[index] = photo
           this.paintPreview()
@@ -760,16 +813,21 @@ Component({
       if (canvas.width !== targetWidth) canvas.width = targetWidth
       if (canvas.height !== targetHeight) canvas.height = targetHeight
       const context = canvas.getContext('2d')
-      if (!context) return
-      let photoFailed = preview.photoFailed
-      if (lockscreen) {
-        const drawn = drawLockscreen(context, art, preview, this.data.crop)
-        preview.lockscreenBlocked = preview.requestedPhotos > 0 && drawn === 0
-        photoFailed ||= drawn < preview.photos.filter(Boolean).length
-      } else {
-        drawCard(context, art, preview, layout)
+      if (!context) {
+        preview.canvas = undefined
+        return
       }
-      if (photoFailed !== this.data.photoFailed) this.setData({ photoFailed })
+      const drawn = lockscreen ? drawLockscreen(context, art, preview, this.data.crop)
+        : drawCard(context, art, preview, layout)
+      const expected = preview.requestedPhotos > 0 || !!this.properties.expectPhoto
+      const blocked = !art.couple && !preview.textOnly && expected && drawn === 0
+      preview.blocked = blocked
+      const photoFailed = !preview.textOnly && !preview.pending &&
+        (blocked || preview.photoFailed || drawn < preview.requestedPhotos)
+      const initialsOnly = art.couple && photoFailed && drawn === 0
+      if (photoFailed !== this.data.photoFailed || blocked !== this.data.blocked || initialsOnly !== this.data.initialsOnly) {
+        this.setData({ photoFailed, blocked, initialsOnly })
+      }
     },
     onCrop(event: WechatMiniprogram.BaseEvent) {
       const crop = Number(event.currentTarget.dataset.crop)
@@ -788,7 +846,25 @@ Component({
       this.paintPreview()
     },
     onRetryPhoto() {
-      if (!this.data.busy && this.properties.visible && this.data.photoFailed) this.refreshPreview()
+      if (this.data.busy || !this.properties.visible || !this.data.photoFailed) return
+      this.refreshPreview()
+      if (!this.properties.imageUrl && this.properties.expectPhoto) this.triggerEvent('retryphoto')
+    },
+    onTextOnly() {
+      const preview = previews.get(this)
+      const art = this.data.art
+      if (!preview?.blocked || this.data.busy || !this.data.photoFailed) return
+      wx.showModal({
+        title: '改存纯文字版？', content: '这版将不含照片。请确认排版后再保存到相册。', confirmText: '确认切换',
+        success: result => {
+          if (!result.confirm || previews.get(this) !== preview || !preview.blocked || this.data.busy ||
+              !this.properties.visible || this.data.art !== art) return
+          preview.textOnly = true
+          preview.photos = []
+          this.setData({ textOnly: true, cropLabels: [] })
+          this.paintPreview()
+        },
+      })
     },
     onLayoutChange(event: WechatMiniprogram.BaseEvent) {
       const { layout } = event.currentTarget.dataset
@@ -839,7 +915,7 @@ Component({
         const canvas = preview?.canvas
         if (!canvas || !wx.canvasToTempFilePath) throw new Error('无法生成画布')
         const { art, layout } = this.data
-        if (layout === 'lockscreen' && preview?.lockscreenBlocked) {
+        if (preview?.blocked) {
           wx.showToast?.({ title: '照片未加载，请重试', icon: 'none' })
           return
         }

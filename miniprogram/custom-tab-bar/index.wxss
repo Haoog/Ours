@@ -1,4 +1,5 @@
 .tab-bar {
+  color: var(--c-text);
   position: fixed;
   z-index: 20;
   right: 0;
@@ -75,12 +76,13 @@ button.tab-bar__tab.tab-bar__pressed {
   transform: scale(0.978);
 }
 button.tab-bar__compose.tab-bar__pressed .tab-bar__plus { transform: scale(0.96); }
-.quick-mask { position: fixed; inset: 0; z-index: 21; background: rgba(var(--c-shadow-rgb), 0.12); }
+.quick-mask { color: var(--c-text); position: fixed; inset: 0; z-index: 21; background: rgba(var(--c-shadow-rgb), 0.12); }
 .quick-menu {
   position: absolute;
   bottom: calc(clamp(56px, 124rpx, 66px) + env(safe-area-inset-bottom) + 8px);
   left: 62%;
   transform: translateX(-50%);
+  animation: quick-rise 150ms ease-out backwards;
   width: clamp(156px, 336rpx, 200px);
   background: var(--c-paper);
   border: 1rpx solid var(--c-paper-edge);
@@ -102,7 +104,13 @@ button.tab-bar__compose.tab-bar__pressed .tab-bar__plus { transform: scale(0.96)
   background: transparent;
   border-bottom: 1rpx solid var(--c-divider);
 }
+.quick-menu > picker .quick-item { border-bottom: 0; }
+@keyframes quick-rise {
+  from { opacity: 0; transform: translateX(-50%) translateY(10rpx); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
 .quick-menu .quick-item:active { background: var(--c-accent-soft); }
 @media (prefers-reduced-motion: reduce) {
+  .quick-menu { animation: none; }
   .tab-bar__tab, .tab-bar__plus { transition: none; transform: none !important; }
 }

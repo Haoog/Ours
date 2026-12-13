@@ -13,7 +13,7 @@ const DEFAULT_QUOTA = {
   maxMediaPerMoment: 12,
 }
 const QUOTA_FIELDS = ['maxMoments', 'maxStorageBytes', 'maxMediaItems', 'maxMediaPerMoment']
-const USAGE_VERSION = 3
+const USAGE_VERSION = 4
 const USAGE_BATCH_SIZE = 100
 const USAGE_CONCURRENCY = 6
 const MOMENT_USAGE_FIELDS = {
@@ -42,7 +42,7 @@ const MEDIA_SIZE_CACHE_LIMIT = 1000
 const SPACE_LIST_FIELDS = {
   _id: true, createdAt: true, startDate: true, memberA: true, memberB: true,
   licenseId: true, planId: true, status: true, expiresAt: true,
-  quota: true, usage: true, usageVersion: true, picks: true,
+  quota: true, usage: true, usageVersion: true, picks: true, cover: true,
 }
 
 function todayKey() {
@@ -85,6 +85,15 @@ function normalizeQuota(input = {}, legacy = false) {
 function isCollectionMissingError(error) {
   const message = `${error?.message || ''}${error?.errMsg || ''}`
   return /DATABASE_COLLECTION_NOT_EXIST|collection not exist|集合不存在|ResourceNotFound/i.test(message)
+}
+
+function isMissingIndexOrCompatError(error) {
+  const code = String(error?.code || error?.errCode || '')
+  if (/^(?:DATABASE_QUERY_WITHOUT_INDEX|DATABASE_INDEX_NOT_FOUND|MISSING_INDEX|INDEX_NOT_FOUND|QUERY_NOT_SUPPORTED)$/i.test(code)) {
+    return true
+  }
+  const message = `${error?.message || ''} ${error?.errMsg || ''}`
+  return /\b(?:no (?:matching |usable )?index|(?:missing|required) (?:compound )?index|index (?:not found|does not exist|is required|unavailable)|orderBy.*not supported|unsupported.*sort)\b|(?:缺少.*索引|索引不存在|排序.*不支持)/i.test(message)
 }
 
 function nonNegativeInteger(value, fallback = 0) {
@@ -141,6 +150,37 @@ function collectRantFileIDs(rant = {}) {
 
 function countWithFallback(value, fallback) {
   return value != null && Number.isFinite(Number(value)) ? nonNegativeInteger(value) : fallback
+}
+
+function coverUploadPrefix() {
+  const prefix = process.env.OURS_UPLOAD_FILE_ID_PREFIX
+  const env = process.env.TCB_ENV || process.env.SCF_NAMESPACE
+  return typeof prefix === 'string' && /^cloud:\/\/[\w.-]+\/$/.test(prefix) &&
+    (!env || prefix.startsWith(`cloud://${env}.`)) ? prefix : null
+}
+
+function coverPathValid(coupleId, fileID) {
+  if (typeof fileID !== 'string' || fileID.length > 2048 || /\s/.test(fileID)) return false
+  const root = `covers/${coupleId}/`
+  const path = /^cloud:\/\/[\w.-]+\/(.+)$/.exec(fileID)?.[1]
+  return Boolean(path?.startsWith(root) && path.length <= 1024 && /^(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.jpg$/.test(path.slice(root.length)))
+}
+
+function sameEnvCoverFileID(coupleId, fileID) {
+  if (!coverPathValid(coupleId, fileID)) return null
+  const env = process.env.TCB_ENV || process.env.SCF_NAMESPACE
+  return !env || fileID.startsWith(`cloud://${env}.`) ? fileID : null
+}
+
+function coverFileID(coupleId, fileID, deleting = false) {
+  if (!coverPathValid(coupleId, fileID)) return null
+  const prefix = coverUploadPrefix()
+  if (deleting && !prefix) throw new Error('无法核验扉页存储桶，请检查存储配置后重试')
+  return prefix && fileID.startsWith(prefix) ? fileID : null
+}
+
+function coverBytes(cover) {
+  return Number.isSafeInteger(cover?.bytes) && cover.bytes > 0 && cover.bytes <= 307200 ? cover.bytes : 0
 }
 
 function pickPhotoFileID(coupleId, item) {
@@ -275,10 +315,14 @@ function readQueryRows(res, collectionName) {
   return data
 }
 
+function hasValidUsage(couple) {
+  const { usage, usageVersion } = couple || {}
+  return Number(usageVersion) === USAGE_VERSION && ['momentCount', 'mediaItems', 'storageBytes'].every(key =>
+    Number.isSafeInteger(usage?.[key]) && usage[key] >= 0)
+}
+
 async function getSpaceUsage(coupleId, couple) {
-  const { usage, usageVersion } = couple
-  if (Number(usageVersion) === USAGE_VERSION && ['momentCount', 'mediaItems', 'storageBytes'].every(key =>
-    Number.isSafeInteger(usage?.[key]) && usage[key] >= 0)) return normalizeUsage(usage)
+  if (hasValidUsage(couple)) return normalizeUsage(couple.usage)
   const where = { coupleId }
   const [moments, rants] = await Promise.all([
     getOptionalCollectionDocs('moments', where, MOMENT_USAGE_FIELDS),
@@ -295,6 +339,7 @@ async function getSpaceUsage(coupleId, couple) {
     ...rants.map(rant => ({ ids: [...new Set(collectRantFileIDs(rant))], bytes: rant.mediaBytes,
       count: countWithFallback(rant.mediaItems, countRantMedia(rant)) })),
     ...picks,
+    { ids: [], count: 0, bytes: coverBytes(couple.cover) },
   ]
   const sizes = await getStorageSizes(media.flatMap(record => record.ids))
   const incomplete = [...sizes.values()].some(size => size == null)
@@ -411,6 +456,7 @@ function mapSpace(doc, usage = doc?.usage) {
     startDate: doc.startDate || '',
     memberA: doc.memberA || null,
     memberB: doc.memberB || null,
+    cover: sameEnvCoverFileID(documentId(doc), doc.cover?.fileID) ? { fileID: doc.cover.fileID, bytes: coverBytes(doc.cover) } : null,
     licenseId: doc.licenseId || null,
     planId: doc.planId || 'legacy',
     status,
@@ -449,7 +495,8 @@ async function listAccessCodes(payload = {}) {
     Promise.resolve()
       .then(() => db.collection('access_codes').orderBy('createdAt', 'desc').skip(skip).limit(limit).get())
       .then(res => assertReadSucceeded(res, 'access_codes'))
-      .catch(async () => {
+      .catch(async error => {
+        if (!isMissingIndexOrCompatError(error)) throw error
         const all = await getAllCollectionDocs('access_codes')
         all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0) || documentId(b).localeCompare(documentId(a)))
         return { data: all.slice(skip, skip + limit) }
@@ -670,7 +717,8 @@ async function listSpaces(payload = {}) {
     Promise.resolve()
       .then(() => db.collection('couples').field(SPACE_LIST_FIELDS).orderBy('createdAt', 'desc').orderBy('_id', 'desc').skip(skip).limit(limit).get())
       .then(res => assertReadSucceeded(res, 'couples'))
-      .catch(async () => {
+      .catch(async error => {
+        if (!isMissingIndexOrCompatError(error)) throw error
         const all = await getAllCollectionDocs('couples', SPACE_LIST_FIELDS)
         all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0) || documentId(b).localeCompare(documentId(a)))
         return { data: all.slice(skip, skip + limit) }
@@ -767,7 +815,8 @@ async function listMoments(payload = {}) {
     Promise.resolve()
       .then(() => query.field(MOMENT_LIST_FIELDS).orderBy('momentDate', 'desc').orderBy('createdAt', 'desc').orderBy('_id', 'desc').skip(skip).limit(limit).get())
       .then(res => assertReadSucceeded(res, 'moments'))
-      .catch(async () => {
+      .catch(async error => {
+        if (!isMissingIndexOrCompatError(error)) throw error
         const all = await getCollectionDocs('moments', { coupleId }, MOMENT_LIST_FIELDS)
         all.sort((a, b) => String(b.momentDate || '').localeCompare(String(a.momentDate || '')) || (b.createdAt || 0) - (a.createdAt || 0) || documentId(b).localeCompare(documentId(a)))
         return { data: all.slice(skip, skip + limit) }
@@ -822,6 +871,7 @@ async function listRecords(payload = {}) {
     rows = readQueryRows(res, collectionName)
   } catch (error) {
     if (isCollectionMissingError(error)) return []
+    if (!isMissingIndexOrCompatError(error)) throw error
     const docs = await getOptionalCollectionDocs(collectionName, { coupleId })
     rows = docs.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0) ||
       documentId(b).localeCompare(documentId(a))).slice(0, limit)
@@ -869,8 +919,10 @@ async function removeDocuments(collectionName, documents) {
 
 function collectSpaceFileIDs(coupleId, couple, moments, rants) {
   const ids = []
-  const push = fileID => {
+  const push = (fileID, coverOnly = false) => {
     if (typeof fileID !== 'string' || !fileID.startsWith('cloud://')) return
+    if (coverFileID(coupleId, fileID, true)) { ids.push(fileID); return }
+    if (coverOnly) return
     const allowed = [`moments/${coupleId}/`, `avatars/${coupleId}/`, `backups/${coupleId}/`]
     const separator = fileID.indexOf('/', 'cloud://'.length)
     const path = separator < 0 ? '' : fileID.slice(separator + 1)
@@ -886,6 +938,10 @@ function collectSpaceFileIDs(coupleId, couple, moments, rants) {
   for (const item of couple?.picks || []) push(pickPhotoFileID(coupleId, item))
   push(couple?.memberA?.avatarUrl)
   push(couple?.memberB?.avatarUrl)
+  if (coverPathValid(coupleId, couple?.cover?.fileID) && !coverFileID(coupleId, couple.cover.fileID, true)) {
+    throw new Error('历史扉页文件与当前存储配置桶不一致，请检查存储配置后重试')
+  }
+  push(couple?.cover?.fileID, true)
   const collectBackupRefs = entry => {
     if (!entry || typeof entry !== 'object') return
     push(entry.fileID)
@@ -901,8 +957,18 @@ function collectSpaceFileIDs(coupleId, couple, moments, rants) {
     if (!task) continue
     collectBackupRefs(task)
     push(task.backupPinsFileID)
-    for (const fileID of task.fileIDs || []) push(fileID)
-    if (bucketPrefix(uploadPrefix) && typeof task.cloudPath === 'string') push(uploadPrefix + task.cloudPath)
+    for (const fileID of task.fileIDs || []) {
+      if (task.unverifiedCoverBucket && coverPathValid(coupleId, fileID) && !coverFileID(coupleId, fileID, true)) {
+        throw new Error('待清理历史扉页与当前存储配置桶不一致，请检查存储配置后重试')
+      }
+      push(fileID)
+    }
+    if (typeof task.cloudPath === 'string') {
+      if (task.cloudPath.startsWith(`covers/${coupleId}/`) && !coverUploadPrefix()) {
+        throw new Error('无法核验扉页上传路径，请检查存储配置后重试')
+      }
+      if (bucketPrefix(uploadPrefix)) push(uploadPrefix + task.cloudPath)
+    }
     const artifacts = task.backupArtifacts
     if (!artifacts || !bucketPrefix(artifacts.prefix) || !/^[a-f0-9]{24}$/.test(artifacts.id) ||
         !Number.isSafeInteger(artifacts.batches) || artifacts.batches < 1) continue

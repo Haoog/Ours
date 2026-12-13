@@ -60,7 +60,7 @@
 .avatar-pick::after, .page .btn-action::after { border: 0; }
 .avatar-pick__img { width: 100%; height: 100%; border-radius: 50%; }
 .field__val { font-size: 27rpx; font-variant-numeric: tabular-nums; color: var(--c-text); }
-.setup-tip {
+.setup-tip, .setup-submit-error {
   margin: 22rpx 8rpx 26rpx;
   padding: 0;
   text-align: center;
@@ -71,7 +71,7 @@
   font-size: 25rpx;
   line-height: 1.55;
 }
-.setup-tip--alert {
+.setup-tip--alert, .setup-submit-error {
   padding: 16rpx 22rpx;
   border-radius: 18rpx;
   background: var(--c-accent-soft);
@@ -89,3 +89,9 @@
   text-align: center;
 }
 .page .btn-action--ghost { border: 0; background: var(--c-surface-soft); color: var(--c-accent-deep); }
+.page .btn-action--ghost[disabled] {
+  color: var(--c-muted);
+  background: var(--c-surface-soft);
+  border-color: var(--c-divider);
+  box-shadow: none;
+}

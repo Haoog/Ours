@@ -315,7 +315,7 @@ function validateManifest(manifest) {
 // mentioning a cloud:// URL is not itself a media reference.
 function validateReferences(records, manifestByID) {
   const references = new Set();
-  const previews = new Set();
+  const optionalMedia = new Set();
   function add(value, required = false) {
     if (value === undefined || value === null || value === '') {
       if (required) fail('MEDIA', '记录中的媒体条目缺少文件引用。');
@@ -339,13 +339,18 @@ function validateReferences(records, manifestByID) {
     for (const item of list(record, 'imagePreviews')) {
       if (!isObject(item) || !images.includes(item.image) || images.includes(item.fileID) ||
           typeof item.fileID !== 'string' || !item.fileID.startsWith('cloud://')) fail('MEDIA', '记录中的列表预览引用无效。');
-      previews.add(item.fileID);
+      optionalMedia.add(item.fileID);
     }
     for (const value of list(record, 'videos')) add(value, true);
     add(record.videoCover);
     for (const item of list(record, 'livePhotos')) {
       if (!isObject(item)) fail('MEDIA', '记录中的实况照片引用无效。');
-      add(item.cover, true); add(item.video, true);
+      for (const value of [item.cover, item.video]) {
+        if (value === undefined || value === null || value === '') continue;
+        if (typeof value !== 'string') fail('MEDIA', '记录包含无法识别的媒体引用。');
+        if (!value.startsWith('cloud://')) fail('MEDIA', '记录包含未打包的外部或本地媒体引用，备份无法完整离线迁移。');
+        optionalMedia.add(value);
+      }
     }
     for (const item of list(record, 'voices')) {
       if (!isObject(item)) fail('MEDIA', '记录中的语音引用无效。');
@@ -361,10 +366,35 @@ function validateReferences(records, manifestByID) {
     if (typeof avatar === 'string' && avatar && !avatar.startsWith('cloud://')) unpackedAvatars++;
     else add(avatar);
   }
-  for (const id of references) if (!manifestByID.has(id)) fail('MEDIA', '记录引用的媒体未列入清单。');
-  for (const id of manifestByID.keys()) if (!references.has(id) && !previews.has(id)) fail('MEDIA', '媒体清单包含记录中未引用的文件。');
-  for (const id of references) previews.delete(id);
-  return { optionalPreviews: previews, unpackedAvatars };
+  const sourceIds = new Set();
+  for (const key of RECORD_LISTS) {
+    for (const item of records[key]) {
+      if (typeof item.coupleId === 'string' && item.coupleId.trim()) sourceIds.add(item.coupleId.trim());
+    }
+  }
+  for (const candidate of [records.space?.id, records.space?._id]) {
+    if (typeof candidate === 'string' && candidate.trim()) sourceIds.add(candidate.trim());
+  }
+  const cover = records.space.cover;
+  if (cover != null) {
+    const match = typeof cover.fileID === 'string'
+      ? /^cloud:\/\/[\w.-]+\/covers\/([\w-]+)\/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.jpg$/.exec(cover.fileID)
+      : null;
+    if (!isObject(cover) || !match || cover.fileID.length > WX_IMPORT_LIMITS.maxFileIDChars) {
+      fail('MEDIA', '空间扉页封面引用无效。');
+    }
+    if (sourceIds.size > 1 || (sourceIds.size === 1 && !sourceIds.has(match[1]))) {
+      fail('MEDIA', '空间扉页封面与记录来源空间不一致。');
+    }
+    optionalMedia.add(cover.fileID);
+  }
+  // A shared ID must still satisfy every required original, even if labelled as a derivative too.
+  for (const id of references) {
+    if (!manifestByID.has(id)) fail('MEDIA', '记录引用的媒体未列入清单。');
+    optionalMedia.delete(id);
+  }
+  for (const id of manifestByID.keys()) if (!references.has(id) && !optionalMedia.has(id)) fail('MEDIA', '媒体清单包含记录中未引用的文件。');
+  return { optionalMedia, unpackedAvatars };
 }
 
 /**
@@ -386,7 +416,7 @@ export async function parseWxBackup(selectedFiles) {
   }
   if (!files.length) fail('INVALID_INPUT', '请选择全部备份分卷。');
 
-  let recordsBytes, manifestBytes, records, manifest, manifestIndex, optionalPreviews, unpackedAvatars, expectedParts, batch;
+  let recordsBytes, manifestBytes, records, manifest, manifestIndex, optionalMedia, unpackedAvatars, expectedParts, batch;
   let totalEntries = 0, totalMediaBytes = 0;
   const seenParts = new Set(), mediaEntries = new Map();
   for (const blob of files) {
@@ -423,11 +453,11 @@ export async function parseWxBackup(selectedFiles) {
       recordsBytes = thisRecords; manifestBytes = thisManifest;
       records = parseJSON(recordsBytes, 'records.json'); validateRecords(records);
       manifest = parseJSON(manifestBytes, 'media-manifest.json'); manifestIndex = validateManifest(manifest);
-      ({ optionalPreviews, unpackedAvatars } = validateReferences(records, manifestIndex.byID));
+      ({ optionalMedia, unpackedAvatars } = validateReferences(records, manifestIndex.byID));
     } else if (!equalBytes(recordsBytes, thisRecords) || !equalBytes(manifestBytes, thisManifest)) {
       fail('PARTS', '各分卷的记录或完整媒体清单不一致。');
     }
-    const requiredMissing = status.missing.filter(item => !optionalPreviews.has(item?.fileID));
+    const requiredMissing = status.missing.filter(item => !optionalMedia.has(item?.fileID));
     if (requiredMissing.length) {
       fail('PARTS', `第 ${status.part + 1} 卷有 ${requiredMissing.length} 个媒体缺失，无法导入此批次。请查看卷内的 backup-status.json，恢复源文件后重新生成备份。`);
     }
@@ -448,20 +478,21 @@ export async function parseWxBackup(selectedFiles) {
   for (const item of manifest) {
     const archived = mediaEntries.get(item.path);
     if (!archived) {
-      if (optionalPreviews.has(item.fileID)) continue;
+      if (optionalMedia.has(item.fileID)) continue;
       fail('MEDIA', '备份缺少媒体清单中的文件。');
     }
     const { blob, entry } = archived;
     await verifyMediaCRC(blob, entry);
     mediaByFileID.set(item.fileID, Blob.prototype.slice.call(blob, entry.dataOffset, entry.dataOffset + entry.size));
   }
-  const allKnownMediaReferencesPresent = [...optionalPreviews].every(id => mediaByFileID.has(id));
+  const allKnownMediaReferencesPresent = [...optionalMedia].every(id => mediaByFileID.has(id));
   return {
     records, manifest, mediaByFileID, parts: expectedParts, limits: WX_IMPORT_LIMITS,
     ...(batch ? { batch } : {}),
     checks: Object.freeze({ zipCRC32: true, allKnownMediaReferencesPresent, crossBackupIdentityVerified: !!batch, mediaAuthenticityVerified: false }),
     warnings: [
-      '已检查小程序已知媒体字段和云端头像。自定义字段可能含有未识别的引用。',
+      (records.space.cover && !mediaByFileID.has(records.space.cover.fileID) ? '文件缺失，已跳过空间扉页封面。' : '') +
+        '已检查小程序已知媒体字段和云端头像。自定义字段可能含有未识别的引用。',
       ...(unpackedAvatars ? [`${unpackedAvatars} 个历史头像未打包。网页版会跳过这些头像，回忆仍可预览。`] : []),
       ...(batch ? [] : ['旧备份没有可靠的跨卷备份标识；即使记录和清单相同，也无法保证分卷来自同一次备份。']),
       '媒体没有可信内容哈希；ZIP CRC-32 只能发现常见损坏，不能证明媒体内容真实或未被篡改。',

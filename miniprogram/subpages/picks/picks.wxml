@@ -1,5 +1,5 @@
 <view class="picks {{dark ? 'picks-dark' : ''}}" style="{{themeStyle}}">
-  <nav-bar borderless="{{true}}">
+  <nav-bar divider="{{false}}">
     <button class="picks-button picks-back" bindtap="onBack" aria-label="返回" hover-class="u-press">
       <ui-icon name="chevron-left" color="text" size="34" aria-hidden="{{true}}" />
     </button>
@@ -33,10 +33,11 @@
         <text wx:elif="{{pool.length}}">筒里有 <text class="picks-stage-count picks-serif">{{pool.length}}</text> 支签</text>
         <text wx:else>{{mode.id === 'wishes' ? '还没有未赴之约' : '筒里还空着'}}</text>
       </view>
-      <button wx:if="{{!loading && error}}" class="picks-button picks-primary picks-shake" bindtap="refresh" hover-class="u-press">重新加载</button>
+      <button wx:if="{{!loading && error}}" class="picks-button picks-primary picks-shake" bindtap="refresh" hover-class="u-press">{{ready ? '重新加载' : '恢复连接'}}</button>
+      <button wx:elif="{{single && !loading}}" class="picks-button picks-primary picks-shake" bindtap="invitePartner" disabled="{{navigating}}" hover-class="u-press">邀请 TA</button>
       <button wx:elif="{{ready && !loading && !pool.length && mode.id === 'wishes'}}" class="picks-button picks-primary picks-shake" bindtap="openWishes" hover-class="u-press">去心愿清单</button>
       <button wx:elif="{{ready && !loading && !pool.length}}" class="picks-button picks-primary picks-shake" bindtap="openEditor" disabled="{{busy}}" hover-class="u-press">放入第一支签</button>
-      <button wx:else class="picks-button picks-primary picks-shake" bindtap="shake" disabled="{{drawing || loading || busy || !ready}}" hover-class="u-press">
+      <button wx:else class="picks-button picks-primary picks-shake" bindtap="shake" disabled="{{drawing || busy || navigating || !drawable}}" hover-class="u-press">
         <text aria-hidden="{{true}}" class="picks-shake-mark">✧</text>{{drawing ? '摇签中…' : '摇一签'}}
       </button>
     </view>
@@ -99,11 +100,11 @@
         </view>
         <view class="picks-perforation" aria-hidden="{{true}}" />
         <view class="picks-ticket-stub">
-          <button class="picks-button picks-secondary" bindtap="shake" disabled="{{navigating}}" hover-class="u-press">再摇一签</button>
-          <button class="picks-button picks-primary" bindtap="takeResult" disabled="{{navigating}}" hover-class="u-press">就定这个 · 收下</button>
+          <button class="picks-button picks-secondary" bindtap="shake" disabled="{{navigating || busy || !drawable}}" hover-class="u-press">再摇一签</button>
+          <button class="picks-button picks-primary" bindtap="takeResult" disabled="{{navigating || busy || !drawable}}" hover-class="u-press">就定这个 · 收下</button>
         </view>
       </view>
-      <button class="picks-button picks-memory" bindtap="writeMemory" disabled="{{navigating}}" hover-class="u-press">
+      <button class="picks-button picks-memory" bindtap="writeMemory" disabled="{{navigating || busy || !drawable}}" hover-class="u-press">
         {{navigating ? '正在打开…' : mode.id === 'wishes' ? '去赴约记回忆' : '去记成回忆'}}
         <ui-icon name="chevron-right" color="accent" size="24" aria-hidden="{{true}}" />
       </button>
@@ -123,11 +124,11 @@
         <view class="picks-address-field">
           <input class="picks-input" value="{{form.address}}" maxlength="120" cursor-spacing="36" placeholder="街道、商场或门牌" placeholder-class="picks-placeholder"
             aria-label="地址" data-field="address" bindinput="editText" disabled="{{busy || picking}}" />
-          <button class="picks-button picks-secondary" bindtap="chooseLocation" disabled="{{busy || picking}}" hover-class="u-press">地图选点</button>
+          <button class="picks-button picks-secondary" bindtap="chooseLocation" disabled="{{busy || picking}}" hover-class="u-press">{{form.latitude !== null ? '重新选点' : '地图选点'}}</button>
         </view>
         <view wx:if="{{form.latitude !== null && form.longitude !== null}}" class="picks-coordinate">
-          <text>已标记地图位置</text>
-          <button class="picks-button picks-text-button" bindtap="clearCoordinates" disabled="{{busy || picking}}" hover-class="u-press">清除坐标</button>
+          <text>{{form.addressEdited ? '地图定位仍在原位置' : '已标记地图位置'}}</text>
+          <button class="picks-button picks-text-button" bindtap="clearCoordinates" disabled="{{busy || picking}}" hover-class="u-press">清除定位</button>
         </view>
       </view>
       <view class="picks-field">
@@ -142,7 +143,7 @@
       </view>
       <view class="picks-field">
         <text>备注 <text class="picks-optional">选填</text></text>
-        <textarea class="picks-input picks-note-input" value="{{form.note}}" maxlength="120" cursor-spacing="36" placeholder="招牌必点、想看的理由…" placeholder-class="picks-placeholder"
+        <textarea class="picks-input picks-note-input" fixed="{{true}}" value="{{form.note}}" maxlength="120" cursor-spacing="36" placeholder="招牌必点、想看的理由…" placeholder-class="picks-placeholder"
           aria-label="备注" data-field="note" bindinput="editText" disabled="{{busy || picking}}" />
       </view>
       <view class="picks-form-actions">

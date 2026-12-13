@@ -17,6 +17,7 @@ function compile(path) {
 }
 
 const moments = compile('miniprogram/pages/moments/moments.ts')
+const embeddedMapScript = compile('miniprogram/subpages/map/components/embedded-map/embedded-map.ts')
 const compose = compile('miniprogram/pages/compose/compose.ts')
 const momentsListState = compile('miniprogram/services/moments-list-state.ts')
 const momentDetail = compile('miniprogram/pages/moment-detail/moment-detail.ts')
@@ -31,8 +32,9 @@ const haptics = compile('miniprogram/utils/haptics.ts')
 const format = compile('miniprogram/services/format.ts')
 const tags = compile('miniprogram/utils/tags.ts')
 const placeLabels = {}
-compile('miniprogram/components/footprint-map/place-labels.ts').runInNewContext({ exports: placeLabels })
+compile('miniprogram/utils/place-labels.ts').runInNewContext({ exports: placeLabels })
 const momentsWxml = fs.readFileSync('miniprogram/pages/moments/moments.wxml', 'utf8')
+const embeddedMapWxml = fs.readFileSync('miniprogram/subpages/map/components/embedded-map/embedded-map.wxml', 'utf8')
 const composeWxml = fs.readFileSync('miniprogram/pages/compose/compose.wxml', 'utf8')
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const [, switchView] = momentsWxml.match(/data-mode="recap" bindtap="(\w+)"/)
@@ -76,10 +78,10 @@ if (process.platform !== 'win32' && !(fs.statSync(compiler).mode & 0o100)) {
   fs.chmodSync(compiler, (fs.statSync(compiler).mode & 0o777) | 0o100)
 }
 const templates = ['moments', 'compose', 'moment-detail', 'profile', 'home'].map(page => `pages/${page}/${page}.wxml`)
-templates.push('pages/moment-detail/components/live-photo/live-photo.wxml', 'components/thumbnail-image/thumbnail-image.wxml')
+templates.push('pages/moment-detail/components/live-photo/live-photo.wxml', 'components/thumbnail-image/thumbnail-image.wxml', 'subpages/map/components/embedded-map/embedded-map.wxml')
 const view = vm.createContext({ window: {}, console })
 vm.runInContext(execFileSync(compiler, ['-d', '-cc', '0', ...templates], { cwd: mini, encoding: 'utf8' }), view)
-const [renderMoments, renderCompose, renderDetail, renderProfile, renderHome, renderLivePhoto, renderThumbnail] =
+const [renderMoments, renderCompose, renderDetail, renderProfile, renderHome, renderLivePhoto, renderThumbnail, renderEmbeddedMap] =
   templates.map(template => view.$gwx(template))
 const nodes = node => typeof node === 'object' ? [node, ...node.children.flatMap(nodes)] : []
 const withClass = (node, name) => node.attr?.class?.split(/\s+/).includes(name)
@@ -169,6 +171,14 @@ function tapMomentsControl(list, node) {
     .filter(([key]) => key.startsWith('data-'))
     .map(([key, value]) => [key.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), value]))
   return list[handler]({ currentTarget: { dataset } })
+}
+function visibleAlbumPhotos(list) {
+  const photos = Array.from(list.feedAlbumPhotos)
+  const keys = nodes(renderMoments(list.data)).filter(node => node.attr?.bindtap === 'onTapAlbumPhoto')
+    .map(node => node.attr['data-photo-key'])
+  assert.equal(list.data.feedAlbumCount, photos.length)
+  assert.deepEqual(keys, photos.map(photo => JSON.stringify([photo.id, photo.original])))
+  return photos
 }
 async function openCollectionPhotos(list, handler) {
   const control = name => nodes(renderMoments(list.data)).find(node => node.attr?.bindtap === name)
@@ -265,7 +275,10 @@ function scenario({
         return { places, cities: [] }
       },
       mapPlaceCoverUrl: () => '',
+      getMapPlaceStory: async place => place,
       getSelectedMapPlaceStory: async place => place,
+      rememberMapPlaceCoverFailure() {},
+      sameMapPlaceCover: () => false,
       resolveMapPlaceCover: async () => '',
       hideAutomaticCheckins(page) {
         const items = page.items.filter(item => item.kind !== 'system' || item.systemKind !== 'checkin')
@@ -331,6 +344,22 @@ function scenario({
         return true
       },
     },
+    './compose-draft-writer': {
+      newPublishId: () => 'new-request', waitForComposeDraftSave: waitForDraftSave,
+      saveComposeDraft: async snapshot => {
+        const draft = structuredClone(snapshot)
+        saves.push(draft)
+        return { draft, isCurrent: () => true }
+      },
+      clearComposeDraft: (...args) => {
+        draftClears.push(args)
+        const [requestId, id, , draftId] = args
+        const key = draftId || id
+        if (drafts[key]?.requestId !== requestId) return false
+        delete drafts[key]
+        return true
+      },
+    },
     '../../services/date': dateExports,
     '../../utils/moment-time': momentTimeExports,
     '../../utils/cloud-url-cache': { resolveCloudUrls, peekCachedUrl, invalidateCachedUrl },
@@ -361,7 +390,7 @@ function scenario({
   modules['../../services/format'] = formatExports
   modules['../../utils/tags'] = tagsExports
   modules['../../utils/moments-timeline'] = timelineExports
-  modules['../../components/footprint-map/place-labels'] = placeLabels
+  modules['../../utils/place-labels'] = placeLabels
   const wx = {
     stopPullDownRefresh: () => { stoppedRefreshes++ },
     showShareMenu: ({ menus }) => shareMenus.push(Array.from(menus)),
@@ -437,6 +466,7 @@ function scenario({
     }
     Object.assign(modules['../../services/store'], realReads)
   }
+  modules['./detail-store'] = modules['../../services/store']
   function page(script) {
     let definition
     script.runInNewContext({
@@ -487,8 +517,98 @@ function scenario({
       detach: () => definition.lifetimes.detached.call(component),
     }
   }
+  function mountEmbeddedMap(host) {
+    let compDef
+    const compModules = {
+      '../../../../services/session': modules['../../services/session'],
+      '../../../../utils/haptics': modules['../../utils/haptics'],
+      '../../../../utils/place-labels': modules['../../utils/place-labels'],
+      '../../map-store': modules['../../services/store'],
+    }
+    embeddedMapScript.runInNewContext({
+      Component: value => { compDef = value },
+      exports: {},
+      require: name => {
+        assert.ok(Object.hasOwn(compModules, name), `unexpected embedded-map import ${name}`)
+        return compModules[name]
+      },
+      Date: Clock,
+      wx,
+    })
+    const embeddedMap = {
+      properties: Object.fromEntries(Object.entries(compDef.properties).map(([k, v]) => [k, structuredClone(v.value)])),
+      data: structuredClone(compDef.data),
+      setData(patch, callback) {
+        for (const [key, value] of Object.entries(patch)) {
+          const row = /^mapPlaceChips\[(\d+)\]$/.exec(key)
+          if (row) this.data.mapPlaceChips[Number(row[1])] = value
+          else this.data[key] = value
+        }
+        callback?.()
+      },
+      triggerEvent(name, detail) {
+        const events = {
+          ready: 'onEmbeddedMapReady', read: 'onEmbeddedMapRead', placeselect: 'onEmbeddedMapPlaceSelect',
+          openfootprint: 'onEmbeddedMapOpenFootprint', openplace: 'onEmbeddedMapOpenPlace',
+          openstory: 'onEmbeddedMapOpenStory', recordvisit: 'onEmbeddedMapRecordVisit', compose: 'onTapCompose',
+        }
+        if (events[name] && typeof host[events[name]] === 'function') host[events[name]]({ detail })
+      },
+      ...compDef.methods,
+      _attached: false,
+      syncFromHost() {
+        const prev = { ...this.properties }
+        this.properties.active = host.data.bootState === 'ready' && host.data.viewMode === 'map'
+        this.properties.themeId = host.data.themeId
+        this.properties.deletedMoments = host.data.deletedMoments
+        this.properties.refreshToken = host.data.embeddedMapRefreshToken
+        this.properties.invalidateToken = host.data.embeddedMapInvalidateToken
+        this.properties.checkToken = host.data.embeddedMapCheckToken
+        this.properties.resetToken = host.data.embeddedMapResetToken
+        this.properties.hideToken = host.data.embeddedMapHideToken
+        this.properties.restorePlaceId = host.data.embeddedMapRestorePlaceId
+        this.properties.restoreToken = host.data.embeddedMapRestoreToken
+        this.properties.mountAttempt = host.data.embeddedMapAttempt
+        if (!this._attached && host.data.embeddedMapActivated) {
+          this._attached = true
+          compDef.lifetimes.attached.call(this)
+        } else if (this._attached) {
+          if (this.properties.mountAttempt !== prev.mountAttempt) compDef.observers.mountAttempt.call(this, this.properties.mountAttempt)
+          if (this.properties.active !== prev.active) compDef.observers.active.call(this, this.properties.active)
+          if (this.properties.resetToken !== prev.resetToken) compDef.observers.resetToken.call(this, this.properties.resetToken)
+          if (this.properties.invalidateToken !== prev.invalidateToken) compDef.observers.invalidateToken.call(this, this.properties.invalidateToken)
+          if (this.properties.checkToken !== prev.checkToken) compDef.observers.checkToken.call(this, this.properties.checkToken)
+          if (this.properties.refreshToken !== prev.refreshToken) compDef.observers.refreshToken.call(this, this.properties.refreshToken)
+          if (this.properties.hideToken !== prev.hideToken) compDef.observers.hideToken.call(this, this.properties.hideToken)
+          if (this.properties.restoreToken !== prev.restoreToken) compDef.observers.restoreToken.call(this, this.properties.restoreToken)
+        }
+      },
+      detach() {
+        if (this._attached) {
+          this._attached = false
+          compDef.lifetimes.detached.call(this)
+        }
+      },
+    }
+    return embeddedMap
+  }
   function openMoments({ filtersOpen = true } = {}) {
     const list = Object.assign(page(moments), { route: 'pages/moments/moments' })
+    const embeddedMap = mountEmbeddedMap(list)
+    list.embeddedMap = embeddedMap
+    list.selectComponent = selector => selector === '#embedded-map' ? embeddedMap : null
+    const baseSetData = list.setData
+    list.setData = function (values, rendered) {
+      baseSetData.call(this, values, () => {
+        embeddedMap.syncFromHost()
+        rendered?.()
+      })
+    }
+    const baseOnUnload = list.onUnload
+    list.onUnload = function () {
+      embeddedMap.detach()
+      return baseOnUnload.call(this)
+    }
     list.setData({ timelineFiltersOpen: filtersOpen })
     pages.at(-1)?.onHide?.()
     pages.splice(0, pages.length, list)
@@ -547,7 +667,7 @@ function scenario({
     openCompose, openDetail, tapRecap, openMoments, destinations, toasts, posts, edits, saves, draftReads, draftClears,
     openProfile: () => openPage('/pages/profile/profile', profile, '/pages/profile/profile'),
     openHome: () => openPage('/pages/home/home', home, '/pages/home/home'),
-    modals, startDateWrites,
+    modals, startDateWrites, wx,
     pages, backCalls, restoredScroll, detailReads, neighborReads, shareMenus, mountLivePhoto, navigations,
     nativeBack: () => wx.navigateBack(), get foreground() { return foreground },
     closeLastDetail: () => navigations.at(-1)?.events?.momentDetailClosed?.(),
@@ -1366,7 +1486,10 @@ const cases = {
     const fresh = [preview('new-a', 'https://example.invalid/new'), preview('new-b')]
     const test = scenario({ recordsBySpace: { space: [old] } })
     const list = await openRecap(test)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const shown = () => {
       const cover = frame().find(node => withClass(node, 'recap-cover') && node.attr['data-key'] === '2026-11')
       return {
@@ -1403,7 +1526,10 @@ const cases = {
       return []
     })
     const list = await openRecap(test)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const state = () => {
       const cover = frame().find(node => withClass(node, 'recap-cover') && node.attr['data-key'] === '2026-11')
       return {
@@ -1780,7 +1906,10 @@ const cases = {
     const list = test.openMoments()
     await list.onShow()
     await tick()
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const cards = () => frame().filter(node => node.attr?.['data-detail-scope'] === 'onThisDay')
     assert.equal(cards().length, 8)
     assert.match(text(cards()[0]), /2024 年/)
@@ -1951,7 +2080,10 @@ const cases = {
       },
     })
     const list = await openRecap(test)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const heading = () => frame().find(node => withClass(node, 'recap-diary-day__pair'))
     const cards = () => frame().filter(node => node.attr?.bindtap === 'onTapRecapSameDay')
     assert.equal(heading(), undefined)
@@ -2028,7 +2160,10 @@ const cases = {
           ...(requested ? { sameDayStatus: 'complete', sameDay: pairs } : {}) } : {},
     })
     const list = await openRecap(h)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const shortcut = () => frame().find(node => node.attr?.bindtap === 'onJumpToRecapSection' &&
       node.attr['data-section'] === 'recorded-days')
     try {
@@ -2249,7 +2384,10 @@ const cases = {
     selectYear(list, list.data.recapYears.indexOf(2024))
     selectMonth(list, 6)
     await tick()
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const notice = () => frame().filter(node => withClass(node, 'recap-compose-note'))
     const beforeActions = recapActions(list).map(text)
     const beforeNotes = notice()
@@ -2390,13 +2528,13 @@ const cases = {
     assert.ok(list.data.rows.length > 0)
     switchTo(list, 'map')
     await tick()
-    assert.equal(list.data.mapEmpty, true)
+    assert.equal(list.embeddedMap.data.mapEmpty, true)
     assert.equal(test.mapReads, 1)
 
-    const [, tapCompose] = momentsWxml.match(/<empty-state class="map-empty__illustration"[^>]*bind:action="(\w+)"/)
+    const [, tapCompose] = embeddedMapWxml.match(/<empty-state class="map-empty__illustration"[^>]*bind:action="(\w+)"/)
     const [, pickLocation] = composeWxml.match(/bindtap="(onPickLocation)"/)
     for (const withLocation of [false, true]) {
-      list[tapCompose]()
+      list.embeddedMap[tapCompose]()
       const form = await test.openCompose(test.destinations.at(-1))
       if (withLocation) form[pickLocation]()
       form.onContentInput({ detail: { value: '记一条回忆' } })
@@ -2407,10 +2545,10 @@ const cases = {
       assert.equal(test.destinations.at(-1), '/pages/moments/moments')
       await list.onShow()
       assert.equal(list.data.viewMode, 'map')
-      assert.equal(list.data.mapEmpty, !withLocation)
+      assert.equal(list.embeddedMap.data.mapEmpty, !withLocation)
     }
     assert.equal(test.mapReads, 3)
-    assert.equal(list.data.places[0].name, '第一站')
+    assert.equal(list.embeddedMap.data.places[0].name, '第一站')
   },
   async 'round 69 a partial signing fallback keeps a usable thumbnail alongside fresh previews'() {
     const test = scenario()
@@ -2685,7 +2823,10 @@ const cases = {
       test.responses.set('2026-11', () => entries)
       test.responses.set('2026-10', () => [{ ...preview('october', october), momentDate: '2026-10-20' }])
       const list = await openRecap(test)
-      const frame = () => nodes(renderMoments(list.data))
+      const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
       const sources = () => [recapCover(list)?.attr.src ?? '', frame().find(node =>
         withClass(node, 'recap-cover__image') && node.attr['data-month'] === 11)?.attr.src ?? '']
       const retry = part => frame().find(node => node.attr?.['data-part'] === part)
@@ -2776,7 +2917,10 @@ const cases = {
       test.responses.set('2026-11', () => cached)
       test.responses.set('2026-10', () => [{ ...preview('october'), momentDate: '2026-10-20' }])
       const list = await openRecap(test)
-      const frame = () => nodes(renderMoments(list.data))
+      const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
       const control = (part = kind) => frame().find(node => part === 'banner' ?
         node.attr?.bindtap === 'onRetrySecondary' && withClass(node, 'err-banner') : node.attr?.['data-part'] === part)
       const ids = () => frame().filter(node => node.attr?.['data-detail-scope'] === 'recap').map(node => node.attr['data-id'])
@@ -3134,7 +3278,10 @@ const cases = {
     const records = [last, october]
     const test = scenario({ recordsBySpace: { space: records } })
     const list = await openRecap(test)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const cards = () => frame().filter(node => withClass(node, 'recap-photo-card'))
     const cover = month => frame().find(node => node.attr?.['data-key'] === `2026-${month}` && withClass(node, 'recap-cover'))
     const counts = () => [
@@ -3249,7 +3396,10 @@ const cases = {
       await tick()
       second.resolve()
       await tick()
-      const frame = () => nodes(renderMoments(list.data))
+      const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
       const cards = () => frame().filter(node => withClass(node, 'recap-photo-card')).map(node => node.attr['data-id'])
       const coverCount = () => nodes(frame().find(node => withClass(node, 'recap-cover') &&
         node.attr?.['data-key'] === '2025-11')).find(node => withClass(node, 'recap-cover__number'))
@@ -3306,7 +3456,10 @@ const cases = {
     const list = await openRecap(test)
     selectYear(list, list.data.recapYears.indexOf(year))
     await tick()
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const button = handler => frame().find(node => node.attr?.bindtap === handler)
     const tap = handler => {
       const target = button(handler)
@@ -3380,7 +3533,10 @@ const cases = {
         }),
       })
       const list = await openRecap(test)
-      const frame = () => nodes(renderMoments(list.data))
+      const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
       const button = handler => frame().find(node => node.attr?.bindtap === handler)
       const tap = handler => list[button(handler).attr.bindtap]()
       const ids = () => frame().filter(node => withClass(node, 'recap-photo-card')).map(node => node.attr['data-id'])
@@ -3429,7 +3585,10 @@ const cases = {
     test.responses.set('2026-11', () => [preview('november')])
     test.responses.set('2026-10', () => [{ ...preview('october'), momentDate: '2026-10-20' }])
     const list = await openRecap(test)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const tap = handler => list[frame().find(node => node.attr?.bindtap === handler).attr.bindtap]()
     const picks = number => {
       const month = frame().find(node => node.attr?.['data-month'] === number && node.attr?.bindtap === pickMonth)
@@ -3455,7 +3614,10 @@ const cases = {
     test.responses.set('2026-11', () => [preview('november')])
     test.responses.set('2026-10', () => [{ ...preview('october'), momentDate: '2026-10-20' }])
     const list = await openRecap(test)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const card = () => frame().find(node => node.attr?.['data-detail-scope'] === 'recap')
     const oldCard = card()
     const october = frame().find(node => node.attr?.['data-month'] === 10 && node.attr?.bindtap === pickMonth)
@@ -3480,7 +3642,10 @@ const cases = {
       test.responses.set('2026-11', () => populated ? [preview('november')] : [])
       test.responses.set('2026-10', () => [{ ...preview('october'), momentDate: '2026-10-20' }])
       const list = await openRecap(test)
-      const frame = () => nodes(renderMoments(list.data))
+      const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
       const action = name => frame().find(node => withClass(node, name) && node.attr?.bindtap === handler)
       const coverFor = monthKey => frame().find(node => node.attr?.bindtap === 'onTapRecapCover' && node.attr['data-key'] === monthKey)
       const oldAction = action(className)
@@ -3565,7 +3730,10 @@ const cases = {
         })
       }
       const list = await openRecap(test)
-      const frame = () => nodes(renderMoments(list.data))
+      const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
       const control = () => frame().find(node => {
         if (kind === 'banner') return node.attr?.bindtap === 'onRetrySecondary' && withClass(node, 'err-banner')
         if (kind === 'same-day') return node.attr?.bindtap === 'onRetryRecapSameDay' && text(node).trim() === label
@@ -3641,7 +3809,10 @@ const cases = {
     async () => {
       const test = scenario()
       const list = await openRecap(test)
-      const frame = () => nodes(renderMoments(list.data))
+      const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
       const step = () => frame().find(node => node.attr?.bindtap === 'onStepRecapAlbum' && node.attr['data-step'] === direction)
       const oldStep = step()
       selectMonth(list, 10)
@@ -4009,7 +4180,10 @@ const cases = {
     months.push({ ...preview('early-month-photo', photo), momentDate: '1980-01-01', images: [photo] })
     test.responses.set('1980-1', () => months)
     const list = await openRecap(test)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const retry = frame().find(node => node.attr?.bindtap === 'onRetryRecapYears')
     assert.ok(retry)
     const originalSelection = [list.data.recapYear, list.data.recapMonth]
@@ -4035,7 +4209,7 @@ const cases = {
     assert.equal(Object.keys(list.data.recapAlbumCovers).length, 3)
     await tick()
     const reads = test.recapCalls.slice(before).filter(([action]) => action === 'list')
-    assert.deepEqual(reads, [['list', 1980, 1], ['list', 1980, 1], ['list', 1979, 12], ['list', 1980, 2]])
+    assert.deepEqual(reads, [['list', 1980, 1], ['list', 1980, 1], ['list', 1980, 2]])
     const cover = frame().find(node => withClass(node, 'recap-cover') && !recapCoverOpen(node).attr.disabled)
     assert.equal(nodes(cover).find(node => withClass(node, 'recap-cover__image')).attr.src, photo)
     const first = list.data.recapAlbumMonths[0]
@@ -4058,7 +4232,10 @@ const cases = {
     test.responses.set('2025-12', () => [{ ...preview('december', photo), momentDate: '2025-12-20' }])
     test.responses.set('2026-1', () => [{ ...preview('january'), momentDate: '2026-01-20' }])
     const list = await openRecap(test)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const album = () => frame().find(node => node.tag === 'wx-swiper' && withClass(node, 'recap-album'))
     const slides = () => nodes(album()).filter(node => node.tag === 'wx-swiper-item')
     const swipe = (key, source = 'touch') => {
@@ -4384,7 +4561,10 @@ const cases = {
       selectYear(list, list.data.recapYears.indexOf(2022))
       selectMonth(list, 6)
       await tick()
-      const frame = () => nodes(renderMoments(list.data))
+      const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
       const cards = () => frame().filter(node => node.attr?.['data-detail-scope'] === 'recap')
       const [card] = cards()
       assert.equal(card.attr['data-id'], original.id)
@@ -4513,7 +4693,10 @@ const cases = {
       selectYear(list, list.data.recapYears.indexOf(2022))
       selectMonth(list, 12)
       await tick()
-      const frame = () => nodes(renderMoments(list.data))
+      const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
       const cards = () => frame().filter(node => node.attr?.['data-detail-scope'] === 'recap').map(node => node.attr['data-id'])
       const selection = () => text(frame().find(node => withClass(node, 'recap-album-nav__current')))
       const dateActions = () => frame().filter(node => ['onOpenRecap', 'onTapRecapCompose'].includes(node.attr?.bindtap))
@@ -4730,7 +4913,7 @@ const cases = {
     assert.deepEqual(Array.from(list.data.recapMemories, memory => memory.id), [original.id])
     assert.deepEqual(h.recapCalls.slice(monthReadStart), [
       ['stats', 2024, 2], ['list', 2024, 2],
-      ['stats', 2024, 1], ['list', 2024, 1], ['stats', 2024, 3], ['list', 2024, 3],
+      ['stats', 2024, 1], ['list', 2024, 1],
     ])
     assert.equal(h.feedCalls.length - feedReadStart, 0)
     assert.deepEqual(h.posts.map(post => post.momentDate), ['2024-03-02'])
@@ -4940,7 +5123,7 @@ const cases = {
         assert.equal(test.destinations.at(-1), '/pages/moment-detail/moment-detail?id=published-record')
         assert.deepEqual(test.posts, [])
       } else {
-        await submitFromTemplate(form, state.pendingResult ? '重试确认' : '保存')
+        await submitFromTemplate(form, state.pendingResult ? '查询保存结果' : '保存')
         assert.deepEqual(test.posts.map(({ requestId, momentDate }) => [requestId, momentDate]), [[draft.requestId, draft.momentDate]])
       }
     }
@@ -6002,7 +6185,10 @@ for (const handoff of ['月份按钮', '横滑', '补读成功后切回', '补�
     })
     const list = await openRecap(test)
     const controls = recapRetryControls(list)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const tab = mode => tapMomentsControl(list, frame().find(node =>
       node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === mode))
     const sample = () => {
@@ -6137,7 +6323,10 @@ for (const entry of ['详情页返回后统计失败', '回顾视图接续预览
     })
     const list = await openRecap(test)
     const controls = recapRetryControls(list)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const tab = mode => tapMomentsControl(list, frame().find(node =>
       node.attr?.bindtap === 'onSwitchView' && node.attr['data-mode'] === mode))
     const sample = () => ({
@@ -6278,7 +6467,10 @@ for (const entry of ['预热先返回再横滑', '横滑后预热先于延时返
     })
     const list = await openRecap(run)
     const controls = recapRetryControls(list)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const cards = () => frame().filter(node => withClass(node, 'recap-photo-card')).map(node => node.attr['data-id'])
     const sample = () => ({ cards: cards(), pairs: controls.pairIds(),
       updated: text(renderMoments(list.data)).includes('已更新 old-a'),
@@ -6308,7 +6500,7 @@ for (const entry of ['预热先返回再横滑', '横滑后预热先于延时返
       await tick()
       run.advance(1)
     } else {
-      selectMonth(list, 10)
+      await list.loadRecap(false, { month: 10, turn: 'newer' })
       await tick()
       assert.deepEqual(cards(), [october.id])
       assert.deepEqual(reads().slice().sort(), ['list', 'stats'])
@@ -6711,7 +6903,10 @@ for (const entry of ['月份按钮返回', '横滑返回', '从时间线切回',
     })
     const list = await openRecap(run)
     const controls = recapRetryControls(list)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const tapTab = mode => tapMomentsControl(list, frame().find(node =>
       node.attr?.bindtap === switchView && node.attr['data-mode'] === mode))
     const returnFromTimeline = async () => {
@@ -6843,7 +7038,10 @@ for (const [part, outcome, returnBy = '横滑', reverseReceipt, expires] of [
     })
     const list = await openRecap(run)
     const controls = recapRetryControls(list)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const sample = () => {
       const banner = controls.banner()
       const message = banner ? text(banner) : ''
@@ -6989,7 +7187,10 @@ for (const [entry, timing, outcome, expires, mode] of [
     const list = run.openMoments()
     await list.onShow()
     const controls = recapRetryControls(list)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const tap = predicate => tapMomentsControl(list, frame().find(predicate))
     const tab = mode => {
       const reading = tap(node => node.attr?.bindtap === switchView && node.attr['data-mode'] === mode)
@@ -7142,7 +7343,10 @@ for (const entry of ['回忆详情', '补记本月']) {
       const list = run.openMoments()
       await list.onShow()
       const controls = recapRetryControls(list)
-      const frame = () => nodes(renderMoments(list.data))
+      const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
       tapMomentsControl(list, frame().find(node => node.attr?.bindtap === switchView && node.attr['data-mode'] === 'recap'))
       await tick()
       if (cachedStats) await list.onPullDownRefresh()
@@ -7272,7 +7476,7 @@ cases['P-2 B 邻月延后 1500 ms，在隐藏、卸载、换月和换视图时�
     const scheduled = []
     const h = scenario({ onRecapWarmupScheduled(run, delay, timer) { scheduled.push({ run, delay, timer }) } })
     const list = await openRecap(h)
-    const warmer = scheduled[0]
+    const warmer = scheduled.find(item => item.delay === 1500)
     assert.equal(warmer?.delay, 1500)
     assert.equal(warmer.timer.unrefCalled, true)
     const neighborReads = () => h.recapCalls.filter(([, , month]) => month !== 11).length
@@ -7388,7 +7592,10 @@ for (const entry of ['同日详情返页', '空白回顾返页', '同日详情�
       },
     })
     const list = run.openMoments()
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const tab = mode => tapMomentsControl(list, frame().find(node => node.attr?.bindtap === switchView && node.attr['data-mode'] === mode))
     const cards = name => frame().filter(node => withClass(node, name))
     await list.onShow()
@@ -7484,7 +7691,10 @@ for (const { label, year, now, advance = 16000, target } of [
     const test = scenario({ now, tz: 'America/Los_Angeles', recordsBySpace: { space: [today] } })
     test.responses.set(`${year}-6`, () => oldMonth)
     const list = await openRecap(test)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const home = () => frame().find(node => node.tag === 'wx-button' && text(node) === '回本月')
     const album = () => frame().find(node => node.tag === 'wx-swiper' && withClass(node, 'recap-album'))
     const picker = () => frame().find(node => node.attr?.bindchange === pickYear)
@@ -7757,7 +7967,10 @@ for (const entry of ['预览重试', '错误横幅']) {
     })
     const list = await openRecap(run)
     const controls = recapRetryControls(list)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const cards = () => frame().filter(node => withClass(node, 'recap-photo-card')).map(node => node.attr['data-id'])
     failed = true
     await list.onPullDownRefresh()
@@ -8804,7 +9017,10 @@ cases['第323轮：从选中月份一次进入语音列表，旧事件零请求�
   const list = h.openMoments()
   try {
     await list.onShow()
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const button = handler => frame().find(node => node.attr?.bindtap === handler)
     const voiceButton = () => button('onOpenRecapVoices')
     const requestCounts = () => [monthReads.length, ...recapPhotoReads(h)]
@@ -8895,7 +9111,10 @@ cases['第324轮：原生月回顾按已知媒体直达所选月，保持照片�
   const list = h.openMoments()
   try {
     await list.onShow()
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const byHandler = handler => frame().find(node => node.attr?.bindtap === handler)
     const actions = () => frame().find(node => withClass(node, 'recap-photo-actions'))
     const buttons = () => actions() ? nodes(actions()).filter(node => node.tag === 'wx-button') : []
@@ -9417,7 +9636,10 @@ for (const change of ['无变化', '深分页删除', '打开的卡片重排', '
     const reads = []
     const entered = Promise.withResolvers(), receipt = Promise.withResolvers()
     let version = 1, fail = false, hold = false, list
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const control = (handler, matches = () => true) => frame().find(node => node.attr?.bindtap === handler && matches(node))
     const cards = () => frame().filter(node => withClass(node, 'scene') && node.attr?.bindtap === 'onTapScene')
     const viewport = {
@@ -9695,7 +9917,10 @@ cases['T1:B1 月回顾照片补查失败后一次点击打开第 8 条照片'] =
   const { h, november, calls } = recapPhotoLookupFixture({ lookup: () => ({ ok: false, error: '合成照片补查失败' }) })
   const list = await openRecap(h)
   try {
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     assert.equal(renderedRecapStats(renderMoments(list.data)).total, '9')
     assert.deepEqual(frame().filter(node => withClass(node, 'recap-photo-card')).map(node => node.attr['data-id']),
       november.slice(0, 6).map(item => item.id))
@@ -9827,9 +10052,13 @@ cases['T2:B1 整月照片册首页、后页第三张、跨页及原文回程'] =
     }
   })
   const cache = new Map()
+  let showLoading
   const signed = [], reads = [], h = scenario({
     recordsBySpace: { space: records }, followBackLifecycle: true,
     context: Promise.resolve({ mode: 'recap', recapMonth: { year: 2026, month: 11 } }),
+    onBusinessTimerScheduled(callback, delay) {
+      if (delay === 250) showLoading = callback
+    },
     peekCachedUrl: id => cache.get(id) ?? '',
     async resolveCloudUrls(files) {
       signed.push(...files)
@@ -9889,12 +10118,17 @@ cases['T2:B1 整月照片册首页、后页第三张、跨页及原文回程'] =
     await list[media.attr.catchtouchend]({ ...event, changedTouches: [{ clientX: 60, clientY: 103 }] })
     assert.deepEqual(reads, [[null, undefined, undefined], ['photo-19', 7, false], ['photo-39', 7, false]])
     assert.equal(list.data.albumViewer.photo.id, 'photo-40')
+    showLoading = undefined
     const returnToWarmPhoto = tapMomentsControl(list, control('onStepAlbumPhoto', attr => attr['data-step'] === -1))
     assert.equal(list.data.albumViewer.photo.key, third)
     assert.equal(list.data.albumViewer.url, cache.get(file('photo-39', 2)))
     assert.equal(list.data.albumViewer.state, 'loading')
-    assert.match(text(renderMoments(list.data)), /原图加载中/)
     const zoom = () => control('onPreviewAlbumPhoto', attr => attr.disabled !== undefined)
+    assert.equal(zoom().attr.disabled, true)
+    assert.doesNotMatch(text(renderMoments(list.data)), /原图加载中/)
+    assert.equal(typeof showLoading, 'function')
+    showLoading()
+    assert.match(text(renderMoments(list.data)), /原图加载中/)
     assert.equal(zoom().attr.disabled, true)
     const warmImage = frame().find(node => node.attr?.bindload === 'onAlbumPhotoLoad')
     assert.equal(warmImage.attr.src, cache.get(file('photo-39', 2)))
@@ -10001,7 +10235,10 @@ for (const type of ['Tag', 'Place']) {
       tags: [{ key: 'travel', count: 1 }], places: [{ key: '31,121', name: '合成地点', count: 1 }],
     }) })
     const list = h.openMoments()
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     try {
       await list.onShow()
       switchTo(list, 'collections')
@@ -10129,7 +10366,7 @@ cases['第430轮 主题合辑跳过同源照片并与详情邻条分别回原图
     await tick()
     await openCollectionPhotos(list, 'onTapCollectionTag')
     await tick()
-    assert.deepEqual(Array.from(list.data.feedAlbumPhotos, photo => photo.original), [...first.images, ...second.images])
+    assert.deepEqual(visibleAlbumPhotos(list).map(photo => photo.original), [...first.images, ...second.images])
     await tapMomentsControl(list, control('onTapAlbumPhoto', attr => attr['data-photo-key'] === JSON.stringify([first.id, first.images[0]])))
     list.onPageScroll({ scrollTop: 610 })
     const reading = await openOriginal()
@@ -10285,7 +10522,7 @@ cases['第429轮 主题照片合辑连续查看两条原文后回到各自照片
     await tick()
     await openCollectionPhotos(list, 'onTapCollectionTag')
     await tick()
-    const ordered = list.data.feedAlbumPhotos.map(photo => records.find(record => record.id === photo.id))
+    const ordered = visibleAlbumPhotos(list).map(photo => records.find(record => record.id === photo.id))
     assert.equal(ordered.length, 2)
     const key = JSON.stringify([ordered[0].id, ordered[0].images[0]])
     await tapMomentsControl(list, control('onTapAlbumPhoto', attr => attr['data-photo-key'] === key))
@@ -10748,7 +10985,10 @@ for (const changed of [false, true]) {
       return ok({ items: days.slice(1, 6).map(item => ({ ...item, content: `新版 ${item.id}` })), hasMore: false, timelineVersion: 8 })
     } })
     const list = await openRecap(h)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const button = name => frame().find(node => node.attr?.bindtap === name)
     const entries = () => frame().filter(node => node.attr?.bindtap === 'onOpenRecapDayEntry')
     const assertStatus = expected => {
@@ -11351,7 +11591,10 @@ for (const changed of [false, true]) {
     })
     if (keyword) h.days.find(item => item.id === 'previous-date').content = `另一天的 ${keyword}`
     const list = await openRecap(h)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const control = (handler, id) => frame().find(node => (node.attr?.bindtap ?? node.attr?.bindconfirm) === handler && (!id || node.attr['data-id'] === id))
     const cards = () => frame().filter(node => node.attr?.bindtap === 'onTapScene').map(node => node.attr['data-id'])
     const day = () => frame().filter(node => node.attr?.bindtap === 'onOpenRecapDayEntry')
@@ -11445,7 +11688,10 @@ for (const searching of [false, true]) {
       },
     })
     const list = await openRecap(h)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const control = (handler, attr, value) => frame().find(node => (node.attr?.bindtap ?? node.attr?.bindconfirm) === handler &&
       (!attr || node.attr[attr] === value))
     const steps = () => frame().filter(node => node.attr?.bindtap === 'onStepTimelineDay')
@@ -11612,7 +11858,10 @@ for (const mode of ['续页失败', '在途打开原文', '当天为空']) {
     original.images = ['https://fixture.invalid/day-first.jpg', photo]
     const key = JSON.stringify([original.id, photo])
     const list = await openRecap(h)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const controls = handler => frame().filter(node => node.attr?.bindtap === handler)
     const tap = node => tapMomentsControl(list, node)
     const dayEntries = () => controls('onOpenAlbumDayEntry')
@@ -11831,7 +12080,10 @@ for (const mode of ['续读补齐', '续页失败同版回程', '换版失败重
     Object.assign(videoEntry, { hasVideo: true })
     const key = JSON.stringify([photoEntry.id, photo])
     const list = await openRecap(h)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const controls = handler => frame().filter(node => node.attr?.bindtap === handler)
     const tap = node => tapMomentsControl(list, node)
     const rows = () => controls('onOpenAlbumDayEntry')
@@ -12069,7 +12321,10 @@ for (const mode of ['同版本', '换序后跨页', '原条目删除', '续页�
     h.days.forEach((item, index) => { item.createdAt = 100 - index })
     const key = JSON.stringify([photoEntry.id, original])
     const list = await openRecap(h)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const controls = handler => frame().filter(node => node.attr?.bindtap === handler)
     const scrollView = () => frame().find(node => withClass(node, 'album-viewer__days'))
     const row = () => controls('onOpenAlbumDayEntry').find(node => node.attr['data-id'] === target.id)
@@ -12558,7 +12813,10 @@ for (const path of ['媒体查找', '当月全部回忆', '月视频关键词搜
       async readNeighbors() { return { index: 1, total: 1, timelineVersion: 1 } },
     })
     const list = await openRecap(h)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const control = (handler, attrs = {}) => frame().find(node => (node.attr?.bindtap ?? node.attr?.bindconfirm) === handler &&
       Object.entries(attrs).every(([key, value]) => node.attr[key] === value))
     const tap = (handler, attrs) => tapMomentsControl(list, control(handler, attrs))
@@ -12909,7 +13167,7 @@ cases['第466批：从上月找日、连看照片和原文，退出整页后续�
     assert.match(text(photos), /接着看/)
     await tapMomentsControl(missing, photos)
     assert.equal(missing.data.albumViewer, null)
-    assert.deepEqual(Array.from(missing.data.feedAlbumPhotos, photo => photo.original), [images[0]])
+    assert.deepEqual(visibleAlbumPhotos(missing).map(photo => photo.original), [images[0]])
     await tapMomentsControl(missing, button(missing, 'onReturnToRecapAlbum'))
     await tick()
     assert.match(text(button(missing, 'onOpenRecapPhotos')), /整月照片列表/)
@@ -12978,7 +13236,10 @@ cases['第467批：同一合成上月从首屏看照片、找日期及空月'] =
   record.images = [photo]
   const open = async () => {
     const list = await openRecap(h)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const control = (handler, matches = () => true) => frame().find(node =>
       node.attr?.bindtap === handler && matches(node.attr))
     const previous = () => control('onStepRecapAlbum', a => a['data-step'] === -1)
@@ -13173,7 +13434,10 @@ cases['整改 T2 月回顾仅历史地名，新旧云均可打开当月对应回
       return ok({ items, total: items.length, hasMore: false })
     } })
     const list = await openRecap(h)
-    const frame = () => nodes(renderMoments(list.data))
+    const frame = () => [
+      ...nodes(renderMoments(list.data)),
+      ...(list.data.embeddedMapActivated && list.embeddedMap ? nodes(renderEmbeddedMap({ ...list.embeddedMap.data, ...list.embeddedMap.properties })) : []),
+    ]
     const control = handler => frame().find(node => node.attr?.bindtap === handler)
     try {
       assert.equal(text(control('onOpenRecap')), '查看当月全部回忆 →')
@@ -13384,6 +13648,97 @@ cases['顶栏四分段复用照片墙与足迹入口'] = async () => {
     assert.equal(selected(), '照片')
     assert.deepEqual(visiblePhotoIds(), ['tab-photo'])
     assert.equal(run.feedCalls.length, fromMap + 1)
+  } finally { list.onUnload() }
+}
+
+cases['B9+P9：月回顾放映脱离无校验 rawMoments，按年月+版本确定分页续卷；仅单向预热 1 个邻月且弱网跳过'] = async () => {
+  const queries = []
+  let failVol2 = true
+  const page1Items = Array.from({ length: 30 }, (_, i) => ({
+    id: `m-2026-11-${i + 1}`,
+    momentDate: `2026-11-${String(28 - Math.floor(i / 2)).padStart(2, '0')}`,
+    createdAt: 1700000000000 - i * 1000,
+    content: `第 ${i + 1} 条`,
+    images: [`https://example.invalid/11-${i + 1}.jpg`],
+  }))
+  const page2Items = [{
+    id: 'm-2026-11-31',
+    momentDate: '2026-11-01',
+    createdAt: 1699900000000,
+    content: '第 31 条',
+    images: ['https://example.invalid/11-31.jpg'],
+  }]
+  const networkTypes = ['wifi', '3g', 'none', '2g']
+  let netIndex = 0
+  const scheduled = []
+  const h = scenario({
+    onRecapWarmupScheduled(run, delay) {
+      if (delay === 1500) scheduled.push(run)
+    },
+    readMonthPage(opts) {
+      queries.push(structuredClone(opts))
+      if (opts.recapPreview) {
+        return { items: page1Items.slice(0, 6), total: 31, hasMore: true, nextCursor: null, timelineVersion: 9 }
+      }
+      if (opts.cursor) {
+        if (failVol2) return Promise.reject(new Error('续卷网络异常'))
+        return { items: page2Items, total: 31, hasMore: false, nextCursor: null, timelineVersion: 9 }
+      }
+      return { items: page1Items, total: 31, hasMore: true, nextCursor: { id: 'm-2026-11-30', momentDate: '2026-11-14', createdAt: 1 }, timelineVersion: 9 }
+    },
+  })
+  h.wx.getNetworkType = ({ success }) => success?.({ networkType: networkTypes[netIndex] ?? 'wifi' })
+  const list = await openRecap(h)
+  try {
+    // Inject stale mismatched-version rawMoments from another month/timeline into memory
+    list.rawMoments = [{ id: 'stale-raw', momentDate: '2026-11-29', createdAt: 9999999999999, images: ['https://example.invalid/stale.jpg'] }]
+    list.timelineVersion = 1
+    list.setData({ hasMore: true })
+    await list.onOpenMemoryReel({ currentTarget: { dataset: { monthKey: '2026-11', revision: list.data.recapControlRevision } } })
+    const reelQuery = queries.find(q => !q.recapPreview && !q.cursor)
+    assert.ok(reelQuery)
+    assert.equal(reelQuery.reelProjection, true)
+    assert.equal(reelQuery.limit, 30)
+    assert.equal(reelQuery.year, 2026)
+    assert.equal(reelQuery.month, 11)
+    assert.equal(list.data.memoryReel.slides.some(s => s.id === 'stale-raw'), false, '绝不混入过期的 rawMoments')
+    assert.equal(list.data.memoryReel.slides.length, 30)
+    assert.equal(list.data.reelHasMore, true)
+    assert.equal(list.data.reelVolumeLabel, '第 1 卷')
+    // Continuation failure & retry
+    await list.onLoadMoreMemoryReel()
+    assert.equal(list.data.reelLoadMoreFailed, true)
+    failVol2 = false
+    await list.onRetryMoreMemoryReel()
+    assert.equal(list.data.reelLoadMoreFailed, false)
+    assert.equal(list.data.reelHasMore, false)
+    assert.equal(list.data.reelVolumeLabel, '第 2 卷')
+    assert.deepEqual(Array.from(list.data.memoryReel.slides, s => s.id), ['m-2026-11-31'])
+    list.onCloseMemoryReel()
+    // P9 single-direction warmup & weak-network skip
+    queries.length = 0
+    await list.loadRecap(false, { year: 2026, month: 9, turn: 'older' })
+    const afterOlder = queries.length
+    assert.equal(list.recapWarmDirection, -1)
+    await list.warmRecapNeighbors(2026, 9, list.likeOwner)
+    const olderWarmedMonths = queries.slice(afterOlder).map(q => q.month)
+    assert.deepEqual(olderWarmedMonths, [8], '向下翻旧月时仅预热 2026-08 一个月')
+    // Flip direction newer -> warms +1 month only
+    queries.length = 0
+    await list.loadRecap(false, { year: 2026, month: 7, turn: 'newer' })
+    const afterNewer = queries.length
+    assert.equal(list.recapWarmDirection, 1)
+    await list.warmRecapNeighbors(2026, 7, list.likeOwner)
+    const newerWarmedMonths = queries.slice(afterNewer).map(q => q.month)
+    assert.deepEqual(newerWarmedMonths, [8], '向上翻新月时仅预热 2026-08 一个月')
+    // Weak/offline networks (3g, none, 2g) skip prewarm completely
+    for (netIndex = 1; netIndex <= 3; netIndex++) {
+      queries.length = 0
+      list.recapCache = {}
+      await list.warmRecapNeighbors(2026, 6, list.likeOwner)
+      assert.equal(queries.length, 0, `${networkTypes[netIndex]} 弱网/断网下跳过预热`)
+    }
+    void scheduled
   } finally { list.onUnload() }
 }
 

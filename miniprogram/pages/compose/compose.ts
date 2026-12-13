@@ -6,7 +6,15 @@ import {
   addMoment, updateMoment, cancelMomentUpload, confirmedMomentImageEdit, confirmedMomentVideoEdit,
   recoverMomentVideoEdit, clearMomentVideoEdit, type MomentEditBaseline,
 } from './compose-store'
-import { captureLateComposeVoice, clearComposeDraft, hasLegacyComposeDraft, hasUnavailableComposeDraftMedia, importLegacyComposeDraft, listAdditionalComposeDrafts, newPublishId, observeComposeDraftSession, protectComposePublishRequest, queueUnchangedComposeDraftRemoval, readComposeDraft, recoverComposeDraftPhoto, saveComposeDraft, waitForComposeDraftSave, ComposeDraft, ComposePublishState, DraftAccountUnverifiedError, DraftAttachmentKind, EditDraftFields, MissingDraftAttachments, SavedComposeDraft } from '../../services/compose-draft'
+import {
+  listAdditionalComposeDrafts, observeComposeDraftSession, readComposeDraft, waitForComposeDraftSave,
+  ComposeDraft, ComposePublishState, DraftAccountUnverifiedError, DraftAttachmentKind, EditDraftFields, MissingDraftAttachments, SavedComposeDraft,
+} from '../../services/compose-draft'
+import {
+  captureLateComposeVoice, clearComposeDraft, hasLegacyComposeDraft, hasUnavailableComposeDraftMedia,
+  importLegacyComposeDraft, newPublishId, protectComposePublishRequest, queueUnchangedComposeDraftRemoval,
+  recoverComposeDraftPhoto, saveComposeDraft,
+} from './compose-draft-writer'
 import { msUntilNextBusinessDay, todayKey } from '../../services/date'
 import { captureCoupleWriteSession, getSession, syncSession } from '../../services/session'
 import { formatMomentDateLabel } from '../../utils/moment-time'
@@ -82,7 +90,7 @@ function capsuleCountdown(date: string, today = todayKey()) {
   return days > 0 ? `（还有 ${days} 天）` : ''
 }
 
-async function syncPublishedWish(wish: WishFulfillDraft, momentId: string, fulfilledDate: string | undefined, isCurrent: () => boolean, retry = false) {
+async function syncPublishedWish(wish: WishFulfillDraft & { pickedAt?: number }, momentId: string, fulfilledDate: string | undefined, isCurrent: () => boolean, retry = false) {
   if (typeof fulfillWish !== 'function') return false
   let expired = false
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -112,17 +120,9 @@ async function syncPublishedWish(wish: WishFulfillDraft, momentId: string, fulfi
   }
   try {
     const linked = await Promise.race([write(), deadline])
-    if (linked && isCurrent()) {
-      try {
-        const key = 'ours_picked_ticket_v1'
-        const all = wx.getStorageSync(key)
-        const ticket = all?.[wish.coupleId]
-        if (ticket?.mode === 'wishes' && ticket.id === wish.wishId) {
-          const remaining = { ...all }
-          delete remaining[wish.coupleId]
-          wx.setStorageSync(key, remaining)
-        }
-      } catch { /* Picks will revalidate on its next successful read. */ }
+    if (linked && isCurrent() && wish.pickedAt !== undefined) {
+      const { clearPickedTicketIfMatch } = require('../../utils/picked-ticket') as typeof import('../../utils/picked-ticket')
+      clearPickedTicketIfMatch(wish.coupleId, { mode: 'wishes', id: wish.wishId, pickedAt: wish.pickedAt })
     }
     return linked
   } catch {
@@ -332,6 +332,7 @@ type RecordingCallbacks = {
   stopped: WechatMiniprogram.RecorderManagerOnStopCallback
   failed: (error: unknown) => void
   interrupted?: () => void
+  interruptionEnded: () => void
 }
 
 // RecorderManager is shared across pages and its listeners cannot be removed.
@@ -356,6 +357,7 @@ function getVoiceRecorder() {
     recording?.failed(error)
   })
   recorder.onInterruptionBegin?.(() => { if (listenersReady) activeRecording?.interrupted?.() })
+  recorder.onInterruptionEnd?.(() => { if (listenersReady) activeRecording?.interruptionEnded() })
   listenersReady = true
   recorderManager = recorder
   return recorder
@@ -493,7 +495,7 @@ Page({
     fromFootprint: false,
     fromMomentDetail: false,
     fromCollectionTag: false,
-    fromAnniversaryDate: false,
+    fromAnniversaryDate: false, tabReturnLabel: '',
     fromRecapDay: false,
     fromAlbumDay: false,
     minMomentDate: '1970-01-01',
@@ -534,6 +536,8 @@ Page({
   voiceInterruption: null as (() => void) | null,
   voicePreviewSession: null as ReturnType<typeof captureCoupleWriteSession> | null,
   voiceAttempt: 0,
+  voicePreviewPath: '',
+  voiceSeekTarget: null as number | null,
   voicePausePending: false,
   voiceReplacement: null as VoiceDraft | null,
   locationAttempt: 0,
@@ -688,16 +692,25 @@ Page({
         const draft = consumeWishFulfillDraft(wishToken)
         if (draft && draft.coupleId === session?.coupleId) this.wishFulfill = draft
       }
+      // Capture once at handoff. A retry must never adopt a later draw of the same wish.
+      const wish = this.wishFulfill as (WishFulfillDraft & { pickedAt?: number }) | undefined
+      if (wish && wish.pickedAt === undefined) {
+        const { pickedTicketTime } = require('../../utils/picked-ticket') as typeof import('../../utils/picked-ticket')
+        const pickedAt = pickedTicketTime(wish.coupleId, 'wishes', wish.wishId)
+        if (pickedAt !== undefined) this.wishFulfill = Object.assign({}, wish, { pickedAt })
+      }
     }
     const couple = getCouple()
     const sys = wx.getSystemInfoSync()
     const minMomentDate = couple?.startDate ?? '1970-01-01'
     const maxMomentDate = todayKey()
     const anniversaryDateDraft = this.anniversaryDateDraft
+    const tabReturnLabel = options.fromTab === 'home' ? '返回首页' : options.fromTab === 'moments' ? '返回回忆'
+      : options.fromTab === 'profile' ? '返回我们' : ''
     if (anniversaryDateToken && (!anniversaryDateDraft?.isCurrent() || !validMomentDate(anniversaryDateDraft.date) ||
         anniversaryDateDraft.date < minMomentDate || anniversaryDateDraft.date > maxMomentDate)) {
       const source = options.fromMomentDetail === '1' ? '原回忆' : options.fromRecapDay === '1' ? '月回顾' : '纪念日'
-      this.setData({ draftLoading: false, editError: `日期入口已失效，请返回${source}重新打开` })
+      this.setData({ draftLoading: false, editError: options.fromTab ? '请返回后重新选择日期' : `日期入口已失效，请返回${source}重新打开` })
       return
     }
     // 月回顾只提供新建默认日期，恢复草稿时仍以草稿日期为准。
@@ -715,7 +728,7 @@ Page({
       fromFootprint: !!visit,
       fromMomentDetail: !!(visit?.fromMomentDetail || anniversaryDateDraft?.fromMomentDetail),
       fromCollectionTag: !!collectionTagDraft && !collectionTagDraft.prefill,
-      fromAnniversaryDate: !!anniversaryDateDraft,
+      fromAnniversaryDate: !!anniversaryDateDraft, tabReturnLabel: anniversaryDateDraft ? tabReturnLabel : '',
       fromRecapDay: !!anniversaryDateDraft?.fromRecap,
       fromAlbumDay: !!anniversaryDateDraft?.fromRecap && options.fromAlbumDay === '1',
       minMomentDate,
@@ -1702,8 +1715,8 @@ Page({
     } catch { return false }
   },
 
-  requestRecordingStop() {
-    if (!this.recorder || !this.ownsRecording || this.recordStopRequested) return
+  requestRecordingStop(retryAfterInterruption = false) {
+    if (!this.recorder || !this.ownsRecording || (this.recordStopRequested && !retryAfterInterruption)) return
     this.recordStopRequested = true
     try {
       this.recorder.stop()
@@ -2822,6 +2835,8 @@ Page({
   },
 
   stopVoicePreview(alreadyStopped = false) {
+    this.voicePreviewPath = ''
+    this.voiceSeekTarget = null
     this.voiceAttempt++
     this.voicePausePending = false
     const audio = this.voiceAudio
@@ -2852,20 +2867,51 @@ Page({
     wx.showToast({ title: '语音播放失败，请重试', icon: 'none' })
   },
 
-  async onToggleVoicePreview(event?: WechatMiniprogram.BaseEvent) {
-    if (this.voicePausePending) return
+  voiceTarget(event?: WechatMiniprogram.BaseEvent) {
     const source = event?.currentTarget.dataset.source === 'candidate' ? 'candidate' : 'original'
     const rawIndex = event?.currentTarget.dataset.voiceIndex
     const voiceIndex = this.editId ? Number(rawIndex ?? 0) : -1
     const editingVoice = this.editId ? this.data.editVoices[voiceIndex] : undefined
+    if (this.editId && source === 'candidate') return
     if (rawIndex !== undefined && (!editingVoice || event?.currentTarget.dataset.attachmentRevision !== this.data.attachmentEditRevision ||
         event?.currentTarget.dataset.attachmentId !== editingVoice.fileID)) return
     const voice = editingVoice ? { path: editingVoice.fileID, duration: editingVoice.duration }
       : source === 'candidate' ? this.data.voiceCandidate : this.data.voice
-    if (!voice || this.composeMediaBlocked()) return
+    const path = event?.currentTarget.dataset.path
+    if (!voice || (path !== undefined && voice.path !== path) || this.composeMediaBlocked() || this.data.draftExitNavigating) return
+    return { voice, voiceIndex, source }
+  },
+
+  onSeekVoicePreview(event: WechatMiniprogram.CustomEvent<{ seconds: number }>) {
+    const target = this.voiceTarget(event)
+    const { path, voiceIndex: index } = event.currentTarget.dataset
+    if (!target || (this.editId ? index === undefined : path !== target.voice.path) ||
+        !this.isDraftIdentityCurrent() || !Number.isFinite(event.detail?.seconds) || !(target.voice.duration > 0)) return
+    const { voice, voiceIndex, source } = target
+    const seconds = Math.max(0, Math.min(voice.duration, event.detail.seconds))
+    if (this.data.voicePreviewSource && (this.voicePreviewPath !== voice.path ||
+        this.data.voicePreviewSource !== source || this.data.voicePreviewIndex !== voiceIndex)) {
+      this.stopVoicePreview()
+    }
+    if (this.voicePreviewSession && !this.checkVoicePreview(this.voiceAttempt)) return
+    if (this.voiceAudio && !this.data.voiceLoading) {
+      try { this.voiceAudio.seek(seconds) } catch { return this.voicePreviewFailed(this.voiceAttempt) }
+    } else {
+      this.voicePreviewPath = voice.path
+      this.voiceSeekTarget = seconds
+    }
+    this.setData({ voicePreviewSource: source, voicePreviewIndex: voiceIndex, voicePreviewElapsed: Math.floor(seconds) })
+  },
+
+  async onToggleVoicePreview(event?: WechatMiniprogram.BaseEvent) {
+    if (this.voicePausePending) return
+    const target = this.voiceTarget(event)
+    if (!target) return
+    const { voice, voiceIndex, source } = target
     if (this.voicePreviewSession) this.checkVoicePreview(this.voiceAttempt)
     if (!this.isDraftIdentityCurrent()) return
-    if (this.data.voicePreviewSource && (this.data.voicePreviewSource !== source || this.data.voicePreviewIndex !== voiceIndex)) this.stopVoicePreview()
+    if (this.data.voicePreviewSource && (this.voicePreviewPath !== voice.path ||
+        this.data.voicePreviewSource !== source || this.data.voicePreviewIndex !== voiceIndex)) this.stopVoicePreview()
     if (this.data.voiceLoading) { this.stopVoicePreview(); return }
     if (this.voiceAudio) {
       const attempt = this.voiceAttempt
@@ -2890,7 +2936,13 @@ Page({
     this.stopComposeLivePhotos()
     this.interruptComposeRecording()
     const attempt = ++this.voiceAttempt
-    const active = () => this.checkVoicePreview(attempt)
+    const active = () => {
+      if (!this.checkVoicePreview(attempt)) return false
+      if (this.voiceTarget(event)?.voice.path === voice.path) return true
+      this.stopVoicePreview()
+      return false
+    }
+    this.voicePreviewPath = voice.path
     this.voicePreviewSession = captureCoupleWriteSession()
     this.setData({ voiceLoading: true, voicePreviewSource: source, voicePreviewIndex: voiceIndex })
     try {
@@ -2915,7 +2967,12 @@ Page({
         this.voiceAudio = audio
         const currentAudio = () => this.voiceAudio === audio && active()
         audio.onPlay(() => {
-          if (currentAudio() && !this.voicePausePending) this.setData({ voicePlaying: true, voiceLoading: false })
+          if (!currentAudio() || this.voicePausePending) return
+          if (this.voiceSeekTarget !== null) {
+            try { audio.seek(this.voiceSeekTarget) } catch { return this.voicePreviewFailed(attempt) }
+            this.voiceSeekTarget = null
+          }
+          this.setData({ voicePlaying: true, voiceLoading: false })
         })
         audio.onPause(() => {
           if (!currentAudio()) return
@@ -2923,7 +2980,7 @@ Page({
           this.setData({ voicePlaying: false, voiceLoading: false })
         })
         audio.onTimeUpdate?.(() => {
-          if (!currentAudio() || !Number.isFinite(audio.currentTime)) return
+          if (!currentAudio() || this.voiceSeekTarget !== null || !Number.isFinite(audio.currentTime)) return
           const elapsed = Math.floor(audio.currentTime)
           if (elapsed !== this.data.voicePreviewElapsed) this.setData({ voicePreviewElapsed: elapsed })
         })
@@ -3118,6 +3175,7 @@ Page({
     this.ownsRecording = true
     this.recordingInterrupted = false
     this.recordInterruptedElapsed = null
+    let retriedInterruptedStop = false
     activeRecording = {
       started: () => {
         this.stopRecordTimer()
@@ -3138,6 +3196,12 @@ Page({
         if (shouldStop) this.requestRecordingStop()
       },
       interrupted: () => this.interruptComposeRecording(true),
+      interruptionEnded: () => {
+        // 只有本段收到系统中断才可补停一次。归属仍由 onStop / onError 释放。
+        if (this.recordInterruptedElapsed === null || !this.recordStartedAt || retriedInterruptedStop) return
+        retriedInterruptedStop = true
+        this.requestRecordingStop(true)
+      },
       stopped: result => this.finishRecording(result, requestId, draftIdentity, isCurrent),
       failed: error => this.failRecording(error, isCurrent),
     }
@@ -4070,7 +4134,7 @@ Page({
 
   onRetryOriginalPublish(e: WechatMiniprogram.BaseEvent) {
     if (!this.canUseDraftRecovery(e) || !this.data.pendingResult || !this.data.publishResultNotFound ||
-        this.loadOptions.confirmRequest !== this.requestId) return
+        Number(e.currentTarget.dataset.attempt) !== this.data.uploadAttempt) return
     return this.onSubmit(e, true)
   },
 
@@ -4171,7 +4235,7 @@ Page({
     let savedDraft: SavedComposeDraft | undefined
     let outboundState: ComposePublishState | undefined
     const confirming = this.data.pendingResult
-    const confirmOnly = !editId && confirming && this.loadOptions.confirmRequest === requestId && !retryOriginal
+    const confirmOnly = !editId && confirming && !(retryOriginal && this.data.publishResultNotFound)
     let resultNotFound = false
     const missingMediaMessage = '请先确认跳过已失效的媒体，再保存草稿中的内容'
     this.stopComposePlayback()
@@ -4441,7 +4505,11 @@ Page({
       }
       this.setData({ saved: true, wishReceipt, wishSyncFailed, keepPublishReceipt, savedPublishId: keepPublishReceipt ? publishedId : '',
         savedPublishDate: keepPublishReceipt ? publishedDate : '', savedAsCapsule, savedRecapMonth, savedFootprintNotice, savedOutsideCollection,
-        draftRecoveryVersion: this.data.draftRecoveryVersion + 1 })
+        draftRecoveryVersion: this.data.draftRecoveryVersion + 1 }, () => {
+        if (keepPublishReceipt || !canUpdatePage() || this.pageHidden || !this.data.saved || this.data.returning || this.data.returnFailed) return
+        this.clearReturnTimer()
+        this.returnTimer = setTimeout(() => this.onReturnAfterSave(), savedAsCapsule && !editId ? 900 : 500)
+      })
       if (this.pageHidden) return
       const stampHaptic = mediumHaptic ?? lightHaptic
       stampHaptic?.()
@@ -4449,8 +4517,6 @@ Page({
       if (!this.footprintVisit && !this.collectionTagDraft && !this.anniversaryDateDraft && !this.data.fromRecap) {
         prefetchMomentsFeed(feedCacheKey(), () => listMomentsPage({ limit: 20, skip: 0, cursor: null, timelineListProjection: true }))
       }
-      if (!wishReceipt) wx.showToast({ title: '已保存', icon: 'success' })
-      if (!keepPublishReceipt) this.returnTimer = setTimeout(() => this.onReturnAfterSave(), 500)
     } catch (err) {
       if (this.submitCancelled) {
         if (canUpdatePage() && !this.pageHidden) wx.showToast({ title: confirming ? '已取消确认' : '已取消上传', icon: 'none' })

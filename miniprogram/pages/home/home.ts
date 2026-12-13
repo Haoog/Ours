@@ -1,5 +1,7 @@
 // pages/home/home.ts —— 片头仪表盘
 
+import { buildCoverRenderStyle, peekCoupleCoverUrl, resolveCoupleCoverUrl, shouldShowPartnerCoverNotice, markPartnerCoverNoticeSeen } from '../../utils/couple-cover'
+import { readTodayPickedTicket } from '../../utils/picked-ticket'
 import { cancelCuratedSheet, onCuratedSheetReady, openCuratedSheet } from '../../utils/curated-sheet'
 import {
   getCouple,
@@ -76,6 +78,8 @@ interface HomePostcard {
   caption: string
   cover: string
   coverSource: string
+  coverFileID?: string
+  coverOriginalSource?: string
   ageLabel: string
   moodLabel?: string
   location?: string
@@ -95,21 +99,9 @@ function trimDeskRows(rows: DeskNote[]) {
 }
 const DESK_SHORT_NOTES = ['收到啦', '抱抱你', '马上回家', '想你']
 
-const ticketLabels = { food: '今晚去吃', place: '今天去逛', movie: '今晚去看', wishes: '今天赴约' }
-
-function readPickedTicket(spaceId: string, day: string, allowUnscoped: boolean) {
-  if (!spaceId) return null
-  try {
-    const value = wx.getStorageSync('ours_picked_ticket_v1')
-    const stored = typeof value === 'string' ? JSON.parse(value) : value
-    const ticket = stored?.[spaceId] ?? stored
-    if (ticket === stored && !ticket?.spaceId && !ticket?.coupleId && !allowUnscoped) return null
-    if (!ticket || ticket.day !== day || (ticket.spaceId && ticket.spaceId !== spaceId) ||
-        (ticket.coupleId && ticket.coupleId !== spaceId) || typeof ticket.title !== 'string' || !ticket.title.trim() ||
-        typeof ticket.mode !== 'string' || !Object.prototype.hasOwnProperty.call(ticketLabels, ticket.mode)) return null
-    const mode = ticket.mode as keyof typeof ticketLabels
-    return { mode, subtitle: ticketLabels[mode] + ' · ' + ticket.title.trim() }
-  } catch { return null }
+function capsuleDaysLeft(day: string, unlockDate?: string | null, fallback?: number) {
+  const inclusive = unlockDate ? daysBetween(day, unlockDate) : 0
+  return inclusive ? inclusive - 1 : fallback
 }
 
 type AvatarField = 'youAvatar' | 'themAvatar'
@@ -121,6 +113,16 @@ interface AvatarLink {
   failedAt?: number
   replacement?: string
   failed: string[]
+}
+
+function partnerSnippet(item: RecentMomentPreview) {
+  if (item.capsuleLocked) return '寄来一封时光胶囊'
+  const text = truncateText(item.content.trim().replace(/\s+/g, ' '), 24)
+  if (text) return '写下了『' + text + '』'
+  const photos = (item.imageCount || 0) + (item.livePhotoCount || 0)
+  if (photos) return photos === 1 ? '留下了一张照片' : '留下了一组照片'
+  if (item.hasVideo) return '留下了一段视频'
+  return item.hasVoice ? '留了一段声音' : '写下了一页'
 }
 
 interface PartnerMemory {
@@ -140,6 +142,7 @@ function homeGreeting(hour: number, day: string): string {
 
 function relationshipTime(startDate: string, day: string, elapsedDays: number): string {
   if (elapsedDays < 0 || startDate > day) return ''
+  if (!elapsedDays) return '今天，是我们在一起的第一天'
   const [startYear, startMonth, startDay] = startDate.split('-').map(Number)
   const [year, month, date] = day.split('-').map(Number)
   const anchor = new Date(`${day}T00:00:00Z`)
@@ -151,7 +154,9 @@ function relationshipTime(startDate: string, day: string, elapsedDays: number): 
   anchor.setUTCDate(Math.min(startDay, anchor.getUTCDate()))
   const days = (Date.parse(`${day}T00:00:00Z`) - anchor.getTime()) / 86400000
   const years = Math.floor(months / 12)
-  return `${years ? `${years} 年 ` : ''}${months % 12} 个月零 ${days} 天 · 约 ${elapsedDays * 24} 小时 · 走过 ${years} 个四季`
+  const calendar = [years && years + ' 年', months % 12 && months % 12 + ' 个月'].filter(Boolean).join(' ')
+  const remainder = days ? (calendar ? '零 ' : '') + days + ' 天' : ''
+  return calendar + remainder + ' · 约 ' + elapsedDays * 24 + ' 小时'
 }
 
 function relationshipMilestone(startDate: string, days: number, day: string): string {
@@ -203,33 +208,16 @@ function getMemberName(couple: ReturnType<typeof getCouple>, role: RecentVO['rol
   return member?.nickname?.trim() || (role === myRole ? '我' : 'TA')
 }
 
-function recapMonthOf(date: string) {
-  const [year, month] = date.split('-').map(Number)
-  return { year, month }
+interface HomeAvatarBatch {
+  pending: string[]
+  links: Map<string, AvatarLink>
+  scope: string
+  session: HomeRequest['session']
 }
 
-type RecentRecapTarget = ReturnType<typeof recapMonthOf> & { id: string }
-
-function recentRecapTarget(recent: RecentVO[], occurrence?: { id: string; momentDate: string }): RecentRecapTarget | null {
-  const today = todayKey()
-  const valid = (date: string) => {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < '1970-01-01' || date > today) return false
-    const parsed = new Date(`${date}T00:00:00Z`)
-    return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date
-  }
-  if (occurrence && valid(occurrence.momentDate)) return { id: occurrence.id, ...recapMonthOf(occurrence.momentDate) }
-  // Older replies and unavailable projections use the latest valid date among the visible cards.
-  let latest: RecentVO | undefined
-  for (const item of recent) {
-    if ((!latest || item.date > latest.date) && valid(item.date)) latest = item
-  }
-  return latest ? { id: latest.id, ...recapMonthOf(latest.date) } : null
-}
-
-function recentCardsPatch(recent: RecentVO[], myRole: RecentVO['role'] | undefined) {
-  const recentOwnCount = recent.filter(item => item.role === myRole).length
+function recentCardsPatch(recent: RecentVO[]) {
   return {
-    recent, hasRecent: recent.length > 0, recentOwnCount,
+    recent, hasRecent: recent.length > 0,
     ...(recent.length < 2 ? { recentScroll: 'start' as const, recentPosition: 1 } : {}),
   }
 }
@@ -243,15 +231,8 @@ function preciseRecentPlaceKey(key: unknown): string {
 function sameRecentRows(current: RecentVO[], next: RecentVO[]): boolean {
   return current.length === next.length && next.every((item, index) => {
     const old = current[index]
-    return old.id === item.id && old.entryToken === item.entryToken && old.cover === item.cover && old.coverSource === item.coverSource &&
-      old.coverFileID === item.coverFileID && old.coverOriginalSource === item.coverOriginalSource &&
-      old.coverUsingOriginal === item.coverUsingOriginal && old.coverToken === item.coverToken &&
-      old.coverState === item.coverState && old.aspectClass === item.aspectClass && old.photoAlbum === item.photoAlbum &&
-      old.mediaTag === item.mediaTag && old.photoBadge === item.photoBadge && old.caption === item.caption && old.tag === item.tag &&
-      old.hasVideo === item.hasVideo && old.hasVoice === item.hasVoice && old.dateLabel === item.dateLabel && old.date === item.date &&
-      old.isBackfill === item.isBackfill && old.role === item.role && old.isMe === item.isMe && old.authorLabel === item.authorLabel &&
-      old.locationName === item.locationName && old.locationKey === item.locationKey && old.moodLabel === item.moodLabel &&
-      old.capsuleLocked === item.capsuleLocked && old.capsuleDaysLeft === item.capsuleDaysLeft
+    const fields = Object.keys({ ...old, ...item }) as (keyof RecentVO)[]
+    return fields.every(key => old[key] === item[key])
   })
 }
 
@@ -279,7 +260,20 @@ interface HomeNavigation {
 const HOME_READ_TTL_MS = 15_000
 const ANN_NAVIGATION_TIMEOUT_MS = 5_000
 
+type Plate = { id: number; url: string; style: string; lit?: boolean }
+
+function frontKey() {
+  const s = getSession?.(), c = s?.couple
+  return c?.memberB && c.id === s?.coupleId && getHomeScope() && /^cloud:\/\/\S+$/.test(c.cover?.fileID || '')
+    ? JSON.stringify([getHomeScope(), c.coverVersion, c.cover!.fileID]) : ''
+}
+
 const emptyHomeContent = {
+  bentoTop: false,
+  bentoShortcuts: false,
+  plates: [] as Plate[],
+  coverNotice: false,
+  roll: false,
   ready: false,
   bound: false,
   days: 0,
@@ -297,10 +291,6 @@ const emptyHomeContent = {
   themInitial: 'TA',
   recent: [] as RecentVO[],
   hasRecent: false,
-  recentOwnCount: 0,
-  recentAuthorToken: 0,
-  recentRecapMonth: null as RecentRecapTarget | null,
-  recentAuthorLatestEntry: null as { id: string; author: 'me' | 'partner'; token: number } | null,
   recentScroll: 'start' as 'start' | 'away' | 'returning',
   recentScrollTarget: '',
   recentPosition: 1,
@@ -319,6 +309,7 @@ const emptyHomeContent = {
   deskOpen: false,
   deskRows: [] as DeskNote[],
   deskInput: '',
+  deskCanSend: false,
   deskBusy: false,
   deskLoading: false,
   deskError: '',
@@ -327,7 +318,7 @@ const emptyHomeContent = {
   deskScrollTarget: '',
   capsuleTodayCount: 0,
   wishProgress: '',
-  pickedTicket: null as ReturnType<typeof readPickedTicket>,
+  pickedTicket: null as ReturnType<typeof readTodayPickedTicket>,
   capsuleToday: null as CapsuleSummary['unlockedToday'][number] | null,
   nextLockedCapsule: null as CapsuleSummary['nextLocked'],
   nextAnn: null as { id: string; title: string; label: string; occurrenceDate: string; isToday: boolean; anniversaryYear: number } | null,
@@ -392,7 +383,6 @@ Page({
     themeStyle: getThemeStyle(),
     daylightGlow: '',
     greeting: '',
-    currentRecapMonth: null as ReturnType<typeof recapMonthOf> | null,
     ...emptyHomeContent,
     deskShortNotes: DESK_SHORT_NOTES,
     sessionLoading: true,
@@ -426,7 +416,11 @@ Page({
   annTokenSequence: 0,
   recentEntrySequence: 0,
   coverSequence: 0,
-  recentAuthorLatestSequence: 0,
+  frontId: 0,
+  frontKey: '',
+  frontFailed: false,
+  frontFadeTimer: 0 as ReturnType<typeof setTimeout>,
+  resigned: false,
   failedRecentPreviews: new Map<string, { fileID: string; url: string }>(),
   avatarSources: { youAvatar: '', themAvatar: '' },
   avatarLinks: new Map<string, AvatarLink>(),
@@ -449,11 +443,9 @@ Page({
   unloaded: false,
   pullRefreshTask: null as Promise<void> | null,
   accountScope: '',
-  initialTicketScope: '',
+  recentCapsuleDay: '',
   draftForeground: undefined as number | undefined,
   hasShown: false,
-  recentAuthorSequence: 0,
-  displayedRecentAuthorIdentity: '',
   homeCache: null as { scope: string; day: string; foreground: number; writes: number; at: number } | null,
   hidden: false,
   midnightTimer: 0 as ReturnType<typeof setTimeout>,
@@ -523,6 +515,10 @@ Page({
     }
     this.hidden = false
     this.syncBootTabBar()
+    if (this.frontFailed && !this.data.plates.length) {
+      this.frontKey = ''
+      this.frontFailed = false
+    }
     this.resetHomeAvatarRetries(Date.now() - 30_000)
     // 隐藏期间目标页仍可接收切页交接，返回首页时再清理待决请求。
     this.navigation?.cancel?.({ discardStale: true })
@@ -531,7 +527,6 @@ Page({
     const forceSession = this.hasShown
     this.hasShown = true
     const day = todayKey()
-    this.updateCurrentRecapMonth(day)
     this.syncPickedTicket(day)
     this.updatePostcardAge(day)
     this.clearExpiredAnniversary(day)
@@ -545,6 +540,10 @@ Page({
   onHide() {
     cancelCuratedSheet(this, true)
     this.hidden = true
+    this.clearFrontFadeTimer()
+    const last = this.data.plates[this.data.plates.length - 1]
+    if (last?.lit && this.data.plates.length > 1) this.setData({ plates: [last] })
+    if (this.data.coverNotice) this.setData({ coverNotice: false })
     this.syncBootTabBar()
     this.navigation?.stopWaiting?.()
     clearTimeout(this.deskStampTimer)
@@ -556,6 +555,7 @@ Page({
 
   onUnload() {
     cancelCuratedSheet(this)
+    this.clearFrontFadeTimer()
     clearTimeout(this.deskStampTimer)
     this.finishDeskStamp = null
     this.unloaded = true
@@ -706,10 +706,20 @@ Page({
     }
   },
 
-  updateCurrentRecapMonth(day: string) {
-    const { year, month } = recapMonthOf(day)
-    const current = this.data.currentRecapMonth
-    if (year !== current?.year || month !== current.month) this.setData({ currentRecapMonth: { year, month } })
+  commitData(patch: Record<string, unknown>, callback?: () => void) {
+    const d = this.data
+    const ready = (patch.ready as boolean | undefined) ?? d.ready
+    if (ready) {
+      const nextAnn = Object.prototype.hasOwnProperty.call(patch, 'nextAnn') ? patch.nextAnn : d.nextAnn
+      const annError = (patch.annError as boolean | undefined) ?? d.annError
+      const annLoading = (patch.annLoading as boolean | undefined) ?? d.annLoading
+      const hasRecent = (patch.hasRecent as boolean | undefined) ?? d.hasRecent
+      const bound = (patch.bound as boolean | undefined) ?? d.bound
+      const sessionError = (patch.sessionError as boolean | undefined) ?? d.sessionError
+      if (!d.bentoTop && (nextAnn || annError || annLoading || hasRecent)) patch.bentoTop = true
+      if (!d.bentoShortcuts && bound && !sessionError) patch.bentoShortcuts = true
+    }
+    this.setData(patch, callback)
   },
 
   updatePostcardAge(day: string) {
@@ -717,6 +727,22 @@ Page({
     if (!postcard) return
     const ageLabel = postcardAge(postcard.date, day)
     if (ageLabel !== postcard.ageLabel) this.setData({ postcard: { ...postcard, ageLabel } })
+  },
+
+  shownDay: '',
+  pendingRoll: 0,
+  dayPatch(day: string, startDate: string, bound: boolean, confirmed = true) {
+    const d = this.data, days = daysBetween(startDate, day)
+    const time = relationshipTime(startDate, day, days - 1)
+    const advance = d.ready && d.days > 0 && d.startDate === startDate && this.accountScope === getHomeScope() &&
+      (days === this.pendingRoll || days === d.days + 1 && daysBetween(this.shownDay, day) === 2)
+    const roll = confirmed && advance
+    this.pendingRoll = advance && !confirmed ? days : 0
+    this.shownDay = day
+    if (!roll && d.ready && d.bound === bound && d.startDate === startDate && d.days === days && d.relationshipTime === time) return {}
+    return { ready: true, days, startDate, bound, roll, coverNotice: false, mastheadDate: startDate.replace(/-/g, '.'),
+      relationshipMilestone: bound ? relationshipMilestone(startDate, days, day) : '',
+      relationshipTime: time, relationshipTimeOpen: !!time && d.startDate === startDate && d.relationshipTimeOpen }
   },
 
   scheduleMidnightUpdate() {
@@ -733,20 +759,10 @@ Page({
     this.midnightTimer = setTimeout(() => {
       const day = todayKey()
       if (day !== scheduledDay) {
-        this.updateCurrentRecapMonth(day)
         this.syncPickedTicket(day)
         this.updatePostcardAge(day)
-        const { ready, startDate, days } = this.data
-        if (ready && startDate) {
-          const updatedDays = daysBetween(startDate, day)
-          const time = relationshipTime(startDate, day, updatedDays - 1)
-          if (updatedDays !== days || time !== this.data.relationshipTime) this.setData({
-            days: updatedDays,
-            relationshipMilestone: this.data.bound ? relationshipMilestone(startDate, updatedDays, day) : '',
-            relationshipTime: time,
-            relationshipTimeOpen: !!time && this.data.relationshipTimeOpen,
-          })
-        }
+        const { ready, startDate, bound } = this.data
+        if (ready && startDate) this.commitData(this.dayPatch(day, startDate, bound))
         this.clearExpiredAnniversary(day)
         this.syncCapsuleReminder(day)
         if (!this.sessionTask) this.loadHomeRituals(this.currentHomeRequest())
@@ -774,6 +790,11 @@ Page({
   },
 
   onPullDownRefresh() {
+    if (this.data.coverNotice) this.setData({ coverNotice: false })
+    if (!this.data.plates.length) {
+      this.frontKey = ''
+      this.frontFailed = false
+    }
     this.resetHomeAvatarRetries()
     if (!this.pullRefreshTask && this.refreshTask && this.homeCache) this.invalidateRefresh()
     const joinedRefresh = this.refreshTask
@@ -800,30 +821,109 @@ Page({
     this.renderRelationship(couple, this.data.sessionError, undefined, false)
   },
 
-  verifiedRecentAuthorIdentity() {
-    const verified = getVerifiedReadySession()
-    if (!verified?.couple?.memberB || verified !== this.readSession?.getCurrent()) return ''
-    return JSON.stringify([this.accountScope, verified.couple.memberA.openid, verified.couple.memberB.openid])
+  ownsFront(id: number) {
+    return !this.unloaded && this.frontId === id && this.frontKey === frontKey() &&
+      (!this.readSession || !!this.readSession.getCurrent())
   },
 
-  recentAuthorPatch(recent: RecentVO[], renew = true) {
-    const identity = recent.length > 1 ? this.verifiedRecentAuthorIdentity() : ''
-    if ((!renew || !identity) && identity === this.displayedRecentAuthorIdentity) return {}
-    this.displayedRecentAuthorIdentity = identity
-    return { recentAuthorToken: identity ? ++this.recentAuthorSequence : 0 }
+  clearFrontFadeTimer() {
+    clearTimeout(this.frontFadeTimer)
+    this.frontFadeTimer = 0
   },
 
-  recentAuthorLatestPatch(recent: RecentVO[], bound?: boolean, sessionError?: boolean,
-    order?: typeof emptyHomeContent.recentOrder) {
-    const role = getVerifiedReadySession()?.role
-    const first = recent[0]
-    const author = first?.role === role ? 'partner' : 'me'
-    const canOpen = (bound ?? this.data.bound) && !(sessionError ?? this.data.sessionError)
-    const target = canOpen && role && first && (author === 'partner' || (order ?? this.data.recentOrder) === 'published')
-      ? recent.find(item => item.role !== first.role) : undefined
-    const current = this.data.recentAuthorLatestEntry
-    if (target ? target.id === current?.id && author === current.author : !current) return {}
-    return { recentAuthorLatestEntry: target ? { id: target.id, author, token: ++this.recentAuthorLatestSequence } : null }
+  settleFrontPlates(id: number) {
+    const plate = this.data.plates.find(p => p.id === id)
+    if (plate?.lit && this.data.plates.length > 1 && this.ownsFront(id)) {
+      this.setData({ plates: [plate] })
+    }
+  },
+
+  async paintFront(retry = false, avatarBatch?: HomeAvatarBatch) {
+    const key = frontKey()
+    if (!retry && key === this.frontKey) {
+      if (avatarBatch?.pending.length) {
+        void this.settleHomeAvatarBatch(avatarBatch, resolveCloudUrls(avatarBatch.pending), false)
+      }
+      return
+    }
+    const cover = getCouple()?.cover
+    const style = key && buildCoverRenderStyle(cover, 'home', 434, 200, 'rpx')
+    const id = ++this.frontId
+    this.frontKey = key
+    this.frontFailed = false
+    this.resigned = retry
+    this.clearFrontFadeTimer()
+    const keep = this.data.plates.filter(p => p.lit && (!retry || p.id !== id - 1))
+    if (!style) {
+      if (avatarBatch?.pending.length) {
+        void this.settleHomeAvatarBatch(avatarBatch, resolveCloudUrls(avatarBatch.pending), false)
+      }
+      return this.setData({ plates: [], coverNotice: false })
+    }
+    const mount = (url: string) => this.setData({ plates: [...keep, { id, url, style }], coverNotice: false })
+    const cached = !retry && peekCoupleCoverUrl(cover)
+    if (cached) {
+      if (avatarBatch?.pending.length) {
+        void this.settleHomeAvatarBatch(avatarBatch, resolveCloudUrls(avatarBatch.pending), false)
+      }
+      return mount(cached)
+    }
+    mount('')
+    let url = ''
+    if (!retry && avatarBatch?.pending.length) {
+      const batch = resolveCloudUrls([...new Set([cover!.fileID, ...avatarBatch.pending])])
+      void this.settleHomeAvatarBatch(avatarBatch, batch, false)
+      const urls = await batch.catch((): Record<string, string> => ({}))
+      url = urls[cover!.fileID] || ''
+    } else {
+      url = await resolveCoupleCoverUrl(cover, retry).catch(() => '')
+    }
+    if (!this.ownsFront(id)) return
+    if (url) mount(url)
+    else if (!retry) void this.paintFront(true)
+    else {
+      this.frontFailed = true
+      this.setData({ plates: [] })
+    }
+  },
+
+  onFront(e: WechatMiniprogram.BaseEvent) {
+    const id = e.currentTarget.dataset.id
+    const plate = this.data.plates.find(p => p.id === id)
+    if (!plate?.url || !this.ownsFront(id)) return
+    if (e.type === 'error') {
+      if (!this.resigned) return this.paintFront(true)
+      this.frontFailed = true
+      this.clearFrontFadeTimer()
+      invalidateFailedCover(getCouple()?.cover?.fileID || '', plate.url)
+      this.setData({ plates: [], coverNotice: false })
+    } else if (e.type === 'transitionend') {
+      this.clearFrontFadeTimer()
+      if (plate.lit && this.data.plates.length > 1) this.setData({ plates: [plate] })
+    } else if (e.type === 'load' && !plate.lit) {
+      this.clearFrontFadeTimer()
+      this.setData({ plates: this.data.plates.map(p => p.id === id ? { ...p, lit: true } : p) })
+      if (this.data.plates.length > 1) {
+        this.frontFadeTimer = setTimeout(() => {
+          this.frontFadeTimer = 0
+          this.settleFrontPlates(id)
+        }, 200)
+      }
+      this.offerCover()
+    }
+  },
+
+  offerCover() {
+    const id = this.frontId, s = getVerifiedReadySession?.(), c = s?.couple
+    const visible = () => !this.hidden && this.data.bound && this.ownsFront(id) && s === this.readSession?.getCurrent() &&
+      !this.sessionTask && !this.data.sessionError && !this.annTask && !this.data.annLoading && !this.data.annError &&
+      this.annRequest?.revision === this.refreshRevision && this.annRequest.day === todayKey() &&
+      !this.data.nextAnn?.isToday && !this.data.relationshipMilestone && this.data.plates.some(p => p.id === id && p.lit)
+    if (!this.data.coverNotice && s && c && visible() && shouldShowPartnerCoverNotice(s, c)) {
+      this.setData({ coverNotice: true }, () => {
+        if (this.data.coverNotice && visible()) markPartnerCoverNoticeSeen(s, c)
+      })
+    }
   },
 
   renderRelationship(couple: NonNullable<ReturnType<typeof getCouple>>, sessionError: boolean,
@@ -832,22 +932,13 @@ Page({
     const bound = !!couple.memberB
     if (!bound) this.clearPartnerMemories()
     const day = todayKey()
-    const days = daysBetween(startDate, day)
-    const time = relationshipTime(startDate, day, days - 1)
     const current = this.data
-    const patch: Record<string, string | number | boolean | HomePostcard> = {}
-    if (!current.ready || current.bound !== bound || current.days !== days || current.startDate !== startDate) {
-      Object.assign(patch, { ready: true, bound, days, startDate, mastheadDate: startDate.replace(/-/g, '.') })
-    }
+    const patch: Record<string, string | number | boolean | HomePostcard> = { ...this.dayPatch(day, startDate, bound, !!confirmedRole) }
     const role = confirmedRole ?? getIdentity().role
     const me = role === 'B' && couple.memberB ? couple.memberB : couple.memberA
     const partner = role === 'B' && couple.memberB ? couple.memberA : couple.memberB
     const youName = getMemberName(couple, role, role)
     const themName = getMemberName(couple, role === 'A' ? 'B' : 'A', role)
-    if (time !== current.relationshipTime) patch.relationshipTime = time
-    if ((!time || current.startDate !== startDate) && current.relationshipTimeOpen) patch.relationshipTimeOpen = false
-    const milestone = bound ? relationshipMilestone(startDate, days, day) : ''
-    if (current.relationshipMilestone !== milestone) patch.relationshipMilestone = milestone
     this.avatarSources = { youAvatar: me?.avatarUrl || '', themAvatar: partner?.avatarUrl || '' }
     const members = {
       youAvatar: this.cachedAvatar(this.avatarSources.youAvatar),
@@ -864,10 +955,6 @@ Page({
       patch.sessionError = sessionError
       if (sessionError) Object.assign(patch, this.sessionLoadingPatch())
     }
-    if (confirmedRole || sessionError || !bound) {
-      Object.assign(patch, this.recentAuthorLatestPatch(current.recent, bound, sessionError),
-        this.recentAuthorPatch(bound && !sessionError ? current.recent : [], false))
-    }
     current.recent.forEach((item, index) => {
       const isMe = item.role === role
       const authorLabel = getMemberName(couple, item.role, role)
@@ -878,12 +965,13 @@ Page({
       const authorLabel = current.postcard.mine ? youName : themName
       if (current.postcard.authorLabel !== authorLabel) patch.postcard = { ...current.postcard, authorLabel }
     }
-    if (Object.keys(patch).length) this.setData(patch)
+    if (Object.keys(patch).length) this.commitData(patch)
     if (patch.ready) this.syncBootTabBar()
     this.syncPickedTicket(day)
-    if (allowAvatarSigning) {
-      this.resolveHomeAvatars(Object.values(this.avatarSources).filter(source => !this.cachedAvatar(source)))
-    }
+    const avatarBatch = allowAvatarSigning
+      ? this.prepareHomeAvatarBatch(Object.values(this.avatarSources).filter(source => !this.cachedAvatar(source)))
+      : undefined
+    void this.paintFront(false, avatarBatch)
   },
 
   cachedAvatar(source: string) {
@@ -900,7 +988,7 @@ Page({
     }
   },
 
-  resolveHomeAvatars(sources: string[], followUp = false) {
+  prepareHomeAvatarBatch(sources: string[], followUp = false): HomeAvatarBatch {
     const links = this.avatarLinks
     const scope = getHomeScope()
     const session = this.readSession
@@ -913,8 +1001,13 @@ Page({
       links.set(source, link)
       return true
     })
+    return { pending, links, scope, session }
+  },
+
+  settleHomeAvatarBatch({ pending, links, scope, session }: HomeAvatarBatch,
+    urlsPromise: Promise<Record<string, string>>, followUp = false) {
     if (!pending.length) return
-    void resolveCloudUrls(pending).then(urls => {
+    void urlsPromise.then(urls => {
       if (this.unloaded || this.avatarLinks !== links || scope !== getHomeScope() ||
           (session && !session.getCurrent())) return
       const patch: Partial<Record<AvatarField, string>> = {}
@@ -941,6 +1034,12 @@ Page({
       if (!followUp && !this.unloaded && this.avatarLinks === links && scope === getHomeScope() &&
           (!session || session.getCurrent()) && retry.length) this.resolveHomeAvatars(retry, true)
     })
+  },
+
+  resolveHomeAvatars(sources: string[], followUp = false) {
+    const batch = this.prepareHomeAvatarBatch(sources, followUp)
+    if (!batch.pending.length) return
+    this.settleHomeAvatarBatch(batch, resolveCloudUrls(batch.pending), followUp)
   },
 
   onHomeAvatarError(field: AvatarField, event: WechatMiniprogram.BaseEvent) {
@@ -984,14 +1083,17 @@ Page({
       ...this.sessionLoadingPatch(sessionPending),
     })
     this.accountScope = scope
-    // 旧版单张票根没有归属字段，只允许本页最初的会话读取。
-    if (scope && !this.initialTicketScope) this.initialTicketScope = scope
+    this.pendingRoll = 0
+    this.frontKey = ''
+    this.frontFailed = false
+    this.clearFrontFadeTimer()
+    this.frontId++
+    this.recentCapsuleDay = ''
     this.capsuleDue = []
     this.ritualRead = null
     this.deskRevision++
     clearTimeout(this.deskStampTimer)
     this.finishDeskStamp = null
-    this.displayedRecentAuthorIdentity = ''
     this.homeCache = null
     this.deletedRecentIds.clear()
     this.recentReturnId = ''
@@ -1016,7 +1118,7 @@ Page({
       const sessionPending = !!this.sessionTask
       this.invalidateRefresh()
       this.setHomeScope(scope, true, sessionPending)
-      this.setData({ sessionError: false })
+      this.commitData({ sessionError: false })
     }
   },
 
@@ -1069,6 +1171,7 @@ Page({
         if (invite === 'none' && this.canReuseHome()) {
           this.renderOptimistic()
           this.annRequest = { day: todayKey(), revision }
+          this.offerCover()
           const request = this.currentHomeRequest()
           this.loadHomeRituals(request, !!this.pullRefreshTask)
           void this.refreshDraftEntry(request)
@@ -1079,12 +1182,14 @@ Page({
       const key = this.homeCacheKey()
       const { nextAnn, annError, annLoading } = this.data
       waitingForSession = !!(nextAnn && !annError && !annLoading && this.annRequest?.day === todayKey())
-      if (waitingForSession) this.setData({ annLoading: true })
+      if (waitingForSession) this.commitData({ annLoading: true })
       const request = await this.refreshSession(forceSession || revisiting, () => true)
       if (!request || !this.acceptHomeResult(request) || (this.data.sessionError && !this.data.recentLoaded)) return
       this.loadHomeRituals(request, forceSession || !!this.pullRefreshTask)
       await Promise.all([this.refreshRecent(request), this.refreshAnniversary(request)])
-      if (this.acceptHomeResult(request)) this.syncWishProgress()
+      if (this.acceptHomeResult(request)) {
+        this.syncWishProgress()
+      }
       const current = this.homeCacheKey()
       if (key && current && key.day === current.day && key.foreground === current.foreground && key.writes === current.writes &&
           this.acceptHomeResult(request) && isReadySessionFresh() &&
@@ -1137,14 +1242,15 @@ Page({
       this.setData({ sessionLoading: true })
     }
     try {
-      await this.bootTask
       const app = getAppInstance()
+      const setupRevision = app?.setupNavigationRevision?.()
+      await this.bootTask
       await app?.waitBoot()
       if (revision !== this.refreshRevision) return null
       const invite = await app?.resolvePendingInvite(forceSession)
       if (revision !== this.refreshRevision) return null
       if (invite === 'pending') {
-        this.setData({ sessionError: true, ...this.recentAuthorLatestPatch([], false), ...this.recentAuthorPatch([]), ...this.sessionLoadingPatch() })
+        this.commitData({ sessionError: true, ...this.sessionLoadingPatch() })
         return null
       }
       this.setHomeScope(getHomeScope())
@@ -1160,15 +1266,17 @@ Page({
       const scope = getHomeScope()
       this.setHomeScope(scope, !!this.readSession && !this.readSession.getCurrent())
       if (session && !scope && !sessionFailed) {
-        this.setData({ ready: false, sessionError: false, ...this.sessionLoadingPatch() })
+        this.commitData({ ready: false, sessionError: false, ...this.sessionLoadingPatch() })
         this.syncBootTabBar()
-        app.redirectToSetup()
-        await app.waitEntryNavigation?.()
+        const result = await app.redirectToSetup(setupRevision)
+        if (revision === this.refreshRevision && !this.data.sessionError && (result === 'failed' || result === 'stale')) {
+          this.onEntryNavigationFailed()
+        }
         return null
       }
       const couple = getCouple()
       if (!couple || (session && !scope)) {
-        this.setData({ ready: false, sessionError: true, ...this.recentAuthorLatestPatch([], false), ...this.recentAuthorPatch([]), ...this.sessionLoadingPatch() })
+        this.commitData({ ready: false, sessionError: true, ...this.sessionLoadingPatch() })
         this.syncBootTabBar()
         return null
       }
@@ -1179,14 +1287,14 @@ Page({
     } catch {
       if (revision === this.refreshRevision) {
         this.setHomeScope(getHomeScope())
-        this.setData({ sessionError: true, ...this.recentAuthorLatestPatch([], false), ...this.recentAuthorPatch([]), ...this.sessionLoadingPatch() })
+        this.commitData({ sessionError: true, ...this.sessionLoadingPatch() })
       }
       return null
     }
   },
 
   onEntryNavigationFailed() {
-    if (!this.hidden) this.setData({ sessionError: true, ...this.recentAuthorLatestPatch([], false), ...this.recentAuthorPatch([]), ...this.sessionLoadingPatch() })
+    if (!this.hidden) this.commitData({ sessionError: true, ...this.sessionLoadingPatch() })
   },
 
   onActivationReconnect() {
@@ -1200,8 +1308,13 @@ Page({
         (getHomeScope() !== this.accountScope || !this.readSession?.getCurrent())) {
       this.clearDraftAttachment()
     }
-    if (!this.hidden && this.data.sessionError && !this.sessionTask && getSession?.()?.status === 'ready') {
-      void this.refresh()
+    if (!this.hidden && !this.sessionTask && getSession?.()?.status === 'ready') {
+      if (this.data.sessionError) void this.refresh()
+      else if (this.frontFailed && !this.data.plates.length) {
+        this.frontKey = ''
+        this.frontFailed = false
+        void this.paintFront()
+      }
     }
   },
 
@@ -1217,6 +1330,7 @@ Page({
       if (!request || !this.acceptHomeResult(request) || (this.data.sessionError && !this.data.recentLoaded)) return
       if (!willReadRecent(request)) {
         if (this.annRequest?.day !== todayKey()) await this.refreshAnniversary(request)
+        else this.offerCover()
         return
       }
       if (previousRefresh && this.refreshTask === previousRefresh) {
@@ -1230,7 +1344,7 @@ Page({
   clearExpiredAnniversary(day: string) {
     const { nextAnn, annError, annLoading } = this.data
     if (this.annRequest && this.annRequest.day !== day && (nextAnn || annError || annLoading)) {
-      this.setData({ nextAnn: null, annEntryToken: ++this.annTokenSequence, annError: false, annLoading: false })
+      this.commitData({ nextAnn: null, annEntryToken: ++this.annTokenSequence, annError: false, annLoading: false })
     }
   },
 
@@ -1239,7 +1353,7 @@ Page({
     if (this.annTask && this.annRequest?.day === day) return this.annTask
     this.clearExpiredAnniversary(day)
     this.annRequest = { day, revision: request.revision }
-    if (!this.data.annLoading) this.setData({ annLoading: true })
+    if (!this.data.annLoading) this.commitData({ annLoading: true })
     // The service can still merge with a previous day's read after a page hide or a failed fresh read.
     const reads: Set<AnniversaryRead> = this.annReadsInFlight
     const fresh = Array.from(reads).some(read => read.scope === request.scope && read.day !== day)
@@ -1250,6 +1364,7 @@ Page({
       if (this.annTask !== pending) return
       this.annTask = null
       this.setData({ annLoading: false })
+      this.offerCover()
     })
     this.annTask = pending
     return pending
@@ -1272,17 +1387,17 @@ Page({
       if (nextAnn ? !current || current.id !== id || current.title !== nextAnn.title ||
           current.label !== label || current.occurrenceDate !== occurrenceDate || current.isToday !== isToday ||
           current.anniversaryYear !== anniversaryYear : current) {
-        this.setData({
+        this.commitData({
           nextAnn: nextAnn ? { id, title: nextAnn.title, label: label ?? '', occurrenceDate, isToday, anniversaryYear } : null,
           annEntryToken: ++this.annTokenSequence,
           annError: false,
         })
       } else if (this.data.annError) {
-        this.setData({ annError: false })
+        this.commitData({ annError: false })
       }
     } catch {
       if (day === todayKey() && this.acceptHomeResult(request)) {
-        this.setData({ annError: true, annRetryToken: ++this.annTokenSequence, ...this.sessionLoadingPatch() })
+        this.commitData({ annError: true, annRetryToken: ++this.annTokenSequence, ...this.sessionLoadingPatch() })
       }
     }
   },
@@ -1321,7 +1436,7 @@ Page({
     }
     this.partnerMemories = moments
       .filter(item => item.authorRole !== session.role && Number.isFinite(item.createdAt) && item.createdAt > 0)
-      .map(item => ({ id: item.id, at: item.createdAt, snippet: item.capsuleLocked ? '寄来一封时光胶囊' : truncateText(item.content.trim().replace(/\s+/g, ' '), 24) || '那一刻' }))
+      .map(item => ({ id: item.id, at: item.createdAt, snippet: partnerSnippet(item) }))
       .sort((a, b) => b.at - a.at)
     if (this.lastSeenPartnerAt === undefined) {
       let stored: unknown
@@ -1384,12 +1499,13 @@ Page({
 
   async loadRecent(request: HomeRequest) {
     try {
-      const { items: moments, order, latestOccurrence } = await listHomeRecentMoments(5)
+      const { items: moments, order } = await listHomeRecentMoments(5)
       if (!this.acceptHomeResult(request)) return
       this.rememberPartnerMemories(moments, request)
       const myRole = getIdentity().role
       const couple = getCouple()
       const renderRevision = ++this.recentRenderRevision
+      const day = todayKey()
       const previous = new Map(this.data.recent.map(item => [item.id, item]))
       const pendingCovers: { source: string; token: number; retainedCover: string }[] = []
       const recent: RecentVO[] = moments.filter(m => !this.deletedRecentIds.has(m.id)).map(item => {
@@ -1440,7 +1556,7 @@ Page({
           mediaTag: tags.join('·'),
           photoBadge: m.livePhotoCount ? `${m.livePhotoCount}实况` : m.imageCount > 1 ? `${m.imageCount}图` : '',
           caption: m.content,
-          ...(m.capsuleLocked ? { capsuleLocked: true, capsuleDaysLeft: m.capsuleDaysLeft ?? Math.max(0, m.unlockDate ? daysBetween(todayKey(), m.unlockDate) : 0) } : {}),
+          ...(m.capsuleLocked ? { capsuleLocked: true, capsuleDaysLeft: capsuleDaysLeft(day, m.unlockDate, m.capsuleDaysLeft) } : {}),
           ...(m.mood ? { moodLabel: postcardMoodLabels[m.mood] } : {}),
           ...(tag && topicLabel ? { tag, tagLabel: topicLabel } : {}),
           locationName: typeof m.locationName === 'string' ? m.locationName.trim() : '',
@@ -1465,13 +1581,8 @@ Page({
       }
       const activePhoto = current.recentPhoto
       if (activePhoto && !recent.some(item => matchesRecentPhoto(item, activePhoto))) this.setRecentPhoto(null)
-      const occurrence = latestOccurrence && !this.deletedRecentIds.has(latestOccurrence.id) ? latestOccurrence : undefined
-      const recap = recentRecapTarget(recent, occurrence)
-      const previousRecap = current.recentRecapMonth
-      const recapChanged = recap?.id !== previousRecap?.id || recap?.year !== previousRecap?.year || recap?.month !== previousRecap?.month
       const scrollPatch = this.recentReturnPatch(recent)
       if (!current.navigating) this.recentReturnId = ''
-      const latestPatch = this.recentAuthorLatestPatch(recent, current.bound, current.sessionError, order)
       if (this.postcardHistory.length && (!recent.length || this.postcardHistory.some((card: HomePostcard) => {
         const row = recent.find(item => item.id === card.id)
         return row ? row.capsuleLocked || row.date !== card.date : previous.has(card.id)
@@ -1480,12 +1591,12 @@ Page({
         this.setData({ postcard: null })
         if (this.data.postcardExport) this.onClosePostcardExport()
       }
+      this.recentCapsuleDay = day
       if (!sameRecentRows(current.recent, recent)) {
-        this.setData({ ...recentCardsPatch(recent, myRole), ...latestPatch,
-          ...this.recentAuthorPatch(this.data.sessionError ? [] : recent), ...scrollPatch,
-          recentRecapMonth: recap, recentLoaded: true, recentOrder: order, recentError: '' })
-      } else if (recapChanged || !current.recentLoaded || current.recentError || current.recentOrder !== order) {
-        this.setData({ ...latestPatch, recentRecapMonth: recap, recentLoaded: true, recentOrder: order, recentError: '' })
+        this.commitData({ ...recentCardsPatch(recent), ...scrollPatch,
+          recentLoaded: true, recentOrder: order, recentError: '' })
+      } else if (!current.recentLoaded || current.recentError || current.recentOrder !== order) {
+        this.commitData({ recentLoaded: true, recentOrder: order, recentError: '' })
       }
       if (pendingCovers.length) {
         void this.loadRecentCovers(pendingCovers, renderRevision, request)
@@ -1501,26 +1612,26 @@ Page({
   async loadRecentCovers(pending: { source: string; token: number; retainedCover: string }[], renderRevision: number, request: HomeRequest) {
     const sources = [...new Set(pending.map(item => item.source))]
     const urls = await resolveCloudUrls(sources).catch((): Record<string, string> => ({}))
-    const patch: Record<string, string | number> = {}
-    const fallbacks: (() => Promise<void>)[] = []
+    const patch: Record<string, string | number | boolean> = {}
+    const fallbacks: { source: string; token: number; retainedCover: string }[] = []
     for (const { source, token, retainedCover } of pending) {
       const fallback = this.applyRecentCover(source, urls[source] || '', token, renderRevision, request, patch, retainedCover)
       if (fallback) fallbacks.push(fallback)
     }
     if (Object.keys(patch).length) this.setData(patch)
-    await Promise.all(fallbacks.map(fallback => fallback()))
+    if (fallbacks.length) await this.loadRecentCovers(fallbacks, renderRevision, request)
   },
 
   async loadRecentCover(source: string, token: number, renderRevision: number, request: HomeRequest) {
     const cover = await toDisplayUrl(source).catch(() => '')
-    const patch: Record<string, string | number> = {}
+    const patch: Record<string, string | number | boolean> = {}
     const fallback = this.applyRecentCover(source, cover, token, renderRevision, request, patch)
     if (Object.keys(patch).length) this.setData(patch)
-    await fallback?.()
+    if (fallback) await this.loadRecentCovers([fallback], renderRevision, request)
   },
 
   applyRecentCover(source: string, cover: string, token: number, renderRevision: number, request: HomeRequest,
-    patch: Record<string, string | number>, retainedCover = '') {
+    patch: Record<string, string | number | boolean>, retainedCover = '') {
     // A refresh can be superseded while these cards remain on screen after a failed list read.
     if (this.unloaded || request.scope !== this.accountScope || renderRevision !== this.recentRenderRevision) return
     this.reconcileHomeScope()
@@ -1541,7 +1652,12 @@ Page({
       patch[`${field}.coverState`] = 'loading'
     } else if (!cover && !item.cover && item.coverState === 'loading') {
       if (!item.coverUsingOriginal && item.coverOriginalSource) {
-        return () => this.loadOriginalRecentCover(index, item.coverOriginalSource, renderRevision, request)
+        const nextToken = ++this.coverSequence
+        patch[`${field}.cover`] = ''
+        patch[`${field}.coverToken`] = nextToken
+        patch[`${field}.coverState`] = 'loading'
+        patch[`${field}.coverUsingOriginal`] = true
+        return { source: item.coverOriginalSource, token: nextToken, retainedCover: '' }
       }
       patch[`${field}.coverState`] = 'error'
     }
@@ -1665,17 +1781,6 @@ Page({
     this.setData({ recentScroll: 'returning', recentScrollTarget: '' })
   },
 
-  onRefreshRecent() {
-    if (this.hidden || this.unloaded) return
-    this.reconcileHomeScope()
-    if (this.data.navigating) return
-    if (this.refreshTask) return this.refreshTask
-    const request = this.currentHomeRequest()
-    if (!this.data.ready || this.data.sessionError || !request.session?.getCurrent()) return this.refresh(true)
-    this.homeCache = null
-    return this.refreshRecent(request)
-  },
-
   onRetryRecent(e?: WechatMiniprogram.BaseEvent) {
     if (this.hidden || this.unloaded) return
     this.reconcileHomeScope()
@@ -1715,7 +1820,7 @@ Page({
     return { isCurrent: () => session ? Boolean(session.getCurrent()) : !getHomeScope() }
   },
 
-  lockHomeNavigation(navigation: HomeNavigation, state: { openingAnniversary?: boolean; recentAuthorToken?: number } = {}) {
+  lockHomeNavigation(navigation: HomeNavigation, state: { openingAnniversary?: boolean } = {}) {
     this.navigation = navigation
     this.setData({ navigating: true, ...state })
   },
@@ -1748,14 +1853,9 @@ Page({
     this.homeCache = null
     this.recentDeletionNeedsRead = true
     const recent = this.data.recent.filter(item => item.id !== id)
-    const recap = this.data.recentRecapMonth
-    const recapPatch = recap?.id === id ? { recentRecapMonth: recentRecapTarget(recent) } : {}
     if (recent.length !== this.data.recent.length) {
       const scrollPatch = this.recentReturnPatch(recent)
-      this.setData({ ...recentCardsPatch(recent, getSession?.()?.role), ...this.recentAuthorLatestPatch(recent),
-        ...this.recentAuthorPatch(this.data.sessionError ? [] : recent), ...recapPatch, ...scrollPatch })
-    } else if (recap?.id === id) {
-      this.setData(recapPatch)
+      this.commitData({ ...recentCardsPatch(recent), ...scrollPatch })
     }
 
     // Hidden pages leave the read to onShow. A visible return read may predate confirmation.
@@ -1816,19 +1916,6 @@ Page({
     this.openHomeMoments()
   },
 
-  onTapHomeRecap(e: WechatMiniprogram.BaseEvent) {
-    const { year, month } = e.currentTarget.dataset
-    const { recentRecapMonth, currentRecapMonth, hasRecent, recentLoaded, recentError } = this.data
-    const recapMonth = recentRecapMonth ?? currentRecapMonth
-    if ((!hasRecent && (!recentLoaded || recentError)) || !recapMonth ||
-        Number(year) !== recapMonth.year || Number(month) !== recapMonth.month) return
-    this.openHomeMoments({ mode: 'recap', recapMonth })
-  },
-
-  onTapHomeSearch() {
-    this.openHomeMoments({ mode: 'search' })
-  },
-
   onTapRecentDay(e: WechatMiniprogram.BaseEvent) {
     const { id, token, date } = e.currentTarget.dataset
     if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
@@ -1846,16 +1933,6 @@ Page({
     this.openHomeMoments({ locationKey: item.locationKey, label: item.locationName })
   },
 
-  onTapRecentAuthor(e: WechatMiniprogram.BaseEvent) {
-    const { author, token } = e.currentTarget.dataset
-    if ((author !== 'me' && author !== 'partner') || this.hidden || this.unloaded ||
-        !this.acceptHomeResult(this.currentHomeRequest()) || this.data.sessionError || !this.data.bound ||
-        !this.data.recentAuthorToken || Number(token) !== this.data.recentAuthorToken) return
-    const identity = this.displayedRecentAuthorIdentity
-    const isCurrent = () => !this.unloaded && this.verifiedRecentAuthorIdentity() === identity
-    if (identity && isCurrent()) this.openHomeMoments({ authorFilter: author, isCurrent })
-  },
-
   onTapRecentTopic(e: WechatMiniprogram.BaseEvent) {
     const { id, token, tag } = e.currentTarget.dataset
     if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
@@ -1864,33 +1941,24 @@ Page({
     this.openHomeMoments({ tagBrowse: { tag: item.tag, sourceId: item.id } })
   },
 
-  openHomeMoments({ locationKey = '', label = '', mode, recapMonth, authorFilter, tagBrowse, isCurrent }: Partial<
+  openHomeMoments({ locationKey = '', label = '', tagBrowse }: Partial<
     Parameters<typeof openMomentsContext>[0]
   > = {}) {
     const navigation = this.prepareHomeNavigation()
     if (!navigation) return
-    if (isCurrent) {
-      const isSessionCurrent = navigation.isCurrent
-      navigation.isCurrent = () => isSessionCurrent() && isCurrent()
-    }
     navigation.cancel = openMomentsContext({
-      locationKey, label, mode,
-      ...(authorFilter ? { authorFilter } : {}),
-      ...(recapMonth ? { recapMonth } : {}),
+      locationKey, label,
       ...(tagBrowse ? { tagBrowse } : {}),
       isCurrent: navigation.isCurrent,
     }, {
-      // Consume the enabled author button's token in the same patch that locks navigation.
-      start: () => this.lockHomeNavigation(navigation, authorFilter ? { recentAuthorToken: ++this.recentAuthorSequence } : undefined),
+      start: () => this.lockHomeNavigation(navigation),
       success: () => {
         if (tagBrowse && this.navigation === navigation && navigation.isCurrent()) {
           this.rememberRecentReturn(tagBrowse.sourceId)
         }
       },
       fail: () => this.failHomeNavigation(navigation,
-        tagBrowse ? '未能打开同主题回忆，请重试' : locationKey ? '未能打开同地点回忆，请重试' :
-          mode === 'recap' ? '未能打开月回顾，请重试' : mode === 'search' ? '未能打开回忆查找，请重试' :
-            authorFilter ? '未能打开作者回忆，请重试' : '未能打开全部回忆，请重试'),
+        tagBrowse ? '未能打开同主题回忆，请重试' : locationKey ? '未能打开同地点回忆，请重试' : '未能打开全部回忆，请重试'),
     })
   },
 
@@ -1908,41 +1976,32 @@ Page({
     this.openRecentMoment(item.id, true, true)
   },
 
-  onTapRecentAuthorLatest(e: WechatMiniprogram.BaseEvent) {
-    if (this.hidden || this.unloaded || !this.acceptHomeResult(this.currentHomeRequest())) return
-    const { recentAuthorLatestEntry, bound, sessionError } = this.data
-    const verified = getVerifiedReadySession()
-    if (!recentAuthorLatestEntry || Number(e.currentTarget.dataset.token) !== recentAuthorLatestEntry.token ||
-        !bound || sessionError || !verified?.couple?.memberB || verified !== this.readSession?.getCurrent()) return
-    this.openRecentMoment(recentAuthorLatestEntry.id, true)
-  },
-
   homePostcardPool(previews: RecentMomentPreview[] = []): HomePostcard[] {
     const day = todayKey()
     const role = this.readSession?.role ?? getIdentity().role
     const couple = getCouple()
     const pool = new Map<string, HomePostcard>()
-    const add = (card: Omit<HomePostcard, 'ageLabel'>) => {
-      if (card.id && card.date !== UNKNOWN_MOMENT_DATE && card.date < day && !this.deletedRecentIds.has(card.id)) {
-        pool.set(card.id, { ...card, ageLabel: postcardAge(card.date, day) })
-      }
-    }
-    const locked = new Set([...previews, ...this.data.recent].filter(item => item.capsuleLocked).map(item => item.id))
-    for (const item of previews) {
-      if (locked.has(item.id)) continue
-      add({ id: item.id, date: momentDateOf(item), mine: item.authorRole === role, caption: item.content.trim(),
-        moodLabel: item.mood ? postcardMoodLabels[item.mood] : '', location: item.locationName,
-        authorLabel: getMemberName(couple, item.authorRole, role),
-        coverSource: item.imageCount || item.livePhotoCount ? item.coverSource : '',
-        cover: item.imageCount || item.livePhotoCount ? postcardMedia(item.coverSource) : '' })
-    }
-    for (const item of this.data.recent) {
-      if (locked.has(item.id)) continue
-      add({ id: item.id, date: item.date, mine: item.role === role, caption: item.caption.trim(),
-        moodLabel: item.moodLabel || pool.get(item.id)?.moodLabel, location: item.locationName || pool.get(item.id)?.location || '',
-        authorLabel: getMemberName(couple, item.role, role),
-        coverSource: item.photoAlbum || item.photoBadge ? item.coverSource || pool.get(item.id)?.coverSource || '' : '',
-        cover: item.photoAlbum || item.photoBadge ? item.cover || postcardMedia(item.coverSource) || pool.get(item.id)?.cover || '' : '' })
+    const rows = [...previews, ...this.data.recent]
+    const locked = new Set(rows.filter(row => row.capsuleLocked).map(row => row.id))
+    for (const item of rows) {
+      const { id } = item
+      if (!id || locked.has(id) || this.deletedRecentIds.has(id)) continue
+      const local = !('authorRole' in item)
+      const date = local ? item.date : momentDateOf(item)
+      if (date === UNKNOWN_MOMENT_DATE || !(date < day)) continue
+      const author = local ? item.role : item.authorRole
+      const photo = local ? item.photoAlbum || item.photoBadge : item.imageCount || item.livePhotoCount
+      const prior = local ? pool.get(id) : undefined
+      pool.set(id, {
+        id, date, ageLabel: postcardAge(date, day), mine: author === role, authorLabel: getMemberName(couple, author, role),
+        caption: (local ? item.caption : item.content).trim(),
+        moodLabel: local ? item.moodLabel || prior?.moodLabel : item.mood ? postcardMoodLabels[item.mood] : '',
+        location: local ? item.locationName || prior?.location || '' : item.locationName,
+        coverOriginalSource: photo ? item.coverOriginalSource || prior?.coverOriginalSource : undefined,
+        coverFileID: photo ? item.coverFileID || prior?.coverFileID : undefined,
+        coverSource: photo ? item.coverSource || prior?.coverSource || '' : '',
+        cover: photo ? (local && item.cover) || postcardMedia(item.coverSource) || prior?.cover || '' : '',
+      })
     }
     return [...pool.values()]
   },
@@ -1975,12 +2034,11 @@ Page({
       wx.showToast({ title: '已经是第一张了', icon: 'none', duration: 700 })
       return
     }
-    tapLight()
     if (cursor < this.postcardHistory.length) {
       this.postcardCursor = cursor
       const card = this.postcardHistory[cursor]
       return this.showPostcard({ ...card, ageLabel: postcardAge(card.date, todayKey()),
-        authorLabel: card.mine ? this.data.youName : this.data.themName, cover: postcardMedia(card.coverSource) }, request)
+        authorLabel: card.mine ? this.data.youName : this.data.themName, cover: postcardMedia(card.coverSource) }, request, direction)
     }
     const cached = this.postcardPreviews
     const day = todayKey()
@@ -2039,8 +2097,9 @@ Page({
     return this.showPostcard(postcard, request)
   },
 
-  async showPostcard(postcard: HomePostcard, request: HomeRequest) {
-    this.setData({ postcard, postcardFade: 1 - this.data.postcardFade })
+  async showPostcard(postcard: HomePostcard, request: HomeRequest, direction = 1) {
+    this.setData({ postcard, postcardFade: this.data.postcard ? direction : 0 })
+    tapLight()
     const drawRevision = ++this.postcardDrawRevision
     if (postcard.cover || !postcard.coverSource.startsWith('cloud://')) return
     try {
@@ -2100,14 +2159,19 @@ Page({
     this.postcardGestureAt = Date.now()
     tapLight()
     const sheetAttempt = openCuratedSheet(this, () => this.onClosePostcardExport())
-    this.setData({ postcardExport: postcard, sheetAttempt })
+    this.setData({ postcardExport: { ...postcard }, sheetAttempt })
     // The random-old projection may omit the place. Read it only when exporting that card.
     if (postcard.location === undefined && typeof getMoment === 'function') {
       void getMoment(postcard.id).then(moment => {
-        if (!moment || moment.capsuleLocked || this.hidden || !this.acceptHomeResult(request) ||
-            this.data.sheetAttempt !== sheetAttempt || this.data.postcardExport?.id !== postcard.id || this.deletedRecentIds.has(postcard.id)) return
+        if (!moment || moment.id !== postcard.id || moment.capsuleLocked || this.hidden || !this.acceptHomeResult(request) ||
+            this.data.sheetAttempt !== sheetAttempt || this.data.postcardExport?.id !== postcard.id ||
+            this.data.postcard?.id !== postcard.id || this.deletedRecentIds.has(postcard.id)) return
         const location = moment.location?.name?.trim() || ''
-        this.setData({ 'postcard.location': location, 'postcardExport.location': location })
+        // Keep the mounted sheet's source stable while the user crops. Enrich only future exports.
+        const coverOriginalSource = postcard.coverOriginalSource || moment.images?.[0] || moment.livePhotos?.[0]?.cover
+        const updated = { ...this.data.postcard, location, ...(coverOriginalSource ? { coverOriginalSource } : {}) }
+        if (this.postcardHistory[this.postcardCursor]?.id === postcard.id) this.postcardHistory[this.postcardCursor] = updated
+        this.setData({ postcard: updated, 'postcardExport.location': location })
       }).catch(() => { /* Export remains usable with the preview metadata. */ })
     }
   },
@@ -2130,6 +2194,27 @@ Page({
   },
 
   syncCapsuleReminder(day: string) {
+    // 只推进封面倒计时，锁定标志和正文始终由服务端决定。
+    if (this.recentCapsuleDay && this.recentCapsuleDay !== day) {
+      const elapsed = daysBetween(this.recentCapsuleDay, day) - 1
+      if (elapsed > 0) {
+        this.recentCapsuleDay = day
+        const recent = this.data.recent.map(row => row.capsuleLocked && row.capsuleDaysLeft
+          ? { ...row, capsuleDaysLeft: Math.max(0, row.capsuleDaysLeft - elapsed) } : row)
+        if (recent.some((row, i) => row !== this.data.recent[i])) this.setData({ recent })
+      }
+    }
+    const next = this.data.nextLockedCapsule
+    if (next) {
+      const daysLeft = capsuleDaysLeft(day, next.unlockDate, next.daysLeft)
+      if (daysLeft !== next.daysLeft) this.setData({ nextLockedCapsule: { ...next, daysLeft } })
+    }
+    if (!this.capsuleDue.length) {
+      if (this.data.capsuleToday !== null || this.data.capsuleTodayCount !== 0) {
+        this.setData({ capsuleToday: null, capsuleTodayCount: 0 })
+      }
+      return
+    }
     let stored: unknown
     try { stored = wx.getStorageSync('ours_capsule_opened_v1') } catch { /* Local storage unavailable. */ }
     const opened = new Set(Array.isArray(stored) ? stored : [])
@@ -2177,8 +2262,8 @@ Page({
         if (!summary || !current()) return
         this.capsuleDue = summary.unlockedToday ?? []
         const next = summary.nextLocked
-        const nextLockedCapsule = next && next.unlockDate > day && !this.deletedRecentIds.has(next.id)
-          ? { ...next, daysLeft: next.daysLeft ?? Math.max(1, daysBetween(day, next.unlockDate) - 1) } : null
+        const nextLockedCapsule = next && next.unlockDate && !this.deletedRecentIds.has(next.id)
+          ? { ...next, daysLeft: capsuleDaysLeft(day, next.unlockDate, next.daysLeft) } : null
         this.setData({ nextLockedCapsule })
         this.syncCapsuleReminder(day)
       }))
@@ -2233,7 +2318,10 @@ Page({
 
   onCloseDesk() { this.setData({ deskOpen: false }) },
 
-  onDeskInput(event: WechatMiniprogram.Input) { this.setData({ deskInput: event.detail.value }) },
+  onDeskInput(event: WechatMiniprogram.Input) {
+    const value = event.detail.value
+    this.setData({ deskInput: value, deskCanSend: Boolean(value.trim()) })
+  },
 
   onToggleRelationshipTime() {
     if (!this.data.relationshipTime) return
@@ -2268,7 +2356,7 @@ Page({
     this.deskRevision++
     this.setData({
       deskBusy: true, deskLoading: false, deskError: '', deskScrollTarget: 'desk-' + id,
-      ...(fromInput && { deskInput: '' }),
+      ...(fromInput && { deskInput: '', deskCanSend: false }),
       deskRows: [pending, ...this.data.deskRows.filter(row => row.id !== id)],
     })
     tapLight()
@@ -2354,6 +2442,13 @@ Page({
     }
   },
 
+  onOpenDueCapsule(event: WechatMiniprogram.BaseEvent) {
+    const next = this.data.nextLockedCapsule
+    if (!next || next.id !== event.currentTarget.dataset.id || next.daysLeft !== 0 || this.hidden ||
+        this.deletedRecentIds.has(next.id) || !this.ownsDesk(this.currentHomeRequest())) return
+    this.openRecentMoment(next.id)
+  },
+
   onOpenCapsule() {
     const capsule = this.data.capsuleToday
     if (!capsule || capsule.unlockDate !== todayKey() || !this.ownsDesk(this.currentHomeRequest())) return
@@ -2365,10 +2460,10 @@ Page({
     this.openPage('/subpages/wishes/wishes', '未能打开心愿清单，请重试', { haptic: true })
   },
 
-  syncPickedTicket(day: string) {
+  syncPickedTicket(day: string, prepare = false) {
     const session = getSession?.()
     const ticket = this.data.bound && !this.data.sessionError && session?.status === 'ready' && this.accountScope === getHomeScope()
-      ? readPickedTicket(session.coupleId || '', day, this.initialTicketScope === this.accountScope) : null
+      ? readTodayPickedTicket(session.coupleId || '', day, this.accountScope, prepare) : null
     if (ticket?.subtitle !== this.data.pickedTicket?.subtitle || ticket?.mode !== this.data.pickedTicket?.mode) {
       this.setData({ pickedTicket: ticket })
     }
@@ -2377,7 +2472,7 @@ Page({
 
   onOpenPicks() {
     if (!this.data.bound || this.data.sessionError || this.hidden || !this.ownsDesk(this.currentHomeRequest())) return
-    const ticket = this.syncPickedTicket(todayKey())
+    const ticket = this.syncPickedTicket(todayKey(), true)
     const query = ticket ? '?mode=' + ticket.mode + '&ticket=1' : ''
     this.openPage('/subpages/picks/picks' + query, '未能打开今日签筒，请重试', { haptic: true })
   },

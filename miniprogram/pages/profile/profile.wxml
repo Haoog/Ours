@@ -1,11 +1,20 @@
 <view class="page grain" style="{{themeStyle}}">
   <nav-bar><text class="profile-nav-title serif">我们</text></nav-bar>
-  <view wx:if="{{hasProfile}}" class="couple-hero card-soft">
-    <view class="hero__top">
-      <text class="hero__title serif">我们的时光</text>
-      <view wx:if="{{profileConfirmation !== 'confirmed' || !bound}}" class="hero__status" aria-role="status">
-        <text>{{profileConfirmation === 'checking' ? '正在连线…' : profileConfirmation === 'cached' ? '离线浏览中' : '等待 TA 加入'}}</text>
+  <view wx:if="{{hasProfile}}" class="couple-hero card-soft {{cover ? 'framed' : ''}} {{themeId}}">
+    <view wx:if="{{cover}}" class="folio {{cover.ready || coverOutgoing ? 'ready' : ''}}">
+      <view class="folio__layers" aria-hidden="{{true}}">
+        <view wx:for="{{cover ? [cover] : []}}" wx:key="token" class="folio__layer {{item.ready ? 'ready' : ''}}"
+          data-token="{{item.token}}" bindtransitionend="onCoverLayerTransitionEnd">
+          <image class="folio__image" src="{{item.src}}" style="{{item.style}}" mode="scaleToFill" lazy-load="{{false}}" aria-hidden="{{true}}"
+            data-token="{{item.token}}" bindload="onCoverImage" binderror="onCoverImage" />
+          <view class="folio__dim" style="{{item.style}}" aria-hidden="{{true}}" />
+        </view>
+        <view wx:if="{{coverOutgoing}}" class="folio__layer folio__layer--outgoing ready" aria-hidden="{{true}}">
+          <image class="folio__image" src="{{coverOutgoing.src}}" style="{{coverOutgoing.style}}" mode="scaleToFill" lazy-load="{{false}}" aria-hidden="{{true}}" />
+          <view class="folio__dim" style="{{coverOutgoing.style}}" aria-hidden="{{true}}" />
+        </view>
       </view>
+      <button class="profile-action" hover-class="none" aria-label="管理我们的扉页" bindtap="onTapCover" />
     </view>
 
     <view class="hero__people">
@@ -14,7 +23,7 @@
           disabled="{{avatarPicking || avatarSaving}}" hover-class="u-press" catchtap="onOpenAvatarSheet"
           data-slot="{{role}}">
           <image wx:if="{{youAvatarSrc}}" class="hero__avatar" src="{{youAvatarSrc}}" mode="aspectFill" webp="{{true}}" lazy-load="true"
-            data-field="youAvatarSrc" data-token="{{youAvatarToken}}" binderror="onAvatarImageError"></image>
+            data-field="youAvatarSrc" data-token="{{youAvatarToken}}" binderror="onAvatarImageError"/>
           <text wx:else class="hero__badge">{{youInitial}}</text>
           <view class="hero__edit" aria-hidden="{{true}}"><ui-icon name="camera" size="22" color="accent" /></view>
         </button>
@@ -25,9 +34,9 @@
       </view>
 
       <view class="hero__between" aria-hidden="{{true}}">
-        <view class="hero__line"></view>
+        <view class="hero__line"/>
         <ui-icon name="heart" color="accent" size="30" />
-        <view class="hero__line"></view>
+        <view class="hero__line"/>
       </view>
 
       <view class="hero__person hero__person--them">
@@ -36,24 +45,29 @@
           data-start-at="partner" data-token="{{youAvatarToken}}" data-partner-token="{{themAvatarToken}}"
           catchtap="onPreviewAvatars">
           <image wx:if="{{themAvatarSrc}}" class="hero__avatar" src="{{themAvatarSrc}}" mode="aspectFill" webp="{{true}}" lazy-load="true"
-            data-field="themAvatarSrc" data-token="{{themAvatarToken}}" binderror="onAvatarImageError"></image>
+            data-field="themAvatarSrc" data-token="{{themAvatarToken}}" binderror="onAvatarImageError"/>
           <text wx:else class="hero__badge">重试</text>
         </button>
         <view wx:else class="hero__avatar-wrap">
           <image wx:if="{{themAvatarSrc}}" class="hero__avatar" src="{{themAvatarSrc}}" mode="aspectFill" webp="{{true}}" lazy-load="true"
-            data-field="themAvatarSrc" data-token="{{themAvatarToken}}" binderror="onAvatarImageError"></image>
+            data-field="themAvatarSrc" data-token="{{themAvatarToken}}" binderror="onAvatarImageError"/>
           <text wx:else class="hero__badge">{{themInitial}}</text>
         </view>
         <text class="hero__name">{{themName}}</text>
       </view>
     </view>
 
+    <view class="hero__top">
+      <text class="hero__title serif">我们的时光</text>
+      <view wx:if="{{profileConfirmation !== 'confirmed' || !bound}}" class="hero__status" aria-role="status">
+        <text>{{profileConfirmation === 'checking' ? '正在连线…' : profileConfirmation === 'cached' ? '离线浏览中' : '等待 TA 加入'}}</text>
+      </view>
+    </view>
+
     <view class="hero__authors">
-      <button class="hero__author profile-action" hover-class="u-press" data-author="me" aria-label="查看{{youName}}写的回忆" bindtap="onTapAuthorMemories">
-        <view class="hero__author-dot" aria-hidden="{{true}}"/><text>{{youName}} 写的 ›</text>
-      </button>
-      <button wx:if="{{bound}}" class="hero__author hero__author--partner profile-action" hover-class="u-press" data-author="partner" aria-label="查看{{themName}}写的回忆" bindtap="onTapAuthorMemories">
-        <view class="hero__author-dot" aria-hidden="{{true}}"/><text>{{themName}} 写的 ›</text>
+      <button wx:for="{{bound ? ['me','partner'] : ['me']}}" wx:key="*this" data-author="{{item}}" bindtap="onTapAuthorMemories"
+        class="hero__author profile-action {{index ? 'hero__author--partner' : ''}}" hover-class="u-press" aria-label="查看{{index ? themName : youName}}写的回忆">
+        <view class="hero__author-dot" aria-hidden="{{true}}"/><text>{{index ? themName : youName}} 写的 ›</text>
       </button>
     </view>
 
@@ -100,21 +114,26 @@
     <view aria-hidden="{{true}}">
       <view class="profile-loading__title skeleton-shimmer"/>
       <view class="hero__people">
-        <view class="hero__person">
-          <view class="profile-loading__avatar skeleton-shimmer"/>
-          <view class="profile-loading__name"><view class="skeleton-shimmer"/></view>
-        </view>
-        <view class="hero__between">
-          <view class="hero__line skeleton-shimmer"/>
-          <view class="profile-loading__heart skeleton-shimmer"/>
-          <view class="hero__line skeleton-shimmer"/>
-        </view>
-        <view class="hero__person">
-          <view class="profile-loading__avatar skeleton-shimmer"/>
-          <view class="profile-loading__name"><view class="skeleton-shimmer"/></view>
-        </view>
+        <block wx:for="{{[0,1]}}" wx:key="*this">
+          <view wx:if="{{item}}" class="hero__between">
+            <view class="hero__line skeleton-shimmer"/>
+            <view class="profile-loading__heart skeleton-shimmer"/>
+            <view class="hero__line skeleton-shimmer"/>
+          </view>
+          <view class="hero__person">
+            <view class="profile-loading__avatar skeleton-shimmer"/>
+            <view class="profile-loading__name"><view class="skeleton-shimmer"/></view>
+          </view>
+        </block>
       </view>
-      <view class="hero__authors">
+      <view class="hero__top">
+      <text class="hero__title serif">我们的时光</text>
+      <view wx:if="{{profileConfirmation !== 'confirmed' || !bound}}" class="hero__status" aria-role="status">
+        <text>{{profileConfirmation === 'checking' ? '正在连线…' : profileConfirmation === 'cached' ? '离线浏览中' : '等待 TA 加入'}}</text>
+      </view>
+    </view>
+
+    <view class="hero__authors">
         <view class="profile-loading__author skeleton-shimmer"/>
         <view class="profile-loading__author skeleton-shimmer"/>
       </view>
@@ -153,11 +172,11 @@
       <ui-icon class="quick-card__arrow" name="chevron-right" color="muted" size="28" aria-hidden="{{true}}" />
       <text class="quick-card__subtitle">记下关于 TA 的小偏好</text>
     </button>
-    <button hover-class="u-press" class="quick-card quick-card--picks card-soft profile-action" aria-label="今日签筒，今晚吃什么 · 周末去哪，摇一签" bindtap="onTapPicks">
+    <button hover-class="u-press" class="quick-card quick-card--picks card-soft profile-action" aria-label="今日签筒，{{pickedTicket.subtitle || '今晚吃什么 · 周末去哪，摇一签'}}" bindtap="onTapPicks">
       <view class="quick-card__icon" aria-hidden="{{true}}"><ui-icon name="ticket" color="accent" size="36" /></view>
       <text class="quick-card__title">今日签筒</text>
       <ui-icon class="quick-card__arrow" name="chevron-right" color="muted" size="28" aria-hidden="{{true}}" />
-      <text class="quick-card__subtitle">今晚吃什么 · 周末去哪</text>
+      <text class="quick-card__subtitle">{{pickedTicket.subtitle || '今晚吃什么 · 周末去哪'}}</text>
     </button>
     <button hover-class="u-press" class="quick-card quick-card--zine card-soft profile-action" aria-label="年度特刊，翻阅我们的时光年鉴" bindtap="onTapZine">
       <view class="quick-card__icon" aria-hidden="{{true}}"><ui-icon name="sparkles" color="accent" size="36" /></view>
@@ -169,6 +188,15 @@
 
   <text class="profile-settings-eyebrow serif" aria-role="heading">外观与空间</text>
   <view class="theme-setting card-soft">
+    <button wx:if="{{bound && coupleCoverSupported}}" class="settings-row profile-action" hover-class="u-press" aria-label="我们的扉页，两个人共同使用" bindtap="onTapCover">
+      <view class="settings-copy">
+        <text class="settings-heading serif">我们的扉页</text>
+        <text class="settings-hint">两个人共同使用</text>
+      </view>
+      <image wx:if="{{cover}}" src="{{cover.src}}" mode="aspectFill" aria-hidden="{{true}}" data-token="{{cover.token}}" binderror="onCoverImage"/>
+      <text wx:else class="settings-value">去设置</text>
+      <text aria-hidden="{{true}}">›</text>
+    </button>
     <view class="theme-setting__head">
       <text class="settings-heading serif">纸面主题</text>
       <text class="settings-value">{{themeLabel}}<text class="theme-current-hint"> · {{themeHint}}</text></text>
@@ -230,7 +258,7 @@
     them-name="{{themName}}" you-avatar="{{youAvatarSource}}" them-avatar="{{themAvatarSource}}" bind:close="onClosePostcard"
     bind:previewstart="onPostcardPreviewStart" bind:previewcancel="onPostcardPreviewCancel" />
 
-  <bottom-sheet wx:if="{{avatarSheetOpen}}" visible="{{avatarSheetOpen}}" title="我的头像" bind:close="onCloseAvatarSheet">
+  <bottom-sheet wx:if="{{avatarSheetOpen}}" visible="{{avatarSheetOpen}}" title="我的头像" draggable="{{true}}" bind:close="onCloseAvatarSheet">
     <button hover-class="u-press" class="avatar-sheet-action profile-action" aria-label="更换头像" disabled="{{avatarPicking || avatarSaving}}" data-slot="{{role}}" catchtap="onTapAvatar">
       <ui-icon name="camera" color="muted" size="30" aria-hidden="{{true}}" />
       <text>更换头像</text>

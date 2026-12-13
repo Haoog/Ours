@@ -1,4 +1,5 @@
 import { applyThemeChrome, invalidateThemeChrome, subscribeThemeChange } from '../../../../services/theme'
+import { invalidateCachedUrl, resolveCloudUrl } from '../../../../utils/cloud-url-cache'
 import { lightHaptic } from '../../../../utils/haptics'
 import { ensureAmbientAudio, type AmbientSound } from './ambient-audio'
 
@@ -9,6 +10,8 @@ const nextAmbient: Record<AmbientMode, AmbientMode> = { off: 'rain', rain: 'viny
 interface ReelSlide {
   id: string
   momentId?: string
+  fileID?: string
+  source?: string
   src: string
   dateLabel?: string
   location?: string
@@ -18,8 +21,47 @@ interface ReelSlide {
   voiceDuration?: number
 }
 
-type Framing = 'portrait' | 'gallery' | 'wide' | 'panorama'
-type Frame = { index: number; src: string; framing: Framing | 'pending' }
+type Framing = 'portrait' | 'letterbox' | 'print' | 'gallery' | 'wide' | 'panorama'
+type Frame = {
+  index: number; id: string; src: string; source: string; version: number
+  framing: Framing | 'pending' | 'failed'
+  ratio?: number
+  style?: string
+}
+
+function viewportRatio() {
+  try {
+    const info = wx.getWindowInfo?.() ?? wx.getSystemInfoSync?.()
+    if (info && info.windowWidth > 0 && info.windowHeight > 0) return info.windowWidth / info.windowHeight
+  } catch { /* Fall back to a typical portrait window. */ }
+  return 375 / 812
+}
+
+function composeFrame(frame: Frame, ratio: number, viewport: number): Framing {
+  frame.ratio = ratio
+  frame.style = ''
+  const retained = Math.min(viewport / ratio, ratio / viewport)
+  if (ratio > 0.35 && ratio < 0.85) {
+    if (retained >= 0.8) {
+      const tight = retained < 0.9
+      frame.style = tight ? '--reel-zoom:1.025;--reel-pan:0.25%;' : '--reel-zoom:1.04;--reel-pan:0.9%;'
+      return 'portrait'
+    }
+    if (ratio > viewport && retained >= 0.65) {
+      // Reserve the push-in too, so even the last frame retains 80% of the width.
+      const zoom = 1.008
+      const height = 100 * retained / (0.8 * zoom)
+      frame.style = `height:${height}%;top:${(100 - height) / 2}%;--reel-zoom:${zoom};`
+      return 'letterbox'
+    }
+    if (ratio >= 0.7) return 'print'
+  }
+  return ratio < 1.15 ? 'gallery' : ratio < 2 ? 'wide' : 'panorama'
+}
+let frameVersion = 0
+const frameTimeout = 6500
+const audioTimeout = 5000
+function sourceOf(slide: ReelSlide) { return slide.fileID || slide.source || slide.src || '' }
 
 type TabBar = { setHidden?: (hidden: boolean) => void; getPageId?: () => string }
 type ReelPage = { getPageId?: () => string; getTabBar?: () => TabBar | undefined }
@@ -37,9 +79,16 @@ interface ReelSession {
   owner?: ReelPage
   tabBar?: TabBar
   unsubscribeTheme?: () => void
+  interruptionBegin?: () => void
+  interrupted?: boolean
   audio?: WechatMiniprogram.InnerAudioContext
   ambient?: WechatMiniprogram.InnerAudioContext
-  framing: Map<string, Framing>
+  slides: ReelSlide[]
+  frames: Frame[]
+  moreRequest?: { type: string; at: number; slides: ReelSlide[] }
+  photoTimer?: ReturnType<typeof setTimeout>
+  voiceTimer?: ReturnType<typeof setTimeout>
+  ambientTimer?: ReturnType<typeof setTimeout>
   readingResume?: boolean
   afterVoice?: ReturnType<typeof setTimeout>
   voiceProgress?: number
@@ -53,6 +102,9 @@ interface ReelSession {
 }
 
 const sessions = new WeakMap<object, ReelSession>()
+// Slides are cloned per volume. Keep decode failures beyond the three mounted images.
+const failedSlides = new WeakSet<ReelSlide>()
+function unavailable(slide: ReelSlide) { return !slide.src || failedSlides.has(slide) }
 const slow = 5500
 const brisk = 3200
 const motion = ['in', 'pan', 'out']
@@ -109,7 +161,19 @@ function destroyAudio(audio?: WechatMiniprogram.InnerAudioContext) {
   try { audio.destroy() } catch {}
 }
 
+function clearPhotoTimer(session: ReelSession) {
+  if (session.photoTimer !== undefined) clearTimeout(session.photoTimer)
+  session.photoTimer = undefined
+}
+
+function cancelStart(session: ReelSession, key: 'voiceTimer' | 'ambientTimer') {
+  const timer = session[key]
+  if (timer !== undefined) clearTimeout(timer)
+  session[key] = undefined
+}
+
 function disposeAudio(session: ReelSession) {
+  cancelStart(session, 'voiceTimer')
   if (session.afterVoice !== undefined) clearTimeout(session.afterVoice)
   session.afterVoice = session.voiceProgress = undefined
   const audio = session.audio
@@ -119,6 +183,7 @@ function disposeAudio(session: ReelSession) {
 }
 
 function disposeAmbient(session: ReelSession) {
+  cancelStart(session, 'ambientTimer')
   const audio = session.ambient
   session.ambient = undefined
   session.ambientRequested = session.ambientPausing = false
@@ -130,10 +195,16 @@ Component({
     visible: { type: Boolean, value: false },
     mountAttempt: Number,
     initialIndex: { type: Number, value: 0 },
+    initialPaused: { type: Boolean, value: false },
     initialPace: { type: String, value: 'slow' as 'slow' | 'brisk' },
     initialAmbient: { type: String, value: 'off' as AmbientMode },
     title: { type: String, value: '' },
     subtitle: { type: String, value: '' },
+    hasMore: { type: Boolean, value: false },
+    loadMoreFailed: { type: Boolean, value: false },
+    loadingMore: { type: Boolean, value: false },
+    restartRequired: { type: Boolean, value: false },
+    volumeLabel: { type: String, value: '' },
     slides: { type: Array, value: [] as ReelSlide[] },
   },
   data: {
@@ -155,6 +226,10 @@ Component({
     holdingPause: false,
     ended: false,
     voiceOn: false,
+    voicePercent: 0,
+    waiting: false,
+    failed: false,
+    allUnavailable: false,
     ambientMode: 'off' as AmbientMode,
     ambientStatus: 'idle' as AmbientStatus,
   },
@@ -171,6 +246,10 @@ Component({
         this.setData({ ambientMode: 'off', ambientStatus: 'idle' })
       }
     },
+    loadingMore(loading: boolean) {
+      const session = sessions.get(this)
+      if (session && !loading) session.moreRequest = undefined
+    },
     slides() {
       const session = sessions.get(this)
       if (!session) return
@@ -178,7 +257,18 @@ Component({
         session.needsStart = true
         return
       }
-      const playing = (session.resumeAfterHold?.playing ?? this.data.playing) || !this.data.total
+      const next = this.properties.slides as ReelSlide[]
+      // Ignore append-only updates. A new volume replaces the list or reopens the reel.
+      const samePrefix = session.slides.length && next.length >= session.slides.length &&
+        session.slides.every((slide, i) => slide.id === next[i].id && sourceOf(slide) === sourceOf(next[i]))
+      const atBoundary = session.ended || this.data.allUnavailable
+      const replacing = !!session.moreRequest && this.properties.loadingMore && next !== session.moreRequest.slides
+      if (!replacing && samePrefix && (next.length > session.slides.length || atBoundary)) return
+      const newVolume = replacing || (atBoundary && next[0]?.id !== session.slides[0]?.id)
+      session.slides = next.map(slide => ({ ...slide }))
+      session.frames = []
+      if (newVolume) return this.showFrame(0, true)
+      const playing = this.data.total ? session.resumeAfterHold?.playing ?? this.data.playing : !this.properties.initialPaused
       this.showFrame(this.data.total ? session.index : this.properties.initialIndex, playing)
     },
   },
@@ -186,7 +276,7 @@ Component({
     attached() {
       sessions.set(this, {
         active: false, hidden: false, dismissed: false, needsStart: true,
-        index: 0, elapsed: 0, revision: 0, ended: false, framing: new Map(),
+        index: 0, elapsed: 0, revision: 0, ended: false, slides: [], frames: [],
       })
       if (this.properties.visible) this.enterReel()
     },
@@ -210,7 +300,15 @@ Component({
       if (this.properties.visible) this.enterReel()
     },
     resize() {
-      if (sessions.get(this)?.active) this.setData({ headerStyle: safeHeader() })
+      const session = sessions.get(this)
+      if (!session?.active) return
+      const viewport = viewportRatio()
+      for (const frame of session.frames) {
+        if (frame.ratio && frame.framing !== 'failed' && frame.framing !== 'pending') {
+          frame.framing = composeFrame(frame, frame.ratio, viewport)
+        }
+      }
+      this.setData({ headerStyle: safeHeader(), frames: session.frames })
     },
     hide() {
       const session = sessions.get(this)
@@ -235,6 +333,21 @@ Component({
       }
       applyDarkroom()
       session.unsubscribeTheme = subscribeThemeChange(applyDarkroom)
+      if (session.needsStart) session.interrupted = false
+      if (typeof wx.onAudioInterruptionBegin === 'function' && typeof wx.offAudioInterruptionBegin === 'function') {
+        const interrupt = () => {
+          if (!session.active || session.interruptionBegin !== interrupt) return
+          session.interrupted = true
+          session.resumeAfterHold = session.readingResume = undefined
+          stopClock(session, this.data.duration)
+          disposeAudio(session)
+          disposeAmbient(session)
+          this.setData({ holdingPause: false, ambientStatus: 'idle' })
+          this.renderFrame(false)
+        }
+        session.interruptionBegin = interrupt
+        wx.onAudioInterruptionBegin(interrupt)
+      }
       wx.nextTick?.(() => {
         if (sessions.get(this) === session && session.active) applyDarkroom()
       })
@@ -247,7 +360,8 @@ Component({
           ambientMode: initialAmbient === 'rain' || initialAmbient === 'vinyl' ? initialAmbient : 'off',
           ambientStatus: 'idle',
         })
-        this.showFrame(initialIndex, true)
+        session.slides = (this.properties.slides as ReelSlide[]).map(slide => ({ ...slide }))
+        this.showFrame(initialIndex, !this.properties.initialPaused)
       } else {
         this.renderFrame(false)
       }
@@ -256,10 +370,16 @@ Component({
       const session = sessions.get(this)
       if (!session?.active) return
       session.active = false
+      if (session.interruptionBegin) {
+        wx.offAudioInterruptionBegin(session.interruptionBegin)
+        session.interruptionBegin = undefined
+      }
       stopClock(session, this.data.duration)
       disposeAudio(session)
       disposeAmbient(session)
-      session.framing.clear()
+      clearPhotoTimer(session)
+      session.frames = []
+      session.revision++
       session.readingResume = undefined
       session.touch = session.lastGesture = session.resumeAfterHold = undefined
       session.unsubscribeTheme?.()
@@ -284,54 +404,143 @@ Component({
         this.setData({ holdingPause: false })
       }
       session.readingResume = undefined
+      clearPhotoTimer(session)
       session.index = Number.isFinite(index) ? Math.max(0, Math.floor(index)) : 0
       session.elapsed = 0
       session.ended = false
+      session.moreRequest = undefined
       this.renderFrame(playing)
     },
-    onPhotoLoad(event: WechatMiniprogram.CustomEvent<{ width: number; height: number }>) {
+    photoReceipt(event: WechatMiniprogram.BaseEvent) {
       const session = sessions.get(this)
-      const { src, index } = event.currentTarget.dataset
+      const { index, id, src, source, version } = event.currentTarget.dataset
+      if (!session?.active) return
+      return session.frames.find(frame => frame.index === Number(index) && frame.id === id &&
+        frame.src === src && frame.source === source && frame.version === Number(version))
+    },
+    settleFrame(frame: Frame, framing: Framing | 'failed') {
+      const session = sessions.get(this)
+      if (!session?.active || !session.frames.includes(frame) || frame.framing === 'failed') return
+      const pending = frame.framing === 'pending'
+      frame.framing = framing
+      const slide = session.slides[frame.index]
+      if (framing === 'failed') failedSlides.add(slide)
+      else failedSlides.delete(slide)
+      if (frame.index !== session.index || (!pending && framing !== 'failed')) {
+        this.setData({ frames: session.frames, allUnavailable: this.data.failed && session.slides.every(unavailable) })
+        return
+      }
+      clearPhotoTimer(session)
+      stopClock(session, this.data.duration)
+      this.renderFrame(this.data.playing)
+    },
+    onPhotoError(event: WechatMiniprogram.BaseEvent) {
+      const frame = this.photoReceipt(event)
+      if (frame) this.settleFrame(frame, 'failed')
+    },
+    onPhotoLoad(event: WechatMiniprogram.CustomEvent<{ width: number; height: number }>) {
+      const frame = this.photoReceipt(event)
+      if (!frame) return
       const { width, height } = event.detail
-      if (!session?.active || !(width > 0 && height > 0) ||
-          !this.data.frames.some(frame => frame.src === src && frame.index === Number(index))) return
-      const ratio = width / height
-      const framing = ratio <= 0.72 ? 'portrait' : ratio < 1.15 ? 'gallery' : ratio < 2 ? 'wide' : 'panorama'
-      if (session.framing.get(src) === framing) return
-      session.framing.set(src, framing)
-      this.setData({ frames: this.data.frames.map(frame => frame.src === src ? { ...frame, framing } : frame) })
+      if (!(width > 0 && height > 0)) return this.settleFrame(frame, 'failed')
+      if (frame.framing !== 'failed') this.settleFrame(frame, composeFrame(frame, width / height, viewportRatio()))
+    },
+    async onRetry() {
+      const session = sessions.get(this)
+      if (!session?.active || !this.data.failed || this.properties.loadingMore) return
+      const index = session.index
+      const slide = session.slides[index]
+      const source = sourceOf(slide)
+      const previous = session.frames.find(item => item.index === index)
+      if (!previous || previous.framing !== 'failed') return
+      const version = ++frameVersion
+      const frame: Frame = { ...previous, version, src: '', framing: 'pending' }
+      session.frames = session.frames.map(item => item === previous ? frame : item)
+      this.renderFrame(this.data.playing)
+      let src = source
+      try {
+        if (source.startsWith('cloud://')) {
+          invalidateCachedUrl(source)
+          src = await resolveCloudUrl(source)
+        }
+      } catch { src = '' }
+      if (sessions.get(this) !== session || !session.active || session.index !== index ||
+          session.slides[index] !== slide || !session.frames.includes(frame) || frame.version !== version ||
+          frame.id !== slide.id || frame.source !== source || this.data.failed) return
+      if (!src) return this.settleFrame(frame, 'failed')
+      frame.src = slide.src = src
+      frame.source = sourceOf(slide)
+      this.setData({ frames: session.frames, current: slide })
+    },
+    onSkip() {
+      const session = sessions.get(this)
+      if (!session?.active || !this.data.failed || this.properties.loadingMore) return
+      if (session.index + 1 < this.data.total) return this.moveFrame(1)
+      disposeAudio(session)
+      session.ended = true
+      session.elapsed = this.data.duration
+      this.renderFrame(false)
+    },
+    onMore() {
+      const session = sessions.get(this)
+      if (!session?.active || this.properties.loadingMore || (!session.ended && !this.data.allUnavailable)) return
+      const type = this.properties.loadMoreFailed ? 'retrymore' : this.properties.hasMore ? 'loadmore' : ''
+      const at = Date.now()
+      if (!type || (session.moreRequest?.type === type && at - session.moreRequest.at < 600)) return
+      session.moreRequest = { type, at, slides: this.properties.slides }
+      this.triggerEvent(type)
     },
     renderFrame(playing: boolean, tempo?: number) {
       const session = sessions.get(this)
       if (!session?.active) return
       const duration = tempo ?? this.data.duration
-      const slides = this.properties.slides as ReelSlide[]
+      const slides = session.slides
       const total = slides.length
       const index = session.index = Math.min(session.index, Math.max(0, total - 1))
       const current = slides[index] ?? null
-      const frames: Frame[] = slides.slice(Math.max(0, index - 1), index + 2)
-        .map((slide, offset) => ({ index: Math.max(0, index - 1) + offset, src: slide.src, framing: session.framing.get(slide.src) ?? 'pending' }))
-      // playing tracks the user's intent while the recording owns the progress bar.
+      const start = Math.max(0, index - 1)
+      const frames: Frame[] = slides.slice(start, index + 2).map((slide, offset) => {
+        const position = start + offset
+        const prior = session.frames.find(frame => frame.index === position && frame.id === slide.id &&
+          frame.source === sourceOf(slide) && (frame.src || position === index))
+        return prior ?? { index: position, id: slide.id, src: slide.src, source: sourceOf(slide),
+          version: ++frameVersion, framing: slide.src ? 'pending' : 'failed' }
+      })
+      session.frames = frames
+      const frame = frames[index - start]
+      const failed = !session.ended && frame?.framing === 'failed'
+      const waiting = !session.ended && frame?.framing === 'pending'
+      if (waiting && session.photoTimer === undefined) {
+        const version = frame.version
+        const timer = session.photoTimer = setTimeout(() => {
+          if (session.photoTimer === timer && session.index === index && frame.version === version && frame.framing === 'pending') {
+            this.settleFrame(frame, 'failed')
+          }
+        }, frameTimeout)
+      }
       const listening = !!session.audio || session.afterVoice !== undefined
-      const fraction = session.voiceProgress ?? session.elapsed / duration
+      const fraction = session.elapsed / duration
       const from = total > 24 ? (index + fraction) / total : fraction
       const to = total > 24 ? (index + 1) / total : 1
       const remaining = Math.max(0, duration - session.elapsed)
       const revision = ++session.revision
-      playing = playing && !!current
+      playing = playing && !!current && !session.interrupted
       this.setData({
-        frames, index, total, current, duration, playing, ended: session.ended,
+        frames, index, total, current, duration, playing, ended: session.ended, waiting, failed,
+        allUnavailable: failed && slides.every(unavailable),
+        voicePercent: Math.round((session.voiceProgress ?? 0) * 100),
         listening, reading: session.readingResume !== undefined,
         voiceOn: !!session.voicePlaying,
         metadata: [current?.location, current?.dateLabel, current?.moodLabel].filter(Boolean).join(' · '),
         segments: total <= 24 ? Array.from({ length: total }, (_, frame) => frame) : [],
         motion: motion[index % motion.length],
         progressKeys: [revision],
-        progressStyle: listening ? voiceStyle(fraction) :
+        progressStyle: listening ? voiceStyle(total > 24 ? from : session.voiceProgress ?? 0) :
+          waiting || failed ? voiceStyle(from) :
           `--reel-from:${from};--reel-to:${playing ? to : from};animation-duration:${remaining}ms;`,
       })
       this.syncAmbient(playing)
-      if (!playing || listening) return
+      if (!playing || listening || waiting || failed || session.ended) return
       session.startedAt = Date.now()
       session.timer = setTimeout(() => {
         if (!session.active || session.revision !== revision) return
@@ -410,12 +619,23 @@ Component({
       const session = sessions.get(this)
       if (!session?.active || !this.data.current || session.resumeAfterHold) return
       lightHaptic()
+      session.interrupted = false
       if (session.ended) {
         this.showFrame(0, true)
         return
       }
       session.readingResume = undefined
       this.setPlayback(!this.data.playing)
+    },
+    startVoice(session: ReelSession, audio: WechatMiniprogram.InnerAudioContext) {
+      cancelStart(session, 'voiceTimer')
+      const timer = session.voiceTimer = setTimeout(() => {
+        if (session.audio !== audio || session.voiceTimer !== timer || !session.active) return
+        disposeAudio(session)
+        this.renderFrame(this.data.playing)
+        wx.showToast?.({ title: '现场声未能启动，请重试', icon: 'none' })
+      }, audioTimeout)
+      audio.play()
     },
     setPlayback(playing: boolean, playVoice = playing) {
       const session = sessions.get(this)
@@ -426,8 +646,11 @@ Component({
         session.voicePausedForReel = !playVoice
         if (!playVoice) session.voicePlaying = false
         try {
-          if (playVoice) audio.play()
-          else audio.pause()
+          if (playVoice) this.startVoice(session, audio)
+          else {
+            cancelStart(session, 'voiceTimer')
+            audio.pause()
+          }
         } catch { disposeAudio(session) }
       }
       this.renderFrame(playing)
@@ -454,6 +677,7 @@ Component({
       }
       try {
         if (!shouldPlay) {
+          cancelStart(session, 'ambientTimer')
           session.ambientRequested = false
           session.ambientPausing = true
           this.setData({ ambientStatus: 'idle' })
@@ -470,6 +694,7 @@ Component({
           }
           audio.onPlay(() => {
             if (session.ambient !== audio || !session.ambientRequested) return
+            cancelStart(session, 'ambientTimer')
             session.ambientPausing = false
             this.setData({ ambientStatus: 'playing' })
           })
@@ -480,6 +705,7 @@ Component({
           })
           audio.onStop(interrupted)
           audio.onError(() => { if (session.ambient === audio) unavailable() })
+          try { audio.obeyMuteSwitch = false } catch {}
           audio.loop = true
           audio.volume = 0.4
           audio.src = src
@@ -488,6 +714,9 @@ Component({
         if (!audio) return
         session.ambientRequested = true
         this.setData({ ambientStatus: 'starting' })
+        const timer = session.ambientTimer = setTimeout(() => {
+          if (session.ambient === audio && session.ambientTimer === timer && session.ambientRequested) unavailable()
+        }, audioTimeout)
         audio.play()
       } catch {
         unavailable()
@@ -505,7 +734,7 @@ Component({
     onVoice() {
       const session = sessions.get(this)
       const url = this.data.current?.voiceUrl
-      if (!session?.active || !url) return
+      if (!session?.active || session.interrupted || !url) return
       lightHaptic()
       stopClock(session, this.data.duration)
       const stopping = !!session.audio
@@ -521,7 +750,8 @@ Component({
           disposeAudio(session)
           if (ended) {
             session.voiceProgress = 1
-            session.afterVoice = setTimeout(() => {
+            const tail = session.afterVoice = setTimeout(() => {
+              if (!session.active || tail !== session.afterVoice) return
               session.afterVoice = session.voiceProgress = undefined
               this.renderFrame(this.data.playing)
             }, 450)
@@ -533,10 +763,12 @@ Component({
           const progress = Math.min(1, Math.max(0, audio.currentTime / audio.duration))
           if (!Number.isFinite(progress) || progress === session.voiceProgress) return
           session.voiceProgress = progress
-          this.setData({ progressStyle: voiceStyle(progress) })
+          this.setData({ voicePercent: Math.round(progress * 100),
+            ...(this.data.total <= 24 ? { progressStyle: voiceStyle(progress) } : {}) })
         })
         audio.onPlay(() => {
           if (session.audio !== audio || session.voicePausedForReel) return
+          cancelStart(session, 'voiceTimer')
           session.voicePlaying = true
           this.setData({ voiceOn: true })
         })
@@ -546,7 +778,7 @@ Component({
         audio.onError(() => finish())
         try { audio.obeyMuteSwitch = false } catch {}
         audio.src = url
-        if (session.audio === audio) audio.play()
+        if (session.audio === audio) this.startVoice(session, audio)
       } catch {
         disposeAudio(session)
         this.renderFrame(this.data.playing)

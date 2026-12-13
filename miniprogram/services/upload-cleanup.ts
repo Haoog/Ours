@@ -88,7 +88,7 @@ function validEntry(value: unknown): value is Entry {
   if (typeof openid !== 'string' || !openid.trim() || typeof coupleId !== 'string' || !/^[\w-]+$/.test(coupleId)) return false
   if (typeof fileID !== 'string' || !/^cloud:\/\/[^/\s]+\//.test(fileID)) return false
   const path = fileID.slice(fileID.indexOf('/', 'cloud://'.length) + 1)
-  const prefixes = [`moments/${coupleId}/`, `avatars/${coupleId}/`]
+  const prefixes = [`moments/${coupleId}/`, `avatars/${coupleId}/`, `covers/${coupleId}/`]
   return prefixes.some(prefix => path.startsWith(prefix) && path.length > prefix.length) &&
     !path.split('/').some(part => !part || part === '.' || part === '..')
 }
@@ -159,6 +159,12 @@ export function releaseUploads(owner: Owner, fileIDs: string[], published: Set<s
   write(entries.filter(e => !(e.openid === owner.openid && e.coupleId === owner.coupleId && ids.has(e.fileID))))
   for (const id of fileIDs) active.delete(identity(owner, id))
 }
+
+export function releaseUpload(owner: Owner, fileID: string, published = true): void {
+  releaseUploads(owner, [fileID], new Set(published ? [fileID] : []))
+}
+
+export { retryUploadCleanup as scheduleCleanup }
 
 export async function retryUploadCleanup(): Promise<void> {
   const session = getSession()

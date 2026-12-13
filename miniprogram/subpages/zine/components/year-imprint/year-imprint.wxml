@@ -1,0 +1,54 @@
+<view wx:if="{{year}}" class="year-imprint">
+  <view class="year-imprint__head">
+    <text class="year-imprint__title serif">时光年轮 · {{year}} 年度印记</text>
+    <picker mode="selector" range="{{years}}" value="{{yearIndex}}" data-revision="{{yearPickerRevision}}" bindchange="onPickYear">
+      <view class="year-imprint__year" aria-role="button" aria-label="切换年度印记年份">{{year}} <ui-icon name="chevron-down" size="22" color="accent" aria-hidden="{{true}}" /></view>
+    </picker>
+  </view>
+  <button class="year-imprint__zine" hover-class="u-press" data-year="{{year}}" bindtap="onOpenZine" disabled="{{openingZine}}"
+    aria-label="翻阅 {{year}} 年度特刊">
+    <text>翻阅 {{year}} 年度特刊</text>
+    <ui-icon name="chevron-right" color="accent" size="24" aria-hidden="{{true}}" />
+  </button>
+  <block wx:if="{{yearHeatmap.year === year}}">
+    <view class="year-imprint__stats">
+      <text>共记录 <text class="year-imprint__number">{{yearHeatmap.totalMoments}}</text> 篇</text>
+      <text>点亮 <text class="year-imprint__number">{{yearHeatmap.activeDays}}</text> 天</text>
+      <text>最长连续 <text class="year-imprint__number">{{yearHeatmap.longestStreak}}</text> 天</text>
+    </view>
+    <scroll-view class="year-imprint__scroll" scroll-x="{{true}}" enhanced="{{true}}" aria-label="逐月浏览年度印记">
+      <view class="year-imprint__months">
+        <view class="year-imprint__month" wx:for="{{yearHeatmap.months}}" wx:key="month" wx:for-item="month">
+          <text class="year-imprint__month-title">{{month.month}} 月</text>
+          <view class="year-imprint__grid">
+            <block wx:for="{{month.cells}}" wx:key="key" wx:for-item="cell">
+              <view wx:if="{{cell.date && (cell.count || cell.anniversaryTitle)}}" class="year-imprint__slot"
+                aria-role="button" aria-pressed="{{heatmapDay.date === cell.date}}" aria-label="{{cell.label + '，' + cell.count + ' 篇回忆' + (cell.anniversaryTitle ? '，' + cell.anniversaryTitle : '')}}"
+                data-month="{{month.month}}" data-date="{{cell.date}}" bindtap="onPickHeatmapDay">
+                <view class="year-imprint__cell imprint-level-{{cell.level}} {{heatmapDay.date === cell.date ? 'year-imprint__cell--selected' : ''}}" aria-hidden="{{true}}">
+                  <text wx:if="{{cell.anniversaryTitle}}" class="year-imprint__star">★</text>
+                </view>
+              </view>
+              <view wx:else class="year-imprint__slot" aria-hidden="{{true}}">
+                <view wx:if="{{cell.date}}" class="year-imprint__cell imprint-level-0" />
+              </view>
+            </block>
+          </view>
+        </view>
+      </view>
+    </scroll-view>
+    <view class="year-imprint__day" wx:if="{{heatmapDay && heatmapDay.year === year}}">
+      <text class="year-imprint__day-title serif">{{heatmapDay.label}}</text>
+      <text class="year-imprint__day-summary">{{heatmapDay.count}} 篇回忆<text wx:if="{{heatmapDay.anniversaryTitle}}"> · ★ {{heatmapDay.anniversaryTitle}}</text></text>
+      <button class="year-imprint__action" hover-class="u-press" data-date="{{heatmapDay.date}}" bindtap="onOpenHeatmapDay">{{heatmapDay.count > 0 ? '翻看这一天 ›' : heatmapDay.date <= today ? '为这一天补记 ›' : '去纪念日看看 ›'}}</button>
+    </view>
+    <view class="year-imprint__legend" aria-label="印记从少到多，星标为纪念日">
+      <text>少</text><view wx:for="{{[0,1,2,3,4]}}" wx:key="*this" class="year-imprint__swatch imprint-level-{{item}}" aria-hidden="{{true}}"></view><text>多</text>
+      <text class="year-imprint__legend-star">★</text><text>纪念日</text>
+    </view>
+  </block>
+  <view wx:elif="{{heatmapErrorYear === year}}" class="year-imprint__status" aria-role="status">
+    <text>年度印记暂未加载</text><button class="year-imprint__action" hover-class="u-press" bindtap="onRetryYearHeatmap">重试</button>
+  </view>
+  <text wx:else class="year-imprint__status" aria-role="status">正在翻看这一年…</text>
+</view>

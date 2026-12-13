@@ -2,7 +2,7 @@
   <view class="poster fade-in card-soft">
     <ui-icon name="sparkles" color="accent" size="44" />
     <text class="poster__tag">OURS · 双人邀请</text>
-    <text class="poster__title serif">{{youName + ' & ' + themName}}</text>
+    <text class="poster__title serif">{{membersReady ? youName + ' & ' + themName : '我们的空间'}}</text>
     <view class="poster__ornament" aria-hidden="true"><ui-icon name="rings" size="30" color="accent" /></view>
     <text wx:if="{{startDate}}" class="poster__sub">始于 {{startDate}}</text>
   </view>
@@ -30,7 +30,8 @@
         <button hover-class="u-press" class="btn-action btn-action--ghost" bindtap="onGenerateInvite">重新生成链接</button>
       </block>
       <button wx:else class="btn-action invite-button" hover-class="u-press" bindtap="onGenerateInvite">生成邀请链接</button>
-      <text wx:if="{{shareConfirmationExpired}}" class="note">邀请函已过期，重新准备一份吧</text>
+      <text wx:if="{{inviteExpired}}" class="note">邀请链接已失效，请重新生成</text>
+      <text wx:elif="{{shareConfirmationExpired}}" class="note">发送前需要重新校验，原邀请仍有效</text>
       <text wx:elif="{{offerInviteReshare && !shareRevision}}" class="note">如需再次分享，请先校验这条邀请链接</text>
       <text wx:else class="note">发给 TA 打开即可加入。邀请函 7 天内有效，只属于你们两个人。</text>
     </block>

@@ -79,7 +79,7 @@
     <view class="actions">
       <button class="compose-saved__action {{keepPublishReceipt || returnFailed ? (keepPublishReceipt ? 'btn-action btn-action--ghost' : 'btn-action') : 'compose-saved__return'}}" disabled="{{returning || continuingPublish || openingPublishReceipt || linkingWish}}"
         hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onReturnAfterSave">
-        {{returning ? '正在返回…' : wishReceipt ? '回到心愿清单' : returnFailed ? (fromCollectionTag ? '重试返回主题合辑' : fromFootprint ? (fromMomentDetail ? '重试返回原回忆' : '重试返回本站') : '重试返回') : fromMomentDetail ? '返回原回忆' : fromFootprint ? '返回本站' : fromCollectionTag ? '返回主题合辑' : fromAlbumDay ? '返回照片当天' : (fromRecapDay || fromRecap) ? '返回月回顾' : fromAnniversaryDate ? '返回纪念日' : '返回'}}
+        {{returning ? '正在返回…' : wishReceipt ? '回到心愿清单' : returnFailed ? (fromCollectionTag ? '重试返回主题合辑' : fromFootprint ? (fromMomentDetail ? '重试返回原回忆' : '重试返回本站') : '重试返回') : fromMomentDetail ? '返回原回忆' : fromFootprint ? '返回本站' : fromCollectionTag ? '返回主题合辑' : fromAlbumDay ? '返回照片当天' : (fromRecapDay || fromRecap) ? '返回月回顾' : fromAnniversaryDate ? (tabReturnLabel || '返回纪念日') : '返回'}}
       </button>
       <button wx:if="{{keepPublishReceipt && !wishReceipt && !fromFootprint && !fromAnniversaryDate && !fromRecap}}" class="btn-action compose-saved__action" disabled="{{returning || continuingPublish || openingPublishReceipt || linkingWish}}"
         hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onContinueAfterPublish">
@@ -383,7 +383,8 @@
   <view id="compose-draft-voice" class="voice-list" wx:if="{{editing && editVoices.length}}">
     <view wx:for="{{editVoices}}" wx:key="fileID" class="voice-box card-soft">
       <view class="voice-preview">
-        <voice-wave aria-hidden="true" label="{{'录音 ' + (index + 1)}}" duration="{{item.duration}}"
+        <voice-wave external-control="{{true}}" bind:seek="onSeekVoicePreview" disabled="{{posting || draftExitNavigating}}"
+          data-voice-index="{{index}}" data-attachment-id="{{item.fileID}}" data-attachment-revision="{{attachmentEditRevision}}" label="{{'录音 ' + (index + 1)}}" duration="{{item.duration}}"
           loading="{{voicePreviewIndex === index && voiceLoading}}" playing="{{voicePreviewIndex === index && voicePlaying}}"
           elapsed="{{voicePreviewIndex === index ? voicePreviewElapsed : 0}}" />
         <button class="voice-preview__control" hover-class="u-press" disabled="{{posting || draftExitNavigating}}"
@@ -398,10 +399,11 @@
   </view>
   <view id="compose-draft-voice" class="voice-box card-soft" wx:elif="{{voice && !editing}}">
     <view class="voice-preview">
-      <voice-wave aria-hidden="true" label="{{voiceCandidate ? '原录音' : '语音'}}" duration="{{voice.duration}}"
+      <voice-wave external-control="{{true}}" bind:seek="onSeekVoicePreview" disabled="{{posting || draftExitNavigating}}"
+        data-source="original" data-path="{{voice.path}}" label="{{voiceCandidate ? '原录音' : '语音'}}" duration="{{voice.duration}}"
         loading="{{voicePreviewSource === 'original' && voiceLoading}}" playing="{{voicePreviewSource === 'original' && voicePlaying}}"
         elapsed="{{voicePreviewSource === 'original' ? voicePreviewElapsed : 0}}" />
-      <button class="voice-preview__control" hover-class="u-press"
+      <button class="voice-preview__control" hover-class="u-press" data-path="{{voice.path}}"
         aria-label="{{voicePreviewSource === 'original' && voiceLoading ? '加载中…' : voicePreviewSource === 'original' && voicePlaying ? '暂停' : voiceCandidate ? '试听原录音' : '试听'}}"
         bindtap="onToggleVoicePreview" />
     </view>
@@ -412,10 +414,11 @@
 
   <view class="voice-box card-soft" wx:if="{{voiceCandidate}}">
     <view class="voice-preview">
-      <voice-wave aria-hidden="true" label="新录音" duration="{{voiceCandidate.duration}}"
+      <voice-wave external-control="{{true}}" bind:seek="onSeekVoicePreview" disabled="{{posting || draftExitNavigating}}"
+        data-source="candidate" data-path="{{voiceCandidate.path}}" label="新录音" duration="{{voiceCandidate.duration}}"
         loading="{{voicePreviewSource === 'candidate' && voiceLoading}}" playing="{{voicePreviewSource === 'candidate' && voicePlaying}}"
         elapsed="{{voicePreviewSource === 'candidate' ? voicePreviewElapsed : 0}}" />
-      <button class="voice-preview__control" hover-class="u-press" data-source="candidate"
+      <button class="voice-preview__control" hover-class="u-press" data-source="candidate" data-path="{{voiceCandidate.path}}"
         aria-label="{{voicePreviewSource === 'candidate' && voiceLoading ? '加载中…' : voicePreviewSource === 'candidate' && voicePlaying ? '暂停' : '试听新录音'}}"
         bindtap="onToggleVoicePreview" />
     </view>
@@ -528,15 +531,14 @@
             hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onViewPublishedMoment">查看已发布回忆</button>
         </block>
         <view wx:elif="{{publishDeleted}}" class="btn-action" aria-role="button" hover-class="u-press" data-recovery="{{draftRecoveryVersion}}" bindtap="onStartFromPublishDraft">用草稿开始新稿</view>
+        <button wx:elif="{{publishResultNotFound && pendingResult && !posting}}" class="btn-action compose-footer__submit"
+          disabled="{{draftExitNavigating}}" data-recovery="{{draftRecoveryVersion}}" data-attempt="{{uploadAttempt}}"
+          hover-class="u-press" bindtap="onRetryOriginalPublish">重新提交这份回忆</button>
         <button wx:else class="btn-action compose-footer__submit"
           disabled="{{!!(draftExitNavigating || posting || recording || recordPending || locationOpening || locationPicking || mediaPickerPending || voiceCandidate || (!pendingResult && !editConflict && (!canPost || (momentDateError && !publishCorrection))))}}"
           hover-class="u-press" data-preview="{{draftPreviewRevision}}" bindtap="onSubmit">
-          {{posting ? '保存中…' : editConflict ? '核对草稿' : pendingResult ? '重试确认' : mediaPickerPending ? '等待相册或相机返回…' : capsuleEnabled ? '火漆封存' : '保存'}}
+          {{posting ? '保存中…' : editConflict ? '核对草稿' : pendingResult ? '查询保存结果' : mediaPickerPending ? '等待相册或相机返回…' : capsuleEnabled ? '火漆封存' : '保存'}}
         </button>
-      </view>
-      <view wx:if="{{publishResultNotFound && pendingResult && !posting}}" class="compose-footer__links">
-        <button class="btn-action btn-action--ghost" disabled="{{draftExitNavigating}}" data-recovery="{{draftRecoveryVersion}}"
-          hover-class="u-press" bindtap="onRetryOriginalPublish">重新确认发布</button>
       </view>
     </block>
   </view>
@@ -563,7 +565,7 @@
       draftPreviewOpen && canPost && !pendingResult && !publishCorrection && !existingMomentId && !publishDeleted && !editConflict &&
       !uploadFailure && !missingDraftMedia && !momentDateError && !posting && !draftExitNavigating && !recording && !recordPending &&
       !locationPicking && !mediaPickerPending && !voiceCandidate && !textareaFocused && draggingImageIndex < 0}}"
-    visible="{{true}}" title="预览成稿" max-height="86vh"
+    visible="{{true}}" title="预览成稿" draggable="{{!draftCoverPicker}}" max-height="86vh"
     data-preview="{{draftPreviewRevision}}" data-recovery="{{draftRecoveryVersion}}" bind:close="onCloseDraftPreview">
     <view class="compose-draft-preview card-soft">
       <view class="compose-draft-preview__paper">
@@ -607,6 +609,8 @@
               <text>{{locationFull ? (locationFull.name || locationFull.address || '已选地点') : (location || '添个地点')}} ›</text>
               <text wx:if="{{locationFull.name && locationFull.address && locationFull.name !== locationFull.address}}" class="meta__address">{{locationFull.address}}</text>
             </button>
+            <text wx:if="{{mood && moodLabel}}" class="compose-draft-preview__stamp">{{moodLabel}}</text>
+            <text wx:if="{{capsuleEnabled && unlockDateLabel}}" class="compose-draft-preview__stamp">封存至 {{unlockDateLabel}}</text>
             <block wx:for="{{tagList}}" wx:key="key">
               <text wx:if="{{tagSelected === item.key}}" class="compose-draft-preview__stamp">{{item.label}}</text>
             </block>

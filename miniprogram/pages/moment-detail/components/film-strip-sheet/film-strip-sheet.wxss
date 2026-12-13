@@ -49,7 +49,9 @@
 .film-image { width: 100%; height: 100%; }
 .film-slot { position: absolute; box-sizing: border-box; }
 .film-slot--active { border: 1px solid #f5cf86; box-shadow: 0 0 0 1px rgba(62, 39, 16, .4); }
-.film-picker-heading { flex-wrap: wrap; }
+.film-preview--warm .film-slot--active { border: 2px solid #492c1a; box-shadow: 0 0 0 1px #fff5e5; }
+.film-picker-heading, .film-status { flex-wrap: wrap; }
+.film-status text { flex: 1 0 100%; }
 .film-preview { position: relative; display: block; height: min(216px, 27vh); box-shadow: 0 8rpx 28rpx rgba(27, 16, 10, .24); }
 .film-preview--duo { width: min(131.35px, 16.42vh); }
 .film-preview--trio { width: min(88.36px, 11.05vh); }

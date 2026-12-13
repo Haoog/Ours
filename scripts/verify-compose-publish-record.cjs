@@ -229,6 +229,7 @@ function scenario(disk = { storage: new Map(), files: new Set(['/image.jpg', '/v
     getCurrentPages: () => controls.pages || [],
     setTimeout(callback, delay) {
       const id = ++timerId
+      if (delay === 500 || delay === 900) controls.returnDelay = delay
       if (delay === 6000) {
         removalTimers.set(id, callback)
         return id
@@ -281,8 +282,61 @@ function scenario(disk = { storage: new Map(), files: new Set(['/image.jpg', '/v
       setData(values, rendered) {
         assert.notEqual(this.unloaded, true, 'must not update an unloaded page')
         Object.assign(this.data, values)
+        this._syncEmbedded?.()
         rendered?.()
       },
+    }
+    if (route === 'pages/moments/moments') {
+      const embeddedFile = 'subpages/map/components/embedded-map/embedded-map.ts'
+      load(embeddedFile)
+      const compDef = components.get(embeddedFile)
+      const embedded = {
+        ...compDef.methods,
+        route: 'subpages/map/components/embedded-map/embedded-map',
+        properties: Object.fromEntries(Object.entries(compDef.properties).map(([k, v]) => [k, structuredClone(v.value)])),
+        data: structuredClone(compDef.data),
+        setData(values, rendered) { Object.assign(this.data, values); rendered?.() },
+        triggerEvent(name, detail) {
+          const events = {
+            ready: 'onEmbeddedMapReady', placeselect: 'onEmbeddedMapPlaceSelect',
+            openfootprint: 'onEmbeddedMapOpenFootprint', openplace: 'onEmbeddedMapOpenPlace',
+            openstory: 'onEmbeddedMapOpenStory', recordvisit: 'onEmbeddedMapRecordVisit', compose: 'onTapCompose',
+          }
+          if (events[name] && typeof page[events[name]] === 'function') {
+            page[events[name]]({ detail })
+          }
+        },
+        _attached: false,
+      }
+      page.embeddedMap = embedded
+      page.selectComponent = selector => selector === '#embedded-map' ? embedded : null
+      page._syncEmbedded = () => {
+        const prev = { ...embedded.properties }
+        embedded.properties.active = page.data.bootState === 'ready' && page.data.viewMode === 'map'
+        embedded.properties.themeId = page.data.themeId
+        embedded.properties.deletedMoments = page.data.deletedMoments
+        embedded.properties.refreshToken = page.data.embeddedMapRefreshToken
+        embedded.properties.invalidateToken = page.data.embeddedMapInvalidateToken
+        embedded.properties.checkToken = page.data.embeddedMapCheckToken
+        embedded.properties.resetToken = page.data.embeddedMapResetToken
+        embedded.properties.hideToken = page.data.embeddedMapHideToken
+        embedded.properties.restorePlaceId = page.data.embeddedMapRestorePlaceId
+        embedded.properties.restoreToken = page.data.embeddedMapRestoreToken
+        embedded.properties.mountAttempt = page.data.embeddedMapAttempt
+        if (!embedded._attached && page.data.embeddedMapActivated) {
+          embedded._attached = true
+          compDef.lifetimes.attached.call(embedded)
+        } else if (embedded._attached) {
+          if (embedded.properties.mountAttempt !== prev.mountAttempt) compDef.observers.mountAttempt.call(embedded, embedded.properties.mountAttempt)
+          if (embedded.properties.active !== prev.active) compDef.observers.active.call(embedded, embedded.properties.active)
+          if (embedded.properties.resetToken !== prev.resetToken) compDef.observers.resetToken.call(embedded, embedded.properties.resetToken)
+          if (embedded.properties.invalidateToken !== prev.invalidateToken) compDef.observers.invalidateToken.call(embedded, embedded.properties.invalidateToken)
+          if (embedded.properties.checkToken !== prev.checkToken) compDef.observers.checkToken.call(embedded, embedded.properties.checkToken)
+          if (embedded.properties.refreshToken !== prev.refreshToken) compDef.observers.refreshToken.call(embedded, embedded.properties.refreshToken)
+          if (embedded.properties.hideToken !== prev.hideToken) compDef.observers.hideToken.call(embedded, embedded.properties.hideToken)
+          if (embedded.properties.restoreToken !== prev.restoreToken) compDef.observers.restoreToken.call(embedded, embedded.properties.restoreToken)
+        }
+      }
     }
     if (route === 'pages/compose/compose') mockComposeExitSheets(page, wx)
     return page
@@ -301,7 +355,7 @@ function scenario(disk = { storage: new Map(), files: new Set(['/image.jpg', '/v
     get session() { return session },
     readDraft: load('services/compose-draft.ts').readComposeDraft,
     waitForDraft: load('services/compose-draft.ts').waitForComposeDraftSave,
-    saveDraft: load('services/compose-draft.ts').saveComposeDraft,
+    saveDraft: load('pages/compose/compose-draft-writer.ts').saveComposeDraft,
     ...(realCloudUrls && { cloudUrls: load('utils/cloud-url-cache.ts') }),
     restart: () => scenario(disk, clock),
     callOurs: load('services/cloud-api.ts').callOurs,
@@ -369,6 +423,13 @@ test('G2-C: recover a mood and seal a photo capsule without a fresh Polaroid mar
   assert.equal(reopened.data.moodLabel, '小雨')
   assert.equal(reopened.data.capsuleEnabled, true)
   assert.equal(reopened.data.unlockDate, form.data.tomorrowKey)
+  reopened.onOpenDraftPreview({ currentTarget: { dataset: {} } })
+  const preview = compiledComposeAction(reopened, 'onCloseDraftPreview', undefined, 'bind:close')
+  assert.equal(preview.attr.draggable, true)
+  assert.ok(composeNodeText(preview).includes('小雨'))
+  assert.ok(composeNodeText(preview).includes('封存至 ' + reopened.data.unlockDateLabel))
+  reopened.onCloseDraftPreview({ currentTarget: { dataset: { preview: reopened.data.draftPreviewRevision } } })
+  assert.equal(reopened.data.textareaFocused, false)
   restarted.controls.cloud = (action, payload) => action === 'addMoment' ? saved(payload, 'sealed-photo') : absent
   await reopened.onSubmit()
   assert.equal(reopened.data.saved, true, reopened.data.uploadFailure)
@@ -376,6 +437,9 @@ test('G2-C: recover a mood and seal a photo capsule without a fresh Polaroid mar
   assert.equal(payload.mood, 'rainy')
   assert.equal(payload.unlockDate, form.data.tomorrowKey)
   assert.equal(restarted.consumeFreshPublishPolaroid('sealed-photo'), false)
+  assert.equal(restarted.controls.returnDelay, 900)
+  assert.equal(restarted.toasts.includes('已保存'), false)
+  assert.ok(!visibleComposeText(reopened).includes(reopened.data.unlockDateLabel))
 })
 
 test('G2-C: a wish photo publication refreshes a conflicting version and keeps its receipt until manual return', async t => {
@@ -1096,11 +1160,13 @@ for (const embedded of [false, true]) {
 async function verifyFootprintVisit(t, embedded, checkLocationOpening = false) {
   const { loadCloud, post } = require('./verify-map-boundaries.cjs')
   const mapRoute = embedded ? 'pages/moments/moments' : 'subpages/map/map'
+  const embeddedRoute = 'subpages/map/components/embedded-map/embedded-map'
   const detailRoute = 'pages/moment-detail/moment-detail'
-  const render = compileTemplates([mapRoute, composeRoute, detailRoute])
+  const render = compileTemplates(embedded ? [mapRoute, embeddedRoute, composeRoute, detailRoute] : [mapRoute, composeRoute, detailRoute])
   const nodes = node => typeof node === 'object' ? [node, ...node.children.flatMap(nodes)] : []
   const text = node => typeof node === 'string' ? node : node.children.map(text).join('')
-  const find = (page, binding, name) => nodes(render.get(page.route)(page.data)).find(node => node.attr?.[binding] === name)
+  const renderTarget = page => render.get(page.route)(page.route === embeddedRoute ? { ...page.properties, ...page.data } : page.data)
+  const find = (page, binding, name) => nodes(renderTarget(page)).find(node => node.attr?.[binding] === name)
   const flush = () => new Promise(resolve => setImmediate(resolve))
   const dispatch = (page, action) => page[action.attr.bindtap]({ currentTarget: { dataset: {
     id: action.attr['data-id'], mode: action.attr['data-mode'], placeId: action.attr['data-place-id'],
@@ -1149,23 +1215,24 @@ async function verifyFootprintVisit(t, embedded, checkLocationOpening = false) {
       await map.onShow()
       const requests = []
       h.controls.onNavigateTo = request => requests.push(request)
+      const embeddedMap = embedded ? map.embeddedMap : map
       if (embedded) {
         const mapTab = find(map, 'data-mode', 'map')
         assert.ok(mapTab)
         dispatch(map, mapTab)
         await flush()
-        const stationChip = id => nodes(render.get(mapRoute)(map.data)).find(node =>
+        const stationChip = id => nodes(renderTarget(embeddedMap)).find(node =>
           node.attr?.bindtap === 'onTapMapPlace' && node.attr['data-id'] === id)
-        dispatch(map, stationChip('31.1100,121.4800'))
-        const stale = find(map, 'bindtap', 'onRecordMapVisit')
-        dispatch(map, stationChip(stationId))
-        dispatch(map, stale)
+        dispatch(embeddedMap, stationChip('31.1100,121.4800'))
+        const stale = find(embeddedMap, 'bindtap', 'onRecordMapVisit')
+        dispatch(embeddedMap, stationChip(stationId))
+        dispatch(embeddedMap, stale)
         assert.equal(requests.length, 0, '旧同名站按钮不能打开当前站的草稿')
-        const action = find(map, 'bindtap', 'onRecordMapVisit')
+        const action = find(embeddedMap, 'bindtap', 'onRecordMapVisit')
         assert.equal(action.attr['data-place-id'], stationId)
         assert.equal(action.children.join(''), '记一次到访')
-        tap(map, 'onRecordMapVisit')
-        tap(map, 'onRecordMapVisit')
+        tap(embeddedMap, 'onRecordMapVisit')
+        tap(embeddedMap, 'onRecordMapVisit')
         assert.equal(requests.length, 1)
         if (mode === 'navigation-retry') {
           const failure = { errMsg: 'navigateTo:fail webview count limit exceed' }
@@ -1176,7 +1243,7 @@ async function verifyFootprintVisit(t, embedded, checkLocationOpening = false) {
           const failedForm = await h.open(failedOptions)
           assert.match(failedForm.data.editError, /本站入口已失效/)
           failedForm.onUnload()
-          tap(map, 'onRecordMapVisit')
+          tap(embeddedMap, 'onRecordMapVisit')
           assert.equal(requests.length, 2)
         }
       } else {
@@ -1372,23 +1439,23 @@ async function verifyFootprintVisit(t, embedded, checkLocationOpening = false) {
       await flush()
       assert.equal(h.navigations.at(-1), 'back')
       if (mode === 'refresh-retry') {
-        assert.match(map.data.secondaryError, /合成足迹网络故障/)
-        assert.equal(map.data.selectedMapPlaceId, stationId)
-        assert.equal(map.data.selectedMapPlace.momentCount, 1)
-        assert.ok(find(map, 'bindtap', 'onRecordMapVisit').attr.disabled)
+        assert.match(embeddedMap.data.loadError, /合成足迹网络故障/)
+        assert.equal(embeddedMap.data.selectedMapPlaceId, stationId)
+        assert.equal(embeddedMap.data.selectedMapPlace.momentCount, 1)
+        assert.ok(find(embeddedMap, 'bindtap', 'onRecordMapVisit').attr.disabled)
         h.controls.cloud = (action, payload) => cloud.invoke(action, payload)
-        tap(map, 'onRetrySecondary')
+        tap(embeddedMap, 'onRetryMap')
         await flush()
-        assert.equal(map.data.secondaryError, '')
+        assert.equal(embeddedMap.data.loadError, '')
         assert.equal(rows.length, 3, '足迹重试只重读，不重复写入')
       }
       const count = ['save', 'retry', 'same-station', 'background', 'navigation-retry', 'refresh-retry'].includes(mode) ? 2 : 1
       if (embedded) {
         assert.equal(map.data.viewMode, 'map')
-        assert.equal(map.data.selectedMapPlaceId, stationId)
-        assert.equal(map.data.mapOverview, false)
-        assert.equal(map.data.selectedMapPlace.momentCount, count)
-        const latest = find(map, 'data-id', rows.at(-1)._id)
+        assert.equal(embeddedMap.data.selectedMapPlaceId, stationId)
+        assert.equal(embeddedMap.data.mapOverview, false)
+        assert.equal(embeddedMap.data.selectedMapPlace.momentCount, count)
+        const latest = find(embeddedMap, 'data-id', rows.at(-1)._id)
         if (count === 2) assert.equal(latest.attr.bindtap, 'onTapMapStory')
       } else {
         assert.equal(map.data.selectedPlaceId, stationId)
@@ -1396,7 +1463,7 @@ async function verifyFootprintVisit(t, embedded, checkLocationOpening = false) {
         assert.equal(map.data.selectedPlace.momentCount, count)
         assert.equal(map.data.selectedPlace.latestMomentId, 'station-0', '原站仍按回忆日期显示 11 月 18 日的较新记录')
       }
-      assert.equal(map.data.places.find(place => place.id === '31.1100,121.4800')?.momentCount, mode === 'changed-place' ? 2 : 1)
+      assert.equal(embeddedMap.data.places.find(place => place.id === '31.1100,121.4800')?.momentCount, mode === 'changed-place' ? 2 : 1)
       assert.equal(h.readDraft().content, '先前尚未完稿')
       assert.equal(h.toasts.includes('已保存至 2024-12 足迹'), mode === 'cross-month')
       assert.equal(h.toasts.includes('已保存，地点已更改'), mode === 'changed-place' || mode === 'removed-place')
@@ -2815,7 +2882,7 @@ test('第445轮：普通时间线的原生照片按钮切换筛选并拒绝旧�
 test('round 253: a located recap draft stays editable after rejection and recovers through Footprints', async () => {
   const { loadCloud, post } = require('./verify-map-boundaries.cjs')
   const routes = ['pages/moments/moments', 'pages/compose/compose', 'pages/profile/profile',
-    'subpages/map/map', 'pages/moment-detail/moment-detail', 'components/footprint-map/footprint-map']
+    'subpages/map/map', 'pages/moment-detail/moment-detail', 'subpages/map/components/footprint-map/footprint-map']
   const renderers = compileTemplates(routes)
   const nodes = node => typeof node === 'object' ? [node, ...node.children.flatMap(nodes)] : []
   const text = node => typeof node === 'string' ? node : node.children.map(text).join('')
@@ -2968,7 +3035,7 @@ test('round 253: a located recap draft stays editable after rejection and recove
   assert.equal(rows.length, initialIds.size)
   checkDraft(second, restored, corrected, true)
   assert.match(text(renderers.get(restored.route)(restored.data)), /保存结果待确认/)
-  checkedAction(restored, 'onSubmit', '重试确认')
+  checkedAction(restored, 'onSubmit', '查询保存结果')
   await exit(second, restored)
 
   const third = second.restart()
@@ -2986,18 +3053,24 @@ test('round 253: a located recap draft stays editable after rejection and recove
     }
     return cloud.invoke(action, payload)
   }
-  const confirming = submit(pending, '重试确认')
+  const confirming = submit(pending, '查询保存结果')
   await started
   const visibleWhileChecking = text(renderers.get(pending.route)(pending.data))
   releaseLookup()
   await confirming
+  assert.equal(pending.data.publishResultNotFound, true)
+  assert.equal(third.readDraft().pendingResult, true)
+  assert.equal(rows.length, initialIds.size)
+  assert.ok(!third.calls.some(([action]) => action === 'addMoment' || action === 'validateMoment'))
+  const resubmit = checkedAction(pending, 'onRetryOriginalPublish', '重新提交这份回忆')
+  await tap(pending, resubmit, { recovery: resubmit.attr['data-recovery'], attempt: resubmit.attr['data-attempt'] })
   assert.match(visibleWhileChecking, /正在确认发布结果/)
   assert.doesNotMatch(visibleWhileChecking, /保存结果待确认|草稿已保存到本机/)
   await flush()
   const publishActions = ['getPublishedMoment', 'validateMoment', 'addMoment']
   for (const harness of [first, second, third]) {
     const publishCalls = harness.calls.filter(([action]) => publishActions.includes(action))
-    const expectedActions = harness === second ? [...publishActions, 'addMoment'] : publishActions
+    const expectedActions = harness === second ? [...publishActions, 'addMoment'] : harness === third ? ['getPublishedMoment', ...publishActions] : publishActions
     assert.deepEqual(actions(publishCalls), expectedActions)
     for (const [action, payload] of publishCalls) {
       assert.equal(payload.coupleId, 'space')
@@ -3143,9 +3216,14 @@ for (const pendingResult of [false, true]) {
     assert.equal(restored.data.images.length, 0)
     assert.equal(restored.data.missingDraftMedia, true)
     if (pendingResult) {
+      const stale = await first.restart().open({ draftRequest: original.requestId })
+      assert.equal(stale.data.editError, '这份草稿已变化，请返回后重新打开')
+      assert.equal(stale.data.canPost, false)
+      stale.onUnload()
       restored.onSkipMissingDraftMedia()
       assert.equal(harness.modals.length, 0)
       await restored.onSubmit()
+      await retryMissingResult(harness, restored)
       assert.equal(harness.calls[0][0], 'getPublishedMoment')
       assert.equal(harness.calls[0][1].requestId, original.requestId)
       assert.equal(restored.data.pendingResult, false)
@@ -3339,15 +3417,29 @@ for (const lookupFails of [false, true]) {
     await form.onSubmit()
     assert.equal(harness.calls.at(-1)[1].requestId, requestId)
     assert.equal(harness.readDraft(), null)
-    assert.equal(harness.toasts.at(-1), '已保存')
+    assert.equal(form.data.saved, true)
+    assert.equal(harness.toasts.includes('已保存'), false)
   })
+}
+
+async function retryMissingResult(harness, form) {
+  assert.equal(form.data.pendingResult, true)
+  assert.equal(form.data.publishResultNotFound, true)
+  assert.equal(harness.readDraft().pendingResult, true)
+  assert.equal(harness.readDraft().requestId, form.requestId)
+  const node = compiledComposeAction(form, 'onRetryOriginalPublish')
+  await form.onRetryOriginalPublish({ currentTarget: { dataset: {
+    recovery: node.attr['data-recovery'], attempt: node.attr['data-attempt'],
+  } } })
 }
 
 async function rejectOnRetry(harness, form) {
   const start = harness.calls.length
   harness.controls.cloud = action => action === 'validateMoment' ? rejected : absent
   await form.onSubmit()
-  assert.deepEqual(actions(harness.calls.slice(start)), ['getPublishedMoment', 'validateMoment'])
+  assert.deepEqual(actions(harness.calls.slice(start)), ['getPublishedMoment'])
+  await retryMissingResult(harness, form)
+  assert.deepEqual(actions(harness.calls.slice(start)), ['getPublishedMoment', 'getPublishedMoment', 'validateMoment'])
   assert.equal(form.data.pendingResult, false, 'definitive media rejection should unlock the form')
   assert.equal(harness.readDraft().pendingResult, false)
 }
@@ -3372,7 +3464,8 @@ test('definitive rejection unlocks the persisted draft, then correction reconcil
   assert.equal(retry[2][1].content, '已修正')
   assert.deepEqual(retry[2][1].images, [])
   assert.equal(harness.readDraft(), null)
-  assert.equal(harness.toasts.at(-1), '已保存')
+  assert.equal(restored.data.saved, true)
+  assert.equal(harness.toasts.includes('已保存'), false)
 })
 
 test('an old commit found at reconciliation or returned from create preserves corrections and links to the existing record', async () => {
@@ -3427,7 +3520,8 @@ test('after unlocking and reopening, an original receipt completes only if the m
       assert.equal(harness.toasts.includes('已保存'), false)
     } else {
       assert.equal(harness.readDraft(), null)
-      assert.equal(harness.toasts.at(-1), '已保存')
+      assert.equal(restored.data.saved, true)
+      assert.equal(harness.toasts.includes('已保存'), false)
     }
   }
 })
@@ -3456,6 +3550,8 @@ test('cancel keeps a corrected publish draft open until the remaining photo and 
   assert.deepEqual([...form.data.images], [pending.images[0]])
   await form.onSubmit()
   assert.deepEqual(actions(harness.calls), ['getPublishedMoment'])
+  await retryMissingResult(harness, form)
+  assert.deepEqual(actions(harness.calls), ['getPublishedMoment', 'getPublishedMoment'])
   assert.equal(harness.calls[0][1].requestId, pending.requestId)
   assert.equal(form.data.publishCorrection, true)
 
@@ -3488,7 +3584,7 @@ test('cancel keeps a corrected publish draft open until the remaining photo and 
   assert.equal(reopened.data.missingDraftMedia, false)
   assert.equal(reopened.data.content, '修正后的正文')
   assert.deepEqual([...reopened.data.images], [pending.images[0]])
-  assert.deepEqual(actions(harness.calls), ['getPublishedMoment'])
+  assert.deepEqual(actions(harness.calls), ['getPublishedMoment', 'getPublishedMoment'])
   assert.deepEqual(harness.uploads, [])
 })
 
@@ -3506,14 +3602,17 @@ test('matching corrected media receipts complete after reopening, including a cr
     }
     await form.onSubmit()
     await form.onSubmit()
+    await retryMissingResult(harness, form)
     assert.equal(harness.readDraft().pendingResult, true)
     assert.equal(harness.readDraft().pendingMediaReceipts.length, 2)
     form.onUnload()
     const restored = await harness.open()
     harness.controls.cloud = action => action === foundAt ? corrected : absent
     await restored.onSubmit()
+    if (foundAt === 'addMoment') await retryMissingResult(harness, restored)
     assert.equal(harness.readDraft(), null)
-    assert.equal(harness.toasts.at(-1), '已保存')
+    assert.equal(restored.data.saved, true)
+    assert.equal(harness.toasts.includes('已保存'), false)
   }
 })
 
@@ -3525,7 +3624,9 @@ test('a missing lookup followed by video compression failure or post-compression
     harness.controls.cloud = (action, payload) => action === 'validateMoment' && payload.mediaBytes > 0 ? rejected : absent
     const start = harness.calls.length
     await form.onSubmit()
-    assert.deepEqual(actions(harness.calls.slice(start)), ['getPublishedMoment', 'validateMoment', ...(badVideo ? [] : ['validateMoment'])])
+    assert.deepEqual(actions(harness.calls.slice(start)), ['getPublishedMoment'])
+    await retryMissingResult(harness, form)
+    assert.deepEqual(actions(harness.calls.slice(start)), ['getPublishedMoment', 'getPublishedMoment', 'validateMoment', ...(badVideo ? [] : ['validateMoment'])])
     assert.equal(harness.readDraft().requestId, requestId)
     assert.equal(harness.readDraft().pendingResult, false)
     form.onRemoveVideo({ currentTarget: { dataset: { src: form.data.video } } })
@@ -3579,7 +3680,8 @@ test('a retry business rejection preserves a lost first publish receipt and its 
       harness.controls.cloud = () => original
       await form.onSubmit()
       assert.equal(harness.readDraft(), null)
-      assert.equal(harness.toasts.at(-1), '已保存')
+      assert.equal(form.data.saved, true)
+      assert.equal(harness.toasts.includes('已保存'), false)
     }
   }
 })
@@ -3871,13 +3973,15 @@ for (const originalCommitted of [true, false]) {
       return absent
     }
     await confirmation.onSubmit()
+    assert.deepEqual(actions(harness.calls.slice(start)), ['getPublishedMoment', 'getPublishedMoment'])
+    if (!originalCommitted) await retryMissingResult(harness, confirmation)
     assert.deepEqual(actions(harness.calls.slice(start)), [
-      'getPublishedMoment', 'getPublishedMoment', ...(originalCommitted ? [] : ['validateMoment', 'addMoment']),
+      'getPublishedMoment', 'getPublishedMoment', ...(originalCommitted ? [] : ['getPublishedMoment', 'validateMoment', 'addMoment']),
     ])
     assert.equal(harness.uploads.length, originalCommitted ? 2 : 3)
     assert.equal(confirmation.data.saved, true)
     assert.equal(harness.readDraft(), null)
-    assert.equal(harness.toasts.at(-1), '已保存')
+    assert.equal(harness.toasts.includes('已保存'), false)
   })
 }
 
@@ -3973,6 +4077,7 @@ test('lookup, validation, and upload transport failures retain uncertainty; a ge
     harness.controls.uploadFailure = failingAction === 'upload'
     const start = harness.calls.length
     await form.onSubmit()
+    if (failingAction !== 'getPublishedMoment') await retryMissingResult(harness, form)
     assert.equal(form.data.pendingResult, true)
     assert.equal(harness.readDraft().pendingResult, true)
     assert.equal(actions(harness.calls.slice(start)).includes('addMoment'), false)
@@ -3982,7 +4087,8 @@ test('lookup, validation, and upload transport failures retain uncertainty; a ge
   await form.onSubmit()
   assert.deepEqual(actions(harness.calls.slice(start)), ['getPublishedMoment'])
   assert.equal(harness.readDraft(), null)
-  assert.equal(harness.toasts.at(-1), '已保存')
+  assert.equal(form.data.saved, true)
+  assert.equal(harness.toasts.includes('已保存'), false)
 })
 
 test('stale authorize success cannot start recording after hide and show or consume a new tap', async () => {
@@ -5402,6 +5508,7 @@ async function openVoicePreview({ cloud = false, candidate = false, temporaryCan
   h.controls.createAudio = () => {
     const handlers = {}
     const context = {
+      seeks: [], seek(seconds) { this.seeks.push(seconds) },
       handlers, stops: 0, pauses: 0, destroys: 0, playing: false,
       onPlay: callback => { handlers.play = callback },
       onPause: callback => { handlers.pause = callback },
@@ -5567,12 +5674,19 @@ test('round 18 voice: an old cloud response cannot clear a newer cloud preview',
 
 test('round 18 voice: original and candidate can pause, resume and switch without old callbacks stopping the new recording', async () => {
   const s = await openVoicePreview({ candidate: true })
+  const seek = (source, path, seconds) => s.form.onSeekVoicePreview({ currentTarget: { dataset: { source, path } }, detail: { seconds } })
+  seek('original', s.file, 1.5)
+  assert.equal(s.plays.length, 0)
   await s.tap()
+  assert.deepEqual(s.audio[0].seeks, [1.5])
   assert.equal(s.label(), '暂停')
   await s.tap()
   assert.equal(s.label(), '试听原录音')
   await s.tap()
   await s.tap('candidate')
+  seek('candidate', s.file, 1)
+  seek('candidate', s.replacement, 2.5)
+  assert.deepEqual(s.audio[1].seeks, [2.5])
   for (const callback of Object.values(s.audio[0].handlers)) callback()
   assert.deepEqual(s.plays, [s.file, s.file, s.replacement])
   assert.equal(s.audio[0].destroys, 1)
@@ -5645,6 +5759,10 @@ test('第342轮 编辑回忆时第二段录音原行重试，继续保存正文�
   await s.tap()
   assert.deepEqual(links, [file])
   assert.deepEqual(plays, [signed])
+  for (const attachmentId of ['stale', file]) form.onSeekVoicePreview({ currentTarget: { dataset: {
+    voiceIndex: 1, attachmentId, attachmentRevision: form.data.attachmentEditRevision,
+  } }, detail: { seconds: 1.25 } })
+  assert.deepEqual(audio[0].seeks, [1.25])
   await s.tap()
   assert.equal(audio[0].pauses, 1)
   audio[0].handlers.error()
@@ -6979,7 +7097,8 @@ test('第462批 编辑保存返回失败后只接受当前回执的回忆列表�
   assert.equal(h.calls.filter(([name]) => name === 'compareAndUpdateMomentFields').length, 1)
 })
 
-test('第418轮 当天补记已保存后可查看这条回忆，再返回原纪念日', async t => {
+for (const [fromTab, returnLabel] of [[undefined, '返回纪念日'], ['home', '返回首页'], ['moments', '返回回忆'], ['profile', '返回我们']]) {
+test(`第418轮 当天补记已保存后可查看这条回忆，再${returnLabel}`, async t => {
   const h = scenario()
   h.controls.verifiedDraftSession = true
   Object.assign(h.session.couple, { id: 'space', startDate: '2020-01-01' })
@@ -6987,7 +7106,7 @@ test('第418轮 当天补记已保存后可查看这条回忆，再返回原纪�
   const { token } = h.prepareAnniversaryDateDraft({
     date: '2025-12-01', isCurrent: () => true, onSaved: date => savedDates.push(date),
   })
-  const page = await h.open({ anniversaryDateDraft: token })
+  const page = await h.open({ anniversaryDateDraft: token, fromTab })
   content(page, '纪念日当天的合成补记')
   h.controls.cloud = (action, payload) => action === 'addMoment' ? saved(payload, 'day/new') : absent
   h.controls.onNavigateTo = options => options.success({ errMsg: 'navigateTo:ok' })
@@ -7003,12 +7122,13 @@ test('第418轮 当天补记已保存后可查看这条回忆，再返回原纪�
   await view()
   page.onHide()
   await page.onShow()
-  assert.equal(compiledComposeAction(page, 'onReturnAfterSave').children.join('').trim(), '返回纪念日')
+  assert.equal(compiledComposeAction(page, 'onReturnAfterSave').children.join('').trim(), returnLabel)
   await round194Tap(page, 'onReturnAfterSave')()
   assert.deepEqual(h.navigations, ['/pages/moment-detail/moment-detail?id=day%2Fnew', 'back'])
   assert.deepEqual(savedDates, ['2025-12-01'])
   assert.equal(h.calls.filter(([action]) => action === 'addMoment').length, 1)
 })
+}
 
 test('第422轮 整月补记的查看和返回失败均可重试，回执不重复写入或读取', async t => {
   const h = scenario()
@@ -7581,6 +7701,7 @@ test('第232轮 长文补记在保存区核对入档日期，正常发布仍自�
   assert.equal(h.readDraft(), null)
   assert.equal(page.data.saved, true)
   assert.equal(continueEntries, 0)
+  assert.equal(h.controls.returnDelay, 500)
   assert.ok(today, '可补记过去日期的普通新稿能从顶部元信息条改日期')
   assert.deepEqual(postingDates, [])
   assert.deepEqual(first, ['2024-02-27'])
@@ -7683,7 +7804,7 @@ test('第254轮 特殊状态保留原保存动作并隐藏标签摘要', async (
   const page = await h.open()
   round254Input(page, round254Body)
   for (const [state, action, label, disabled] of [
-    [{ pendingResult: true }, 'onSubmit', '重试确认', false],
+    [{ pendingResult: true }, 'onSubmit', '查询保存结果', false],
     [{ posting: true }, 'onSubmit', '保存中…', true],
     [{ editConflict: true }, 'onSubmit', '核对草稿', false],
     [{ mediaPickerPending: true }, 'onSubmit', '等待相册或相机返回…', true],
@@ -8696,7 +8817,7 @@ test('日期行保留原日期，在待确认、保存中和单日范围时锁�
   }
 })
 
-for (const loseReply of [false, true]) test(`T3:B1 author appends a photo and keeps ID/comments (${loseReply ? 'lost reply and restart' : 'normal reply'})`, async () => {
+for (const [usageVersion, loseReply] of [[4, false], [4, true], [3, false], [3, true]]) test(`T3:B1 author appends a photo and keeps ID/comments (${loseReply ? 'lost reply and restart' : 'normal reply'}, usage v${usageVersion})`, async () => {
   const { loadCloud, post } = require('./verify-map-boundaries.cjs')
   const detailRoute = 'pages/moment-detail/moment-detail', composeRoute = 'pages/compose/compose'
   const render = compileTemplates([detailRoute, composeRoute])
@@ -8714,9 +8835,9 @@ for (const loseReply of [false, true]) test(`T3:B1 author appends a photo and ke
   const comments = [{ _id: 'existing-comment', coupleId: 'space', momentId, content: '保留原评论', authorRole: 'B', createdAt: 40 }]
   const measured = []
   const cloud = loadCloud(records, comments, {
-    usageVersion: 3, usage: { momentCount: 1, mediaItems: 1, storageBytes: 100 },
+    usageVersion, usage: { momentCount: 1, mediaItems: 1, storageBytes: 100 },
     sign: async ({ fileList }) => ({ fileList: fileList.map(fileID => ({ fileID, tempFileURL: fileID })) }),
-    measureFile: url => { measured.push(url); return 17 },
+    measureFile: url => { measured.push(url); return url === originalPhoto ? 100 : 17 },
   })
   const h = scenario(undefined, Date, { realCloudUrls: true })
   h.session.openid = 'owner'
@@ -8770,8 +8891,13 @@ for (const loseReply of [false, true]) test(`T3:B1 author appends a photo and ke
   assert.equal(records.length, 1)
   assert.equal(records[0]._id, momentId)
   assert.deepEqual(records[0].images, [originalPhoto, h.uploads[0].fileID])
-  assert.deepEqual(measured, [h.uploads[0].fileID], 'known old media does not have to be re-measured for an append')
+  if (usageVersion === 4) {
+    assert.deepEqual(measured, [h.uploads[0].fileID], 'known old media does not have to be re-measured for an append')
+  } else {
+    assert.deepEqual(measured, [originalPhoto, h.uploads[0].fileID], 'v3 迁移时旧图与新增图应各探测一次')
+  }
   assert.equal(records[0].mediaBytes, 117)
+  assert.equal(records[0].mediaItems, 2)
   assert.deepEqual((await cloud.call('listComments', { momentId })).map(({ id, content }) => [id, content]),
     [['existing-comment', '保留原评论']])
   assert.equal(h.calls.filter(([action]) => action === 'addMoment').length, 0)

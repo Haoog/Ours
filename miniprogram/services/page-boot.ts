@@ -3,7 +3,9 @@ import { getSession, syncSession } from './session'
 
 /** 等待云启动完成，由仍在使用的调用方决定是否跳转。 */
 export async function ensureCloudReadyState(isActive: () => boolean = () => true): Promise<'ready' | 'offline' | 'redirecting'> {
-  await getAppInstance().waitBoot()
+  const app = getAppInstance()
+  const setupRevision = app.setupNavigationRevision?.()
+  await app.waitBoot()
   if (!isActive()) return 'offline'
   // 页面首次进入可复用刚结束的启动结果，显式重试由调用方强制刷新。
   try { await syncSession(false) } catch {
@@ -14,7 +16,8 @@ export async function ensureCloudReadyState(isActive: () => boolean = () => true
   if (!isActive()) return 'offline'
   const session = getSession()
   if (session?.status !== 'ready' || !session.coupleId) {
-    getAppInstance().redirectToSetup()
+    const result = await app.redirectToSetup(setupRevision)
+    if (!isActive() || result === 'failed' || result === 'stale') return 'offline'
     return 'redirecting'
   }
   return 'ready'
@@ -34,9 +37,4 @@ export async function handleInviteQuery(query?: Record<string, string | undefine
   if (!invite) return
   await app.runBoot(invite)
   await app.waitEntryNavigation()
-}
-
-export function isDevBuild(): boolean {
-  const v = getAppInstance().globalData.envVersion
-  return v === 'develop' || v === 'trial'
 }

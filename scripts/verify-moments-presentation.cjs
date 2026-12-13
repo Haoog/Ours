@@ -19,11 +19,13 @@ const moments = 'pages/moments/moments'
 const map = 'subpages/map/map'
 const compose = 'pages/compose/compose'
 const profile = 'pages/profile/profile'
-const footprint = 'components/footprint-map/footprint-map'
+const footprint = 'subpages/map/components/footprint-map/footprint-map'
 const curated = 'subpages/curated/curated'
 const collectionCover = 'components/collection-cover/collection-cover'
-const scopedPages = [moments, detail, curated, collectionCover]
-const templates = [detail, moments, map, compose, profile, footprint, curated, collectionCover].map(page => `${page}.wxml`)
+const yearImprint = 'subpages/zine/components/year-imprint/year-imprint'
+const embeddedMap = 'subpages/map/components/embedded-map/embedded-map'
+const scopedPages = [moments, detail, curated, collectionCover, yearImprint, embeddedMap]
+const templates = [detail, moments, map, compose, profile, footprint, curated, collectionCover, yearImprint, embeddedMap].map(page => `${page}.wxml`)
 const styles = ['app.wxss', ...scopedPages.map(page => `${page}.wxss`)]
 function compile(tool, args) {
   const executable = path.join(compiler, process.platform === 'win32' ? `${tool}.exe` : tool)
@@ -40,6 +42,8 @@ const renderDetail = context.$gwx(templates[0])
 const renderMoments = context.$gwx(templates[1])
 const renderMap = context.$gwx(templates[2])
 const renderCompose = context.$gwx(templates[3])
+const renderYearImprint = context.$gwx(templates[8])
+const renderEmbeddedMap = context.$gwx(templates[9])
 
 function findByClass(node, name) {
   if (node.attr?.class?.split(/\s+/).includes(name)) return node
@@ -57,6 +61,27 @@ function text(node) {
   return node.children.map(text).join('')
 }
 const themeStyle = '--c-bg:#ecf6f1;--c-surface:#f2f9f6;--c-text:#243a31;--c-divider:#d3e6dc;--c-accent-rgb:40,112,81;'
+
+test('合辑照片去重不留空行，其他媒体保留清除按钮，原图接管时保留同张缩略图', () => {
+  const base = { bootState: 'ready', viewMode: 'timeline', mediaFilter: 'image', photoAlbumMode: true,
+    canReturnToCollections: true, timelineFiltersOpen: true, feedActionRevision: 1 }
+  const group = renderMoments(base)
+  assert.ok(!findByClass(group, 'timeline-current-conditions'))
+  assert.ok(nodes(group).some(node => node.attr?.bindtap === 'onTogglePhotos'))
+  for (const patch of [{ canReturnToCollections: false }, { mediaFilter: 'voice' }]) {
+    const tree = renderMoments({ ...base, ...patch })
+    assert.ok(findByClass(tree, 'timeline-current-conditions'))
+    assert.ok(nodes(tree).some(node => node.attr?.bindtap === 'onClearTimelineMedia'))
+  }
+  const viewer = (state, showLoading) => renderMoments({ ...base, albumViewer: { state, showLoading,
+    photo: { stored: true, thumbnail: 'thumb' }, url: 'original', attempt: 7, index: 0 } })
+  assert.ok(!findByClass(viewer('loading', false), 'album-viewer__loading'))
+  assert.ok(findByClass(viewer('loading', true), 'album-viewer__loading'))
+  const ready = viewer('ready', true)
+  assert.ok(!findByClass(ready, 'album-viewer__loading'))
+  assert.match(findByClass(ready, 'album-viewer__thumb').attr.class, /is-hidden/)
+  assert.match(findByClass(ready, 'album-viewer__image').attr.class, /is-ready/)
+})
 
 test('第372轮 普通时间线编译模板提供实况筛选', () => {
   const tree = renderMoments({
@@ -452,16 +477,16 @@ test('empty filtered timeline offers one action back to all memories', () => {
 })
 
 test('#116 empty footprint renders the compose button and location guidance', () => {
-  const data = { ...momentsData, viewMode: 'map', mapEmpty: true }
-  const page = renderMoments(data)
+  const data = { active: true, mapEmpty: true }
+  const page = renderEmbeddedMap(data)
   const action = findByClass(page, 'map-empty__illustration')
   assert.equal(action.tag, 'wx-empty-state')
   assert.equal(action.attr.illustration, 'map')
   assert.equal(action.attr['bind:action'], 'onTapCompose')
   assert.equal(action.attr.actionText, '记下第一站')
   assert.match(action.attr.subtitle, /选择地点/)
-  for (const patch of [{ secondaryLoading: true }, { secondaryError: '离线' }]) {
-    assert.equal(findByClass(renderMoments({ ...data, ...patch }), 'map-empty__illustration'), undefined)
+  for (const patch of [{ loading: true }, { loadError: '离线' }]) {
+    assert.equal(findByClass(renderEmbeddedMap({ ...data, ...patch }), 'map-empty__illustration'), undefined)
   }
 })
 
@@ -503,7 +528,9 @@ test('封存胶囊只显示信封，已拆封语音可播放并在离页后释�
   await timeline.onShow()
   const envelope = card(targetId)
   assert.ok(findByClass(envelope, 'capsule-envelope'))
-  assert.match(text(envelope), /还有 5 天拆封（2030\.08\.02 开启）/)
+  const days = (Date.parse('2030-08-02') - Date.parse(timeline.data.timelineDayEnd)) / 86400000
+  assert.ok(text(envelope).includes('还有 ' + days + ' 天拆封2030.08.02 开启'))
+  assert.doesNotMatch(text(envelope), /封存于/)
   assert.doesNotMatch(JSON.stringify(envelope), /hidden\.jpg|合成文本/)
   dispatch(timeline, envelope)
   assert.deepEqual(toasts, ['这封信将在 2030.08.02 拆封'])
@@ -518,7 +545,7 @@ test('封存胶囊只显示信封，已拆封语音可播放并在离页后释�
   assert.equal(timeline.data.vinylPlayingId, '')
 })
 
-test('黑胶弱网显示加载并合并重复点击，系统暂停或停止复位，错误后换链', async t => {
+test('黑胶弱网可取消加载，原位暂停续播，系统暂停或停止复位，错误后换链', async t => {
   const file = 'cloud://synthetic/voice.mp3'
   let release, signing = 0
   const invalidated = [], players = []
@@ -535,6 +562,7 @@ test('黑胶弱网显示加载并合并重复点击，系统暂停或停止复�
     const player = {
       onPlay(fn) { this.playing = fn }, onPause(fn) { this.pauseEvent = fn }, onStop(fn) { this.stopEvent = fn },
       onEnded() {}, onError(fn) { this.error = fn }, play() { this.playing() }, stop() { this.stopEvent() },
+      pause() { this.pauseEvent() },
       destroy() { this.destroyed = true },
     }
     players.push(player)
@@ -545,12 +573,26 @@ test('黑胶弱网显示加载并合并重复点击，系统暂停或停止复�
   const play = () => dispatch(timeline, boundNode(renderTimeline(), 'onPlayVinyl', 'catchtap'), 'catchtap')
   const first = play()
   assert.equal(timeline.data.vinylLoadingId, targetId)
-  assert.match(text(findByClass(renderTimeline(), 'voice-vinyl-card__action')), /加载中/)
-  await play()
+  const action = () => text(findByClass(renderTimeline(), 'voice-vinyl-card__action'))
+  assert.match(action(), /加载中.*取消/)
   assert.equal(signing, 1)
+  const stale = boundNode(renderTimeline(), 'onPlayVinyl', 'catchtap')
+  timeline.data.feedActionRevision++
+  await dispatch(timeline, stale, 'catchtap')
+  assert.equal(timeline.data.vinylLoadingId, targetId)
   release()
   await first
   assert.equal(timeline.data.vinylLoadingId, '')
+  assert.equal(timeline.data.vinylPlayingId, targetId)
+  assert.match(action(), /暂停/)
+  await play()
+  assert.match(action(), /继续/)
+  assert.ok(findByClass(renderTimeline(), 'voice-vinyl-card__disc--paused'))
+  assert.ok(!players[0].destroyed)
+  timeline.data.feedActionRevision++
+  await play()
+  assert.equal(players.length, 1)
+  assert.equal(signing, 1)
   assert.equal(timeline.data.vinylPlayingId, targetId)
   players[0].pauseEvent()
   assert.equal(timeline.data.vinylPlayingId, '')
@@ -571,8 +613,16 @@ test('黑胶弱网显示加载并合并重复点击，系统暂停或停止复�
   assert.equal(players.at(-1).src, 'https://example.test/voice-4.mp3')
   players[0].error()
   assert.equal(timeline.data.vinylPlayingId, targetId)
-  const secondTap = play()
-  await secondTap
+
+  players.at(-1).stopEvent()
+  const cancelled = play()
+  await play()
+  assert.equal(signing, 5)
+  assert.equal(timeline.data.vinylLoadingId, '')
+  release()
+  await cancelled
+  assert.equal(players.length, 4)
+  assert.equal(timeline.data.vinylPlayingId, '')
   const leaving = play()
   timeline.onHide()
   release()
@@ -583,6 +633,57 @@ test('黑胶弱网显示加载并合并重复点击，系统暂停或停止复�
   assert.deepEqual(invalidated, [file])
 })
 
+test('黑胶取链前监听系统中断，旧取链和旧监听不影响新播放，离页解绑', async () => {
+  const file = 'cloud://synthetic/voice.mp3'
+  const listeners = new Set(), players = []
+  const pending = []
+  const { timeline, rows, renderTimeline, wx } = placeFixture({
+    signReelFiles: () => new Promise(resolve => pending.push(() => resolve({ [file]: 'https://example.test/a.mp3' }))),
+  })
+  wx.onAudioInterruptionBegin = fn => listeners.add(fn)
+  wx.offAudioInterruptionBegin = fn => listeners.delete(fn)
+  wx.createInnerAudioContext = () => {
+    const player = { onPlay(fn) { this.started = fn }, onPause() {}, onStop() {}, onEnded() {}, onError() {},
+      play() { this.started() }, stop() {}, destroy() { this.destroyed = true } }
+    players.push(player)
+    return player
+  }
+  rows[0].voices = [{ fileID: file, duration: 9 }]
+  await timeline.onShow()
+  const play = () => dispatch(timeline, boundNode(renderTimeline(), 'onPlayVinyl', 'catchtap'), 'catchtap')
+  const first = play()
+  assert.equal(listeners.size, 1)
+  const [interrupt] = listeners
+  interrupt()
+  assert.equal(listeners.size, 0)
+  assert.equal(timeline.data.vinylLoadingId, '')
+  const second = play()
+  pending.shift()()
+  await first
+  assert.equal(players.length, 0)
+  assert.equal(timeline.data.vinylLoadingId, targetId)
+  pending.shift()()
+  await second
+  interrupt()
+  assert.equal(timeline.data.vinylPlayingId, targetId)
+  assert.equal(listeners.size, 1)
+  const [stop] = listeners
+  stop()
+  assert.equal(players[0].destroyed, true)
+  assert.equal(timeline.data.vinylPlayingId, '')
+  assert.equal(listeners.size, 0)
+  for (const leave of ['onHide', 'onUnload']) {
+    const loading = play()
+    assert.equal(listeners.size, 1)
+    timeline[leave]()
+    assert.equal(listeners.size, 0)
+    pending.shift()()
+    await loading
+    assert.equal(players.length, 1)
+    if (leave === 'onHide') await timeline.onShow()
+  }
+})
+
 test('年度印记在回顾懒加载，失败后显式重试，闰日可进入同日回忆', async t => {
   const calls = []
   const fixture = placeFixture({ readHeatmap: async (year, options) => {
@@ -591,7 +692,8 @@ test('年度印记在回顾懒加载，失败后显式重试，闰日可进入�
     return { year, totalMoments: 5, activeDays: 1, longestStreak: 1,
       days: [{ date: `${year}-02-29`, count: 5, level: 4, anniversaryTitle: '相遇' }] }
   } })
-  const { timeline, renderTimeline, filters, tick } = fixture
+  const { timeline, filters, tick } = fixture
+  const imprintHost = fixture.mountYearImprint()
   t.after(() => timeline.onUnload())
   await timeline.onShow()
   timeline.switchView('map')
@@ -602,19 +704,19 @@ test('年度印记在回顾懒加载，失败后显式重试，闰日可进入�
   timeline.switchView('recap')
   await tick()
   assert.deepEqual(calls, [[2024, false]])
-  await timeline.loadYearHeatmap(2024)
+  await imprintHost.component.loadYearHeatmap(2024)
   assert.equal(calls.length, 1)
-  dispatch(timeline, boundNode(renderTimeline(), 'onRetryYearHeatmap'))
+  dispatch(imprintHost.component, boundNode(imprintHost.render(), 'onRetryYearHeatmap'))
   await tick()
   assert.deepEqual(calls, [[2024, false], [2024, true]])
-  const imprint = findByClass(renderTimeline(), 'year-imprint')
+  const imprint = findByClass(imprintHost.render(), 'year-imprint')
   assert.equal(nodes(imprint).filter(node => node.attr?.class?.split(/\s+/).includes('year-imprint__cell')).length, 366)
   const day = boundNode(imprint, 'onPickHeatmapDay')
   assert.match(day.attr.ariaLabel, /2024 年 2 月 29 日，5 篇回忆，相遇/)
-  dispatch(timeline, day)
-  assert.match(text(findByClass(renderTimeline(), 'year-imprint__day')), /5 篇回忆 · ★ 相遇/)
+  dispatch(imprintHost.component, day)
+  assert.match(text(findByClass(imprintHost.render(), 'year-imprint__day')), /5 篇回忆 · ★ 相遇/)
   timeline.setData({ capsuleOnly: true, mood: 'rainy' })
-  dispatch(timeline, boundNode(renderTimeline(), 'onOpenHeatmapDay'))
+  dispatch(imprintHost.component, boundNode(imprintHost.render(), 'onOpenHeatmapDay'))
   await tick()
   assert.equal(timeline.data.viewMode, 'timeline')
   assert.equal(timeline.data.capsuleOnly, false)
@@ -729,7 +831,7 @@ test('筛选红点、失败范围和空态展示胶囊与氛围，且各自可�
 test('年度印记从纪念日页返回即刷新，忽略写入之前的在途回执', async t => {
   let revision = 0, title = '旧纪念日', finishOldRead
   const calls = []
-  const { timeline, renderTimeline, tick } = placeFixture({
+  const fixture = placeFixture({
     getWriteRevision: () => revision,
     readHeatmap(year, options) {
       calls.push([revision, options?.fresh === true])
@@ -739,12 +841,14 @@ test('年度印记从纪念日页返回即刷新，忽略写入之前的在途�
       return Promise.resolve(result)
     },
   })
+  const { timeline, tick } = fixture
+  const imprintHost = fixture.mountYearImprint()
   t.after(() => timeline.onUnload())
   await timeline.onShow()
   timeline.setData({ recapYear: 2024, recapMonth: 7 })
   timeline.switchView('recap')
   await tick()
-  const anniversary = () => nodes(renderTimeline()).find(node => node.attr?.bindtap === 'onPickHeatmapDay')
+  const anniversary = () => nodes(imprintHost.render()).find(node => node.attr?.bindtap === 'onPickHeatmapDay')
   assert.match(anniversary().attr.ariaLabel, /旧纪念日/)
   timeline.onHide()
   revision++
@@ -755,7 +859,7 @@ test('年度印记从纪念日页返回即刷新，忽略写入之前的在途�
   assert.match(anniversary().attr.ariaLabel, /改名纪念日/)
 
   timeline.invalidateYearHeatmap(true)
-  const late = timeline.loadYearHeatmap(2024)
+  const late = imprintHost.component.loadYearHeatmap(2024)
   await tick()
   assert.equal(calls.length, 3)
   revision++
@@ -790,10 +894,16 @@ test('浅色精选卡心情文字及图标为白色，原生滚动区和日格�
   }, 0)
   assert.ok(1.05 / (luminance + 0.05) >= 7, '白底图片是蒙层最亮的底色')
   const overlay = momentsCss.match(/\.scene__cell--featured \.scene__cinema::after\s*\{([^}]+)\}/)[1]
-  const top = overlay.match(/to bottom, rgba\((20, 18, 16), (0\.66)\) 0%, rgba\(\1, \2\) (\d+)%?, transparent 24%/)
-  assert.ok(top && Number(top[3]) * 560 / 100 >= 24 + 24 * 1.35)
-  const whiteWall = top[1].split(', ').reduce((sum, value, index) => {
-    const channel = (255 * (1 - Number(top[2])) + Number(value) * Number(top[2])) / 255
+  const stops = Array.from(overlay.matchAll(/rgba\(20, 18, 16, ([.\d]+)\) (\d+)%/g),
+    ([, alpha, at]) => ({ alpha: Number(alpha), at: Number(at) }))
+  assert.deepEqual(stops.map(stop => stop.at), [0, 8, 12, 16, 21, 27])
+  assert.ok(stops.every((stop, i) => !i || stop.alpha < stops[i - 1].alpha))
+  const textBottom = (24 + 24 * 1.35) / 560 * 100
+  const above = stops.findIndex(stop => stop.at >= textBottom)
+  const a = stops[above - 1], b = stops[above]
+  const protection = a.alpha + (b.alpha - a.alpha) * (textBottom - a.at) / (b.at - a.at)
+  const whiteWall = [20, 18, 16].reduce((sum, value, index) => {
+    const channel = (255 * (1 - protection) + value * protection) / 255
     return sum + [0.2126, 0.7152, 0.0722][index] * ((channel + 0.055) / 1.055) ** 2.4
   }, 0)
   const contrast = 1.05 / (whiteWall + 0.05)
@@ -804,9 +914,10 @@ test('浅色精选卡心情文字及图标为白色，原生滚动区和日格�
   assert.equal(findByClass(tree, 'scene').attr.hoverClass, 'u-press--photo')
   assert.match(momentsCss, /\.view-tabs__indicator::after\s*\{[^}]*width: 32rpx;[^}]*height: 4rpx;[^}]*background: var\(--c-accent\);/)
   assert.equal(momentsCss.match(/\.view-tabs__indicator::after/g).length, 1)
-  assert.match(momentsCss, /\.year-imprint__slot\s*\{[^}]*min-width:\s*28px;[^}]*min-height:\s*28px;/)
-  assert.match(momentsCss, /\.year-imprint__cell\s*\{ width: 12px; height: 12px;/)
-  assert.match(momentsCss, /\.year-imprint__cell--selected[^}]*var\(--c-paper\)[^}]*var\(--c-text\)/)
+  const yearImprintCss = fs.readFileSync(path.join(cwd, `${yearImprint}.wxss`), 'utf8')
+  assert.match(yearImprintCss, /\.year-imprint__slot\s*\{[^}]*min-width:\s*28px;[^}]*min-height:\s*28px;/)
+  assert.match(yearImprintCss, /\.year-imprint__cell\s*\{ width: 12px; height: 12px;/)
+  assert.match(yearImprintCss, /\.year-imprint__cell--selected[^}]*var\(--c-paper\)[^}]*var\(--c-text\)/)
   assert.match(momentsCss, /\.moments-filter-scroll\s*\{\s*height:\s*calc\(/)
   assert.match(detailCss, /\.detail-sheet\s*\{\s*height:\s*56vh;/)
   assert.match(compile('wcc', scopedPages.map(page => `${page}.wxml`)), /\$gwx/)
@@ -815,7 +926,7 @@ test('浅色精选卡心情文字及图标为白色，原生滚动区和日格�
 test('零回忆纪念日按日期跳转纪念日列表或补记', async t => {
   const dateAt = days => new Date(Date.now() + (days * 24 + 8) * 3600000).toISOString().slice(0, 10)
   const dates = [dateAt(1), dateAt(-1)]
-  const { timeline, renderTimeline, navigations } = placeFixture({ readAnniversaries: async (action, payload) => {
+  const fixture = placeFixture({ readAnniversaries: async (action, payload) => {
     assert.equal(action, 'listAnniversaries')
     assert.equal(payload.coupleId, 'synthetic-space')
     return [{ id: 'wrong-day', title: '纪念日', daysLeft: 2 }, { id: 'wrong-title', title: '同一天', daysLeft: 1 },
@@ -824,19 +935,22 @@ test('零回忆纪念日按日期跳转纪念日列表或补记', async t => {
     year, totalMoments: 0, activeDays: 0, longestStreak: 0,
     days: dates.filter(date => date.startsWith(String(year))).map(date => ({ date, count: 0, level: 0, anniversaryTitle: '纪念日' })),
   }) })
+  const { timeline, navigations, tick } = fixture
+  const imprintHost = fixture.mountYearImprint()
   t.after(() => timeline.onUnload())
   await timeline.onShow()
   for (const date of dates) {
     const year = Number(date.slice(0, 4))
     timeline.setData({ viewMode: 'recap', recapYear: year })
-    await timeline.loadYearHeatmap(year)
-    const slot = nodes(renderTimeline()).find(node => node.attr?.bindtap === 'onPickHeatmapDay' && node.attr['data-date'] === date)
+    await tick()
+    await imprintHost.component.loadYearHeatmap(year)
+    const slot = nodes(imprintHost.render()).find(node => node.attr?.bindtap === 'onPickHeatmapDay' && node.attr['data-date'] === date)
     assert.ok(slot?.attr.class.includes('year-imprint__slot'))
-    await dispatch(timeline, slot)
-    const action = boundNode(renderTimeline(), 'onOpenHeatmapDay')
+    await dispatch(imprintHost.component, slot)
+    const action = boundNode(imprintHost.render(), 'onOpenHeatmapDay')
     const future = date > dateAt(0)
     assert.equal(text(action), future ? '去纪念日看看 ›' : '为这一天补记 ›')
-    if (!future) await dispatch(timeline, action)
+    if (!future) await dispatch(imprintHost.component, action)
     else assert.equal(navigations.length, 1, '未来星标首次点击直接定位')
     const url = new URL(navigations.at(-1).url, 'https://mini.test')
     if (future) {
@@ -852,11 +966,15 @@ test('放映厅语音签名失败仍显示照片，单帧存原图后暂停，�
   const image = 'cloud://reel/photo.jpg'
   const signedImage = 'https://example.test/photo.jpg'
   const batches = []
-  const { timeline, rows, renderTimeline, tick } = placeFixture({ signReelFiles: async ids => {
-    batches.push(Array.from(ids))
-    if (ids.includes(voice)) throw new Error('语音暂时无法签名')
-    return { [image]: signedImage }
-  } })
+  let showPending
+  const { timeline, rows, renderTimeline, tick, wx } = placeFixture({
+    schedule(fn, delay) { if (delay === 250) showPending = fn; return 1 },
+    signReelFiles: async ids => {
+      batches.push(Array.from(ids))
+      if (ids.includes(voice)) throw new Error('语音暂时无法签名')
+      return { [image]: signedImage }
+    },
+  })
   t.after(() => timeline.onUnload())
   Object.assign(rows[0], { images: ['https://example.test/first.jpg'] })
   Object.assign(rows[1], { images: [image], voices: [{ fileID: voice, duration: 6 }] })
@@ -865,7 +983,26 @@ test('放映厅语音签名失败仍显示照片，单帧存原图后暂停，�
   timeline.updateRecapYears()
   timeline.switchView('recap')
   await tick()
-  await dispatch(timeline, boundNode(renderTimeline(), 'onOpenMemoryReel', 'catchtap'), 'catchtap')
+  const lazy = new Set()
+  let loading = 0
+  wx.showLoading = () => loading++
+  wx.hideLoading = () => loading--
+  wx.onLazyLoadError = fn => lazy.add(fn)
+  wx.offLazyLoadError = fn => lazy.delete(fn)
+  const open = () => dispatch(timeline, boundNode(renderTimeline(), 'onOpenMemoryReel', 'catchtap'), 'catchtap')
+  await open()
+  showPending()
+  assert.equal(loading, 1)
+  const [fail] = lazy
+  const failure = { type: 'subpackage', subpackage: 'subpages/curated' }
+  fail(failure)
+  assert.equal(timeline.data.memoryReel, null)
+  assert.equal(timeline.data.reelLoading, false)
+  assert.equal(lazy.size, 0)
+  assert.equal(loading, 0)
+  await open()
+  fail(failure)
+  assert.equal(nodes(renderTimeline()).find(node => node.tag === 'wx-memory-reel').attr.initialPaused, false)
   assert.equal(timeline.data.memoryReel.slides[1].src, signedImage)
   assert.equal(timeline.data.memoryReel.slides[1].voiceUrl, '')
   assert.deepEqual(batches.slice(-2), [[image], [voice]])
@@ -884,10 +1021,16 @@ test('放映厅语音签名失败仍显示照片，单帧存原图后暂停，�
   const reel = () => nodes(renderTimeline()).find(node => node.tag === 'wx-memory-reel')
   const resumed = () => [reel().attr.initialIndex, reel().attr.initialPace, reel().attr.initialAmbient]
   assert.deepEqual(resumed(), [1, 'brisk', 'rain'])
+  assert.equal(reel().attr.initialPaused, true)
+  showPending()
   dispatch(timeline, reel(), 'bind:sheetready', { attempt: timeline.data.sheetAttempt - 1 })
   assert.deepEqual(playback, [])
+  assert.equal(lazy.size, 1, '过期就绪回执不能取消新一轮监听')
+  assert.equal(loading, 1)
   dispatch(timeline, reel(), 'bind:sheetready', { attempt: timeline.data.sheetAttempt })
-  assert.deepEqual(playback, [['#moments-reel', false]])
+  assert.equal(lazy.size, 0)
+  assert.equal(loading, 0)
+  assert.deepEqual(playback, [], '首帧直接暂停，无需就绪后补停')
   dispatch(timeline, reel(), 'bind:open', action)
   assert.equal(reel(), undefined)
   timeline.onHide()
@@ -897,7 +1040,8 @@ test('放映厅语音签名失败仍显示照片，单帧存原图后暂停，�
   dispatch(timeline, resume)
   assert.deepEqual(resumed(), [1, 'brisk', 'rain'])
   dispatch(timeline, reel(), 'bind:sheetready', { attempt: timeline.data.sheetAttempt })
-  assert.equal(playback.length, 1)
+  assert.equal(reel().attr.initialPaused, false)
+  assert.equal(playback.length, 0)
   timeline.selectComponent = () => ({ data: { index: 0, duration: 5500, ambientMode: 'vinyl' } })
   timeline.onHide()
   await timeline.onShow()
@@ -946,8 +1090,8 @@ function openTimelineFilters(page) {
   assert.equal(page.data.timelineFiltersOpen, true)
 }
 
-function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveResponse = false, readPlaces,
-  readCollections, readHeatmap, readAnniversaries, getWriteRevision, resolveCover = async () => '', cloud, browseCloud, signReelFiles, invalidateUrl } = {}) {
+function placeFixture({ schedule = () => 1, now = () => Date.now(), editableNeighbor = false, extraCard = false, idOnlySaveResponse = false, readPlaces,
+  readCollections, readHeatmap, readAnniversaries, getWriteRevision, resolveCover = async () => '', cloud, browseCloud, signReelFiles, invalidateUrl, autoMountEmbeddedMap = true } = {}) {
   const session = browseCloud ? { status: 'ready', openid: 'owner', role: 'A', coupleId: 'space' }
     : { status: 'ready', openid: 'synthetic-a', role: 'A', coupleId: 'synthetic-space' }
   const couple = { id: session.coupleId, startDate: '2020-01-01',
@@ -1067,6 +1211,7 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
       waitForComposeDraftSave: async () => {}, saveComposeDraft: async () => {}, clearComposeDraft() {},
     },
   }))
+  modules.set('pages/compose/compose-draft-writer', modules.get('services/compose-draft'))
   const wx = {
     getStorageSync: () => '',
     ...(browseCloud ? { cloud: { async callFunction({ name, data: { action, payload } }) {
@@ -1092,14 +1237,15 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
     async navigateBack() { await editReturn?.() },
     chooseLocation(options) { chooseLocation = options },
   }
+  const RealmDate = class extends Date { static now() { return now() } }
   const runtime = vm.createContext({
-    wx, console, Error, setTimeout: () => 1, clearTimeout() {},
+    wx, console, Error, Date: RealmDate, setTimeout: schedule, clearTimeout() {},
     Page(definition) {
       runtime.page = definition
       definition.setData = function (patch, callback) {
         for (const [key, value] of Object.entries(patch)) {
-          const rowIndex = /^rows\[(\d+)\]$/.exec(key)?.[1]
-          if (rowIndex !== undefined) this.data.rows[Number(rowIndex)] = value
+          const arrMatch = /^(\w+)\[(\d+)\]$/.exec(key)
+          if (arrMatch && Array.isArray(this.data[arrMatch[1]])) this.data[arrMatch[1]][Number(arrMatch[2])] = value
           else if (key.startsWith('expandedTexts.')) this.data.expandedTexts[key.slice('expandedTexts.'.length)] = value
           else this.data[key] = value
         }
@@ -1126,12 +1272,19 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
     const client = load('services/store')
     Object.assign(store, {
       listMomentsPage: client.listMomentsPage,
-      getMomentNeighbors: client.getMomentNeighbors,
+      getMomentNeighbors: load('pages/moment-detail/detail-store').getMomentNeighbors,
       getMoment: client.getMoment,
       listMomentCollections: client.listMomentCollections,
     })
     modules.set('services/store', store)
   }
+  modules.set('pages/moment-detail/detail-store', store)
+  modules.set('subpages/map/map-store', {
+    ...store,
+    listMapPlaceVisits: async () => ({ total: 0, recent: [], first: null, timelineVersion: 0 }),
+    assertMapTimelineVersion: async () => {},
+    MAP_PROTOCOL: 2,
+  })
   if (signReelFiles) load('utils/cloud-url-cache').resolveCloudUrls = signReelFiles
   if (invalidateUrl) load('utils/cloud-url-cache').invalidateCachedUrl = invalidateUrl
   if (readAnniversaries) load('services/cloud-api').callOurs = readAnniversaries
@@ -1144,6 +1297,82 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
   const timeline = openPage(moments)
   timeline.setData({ timelineFiltersOpen: true })
   const renderTimeline = () => renderMoments(timeline.data)
+  const renderEmbedded = () => renderEmbeddedMap({ ...(timeline.embeddedMap?.properties ?? {}), ...(timeline.embeddedMap?.data ?? {}) })
+  function mountEmbeddedMap() {
+    let compDef
+    const origComponent = runtime.Component
+    runtime.Component = def => { compDef = def }
+    load(embeddedMap)
+    runtime.Component = origComponent
+    const comp = {
+      properties: Object.fromEntries(Object.entries(compDef.properties).map(([k, v]) => [k, structuredClone(v.value)])),
+      data: structuredClone(compDef.data),
+      setData(patch, cb) {
+        for (const [key, value] of Object.entries(patch)) {
+          const arrMatch = /^(\w+)\[(\d+)\]$/.exec(key)
+          if (arrMatch && Array.isArray(this.data[arrMatch[1]])) this.data[arrMatch[1]][Number(arrMatch[2])] = value
+          else this.data[key] = value
+        }
+        cb?.()
+      },
+      triggerEvent(name, detail) {
+        const events = {
+          ready: 'onEmbeddedMapReady', read: 'onEmbeddedMapRead', placeselect: 'onEmbeddedMapPlaceSelect',
+          openfootprint: 'onEmbeddedMapOpenFootprint', openplace: 'onEmbeddedMapOpenPlace',
+          openstory: 'onEmbeddedMapOpenStory', recordvisit: 'onEmbeddedMapRecordVisit', compose: 'onTapCompose',
+        }
+        if (events[name] && typeof timeline[events[name]] === 'function') {
+          timeline[events[name]]({ detail })
+        }
+      },
+      ...compDef.methods,
+      _attached: false,
+      syncFromTimeline() {
+        const prev = { ...this.properties }
+        this.properties.active = timeline.data.bootState === 'ready' && timeline.data.viewMode === 'map'
+        this.properties.themeId = timeline.data.themeId
+        this.properties.deletedMoments = timeline.data.deletedMoments
+        this.properties.refreshToken = timeline.data.embeddedMapRefreshToken
+        this.properties.invalidateToken = timeline.data.embeddedMapInvalidateToken
+        this.properties.checkToken = timeline.data.embeddedMapCheckToken
+        this.properties.resetToken = timeline.data.embeddedMapResetToken
+        this.properties.hideToken = timeline.data.embeddedMapHideToken
+        this.properties.restorePlaceId = timeline.data.embeddedMapRestorePlaceId
+        this.properties.restoreToken = timeline.data.embeddedMapRestoreToken
+        this.properties.mountAttempt = timeline.data.embeddedMapAttempt
+        if (timeline.data.embeddedMapState === 'failed' && this._attached) {
+          this._attached = false
+          compDef.lifetimes.detached.call(this)
+          return
+        }
+        if (!this._attached && timeline.data.embeddedMapActivated && timeline.data.embeddedMapState !== 'failed') {
+          this._attached = true
+          compDef.lifetimes.attached.call(this)
+        } else if (this._attached) {
+          if (this.properties.mountAttempt !== prev.mountAttempt) compDef.observers.mountAttempt.call(this, this.properties.mountAttempt)
+          if (this.properties.active !== prev.active) compDef.observers.active.call(this, this.properties.active)
+          if (this.properties.resetToken !== prev.resetToken) compDef.observers.resetToken.call(this, this.properties.resetToken)
+          if (this.properties.invalidateToken !== prev.invalidateToken) compDef.observers.invalidateToken.call(this, this.properties.invalidateToken)
+          if (this.properties.checkToken !== prev.checkToken) compDef.observers.checkToken.call(this, this.properties.checkToken)
+          if (this.properties.refreshToken !== prev.refreshToken) compDef.observers.refreshToken.call(this, this.properties.refreshToken)
+          if (this.properties.hideToken !== prev.hideToken) compDef.observers.hideToken.call(this, this.properties.hideToken)
+          if (this.properties.restoreToken !== prev.restoreToken) compDef.observers.restoreToken.call(this, this.properties.restoreToken)
+        }
+      },
+    }
+    timeline.embeddedMap = comp
+    timeline.selectComponent = selector => selector === '#embedded-map' ? comp : null
+    const baseSetData = timeline.setData.bind(timeline)
+    timeline.setData = function (patch, cb) {
+      baseSetData(patch, () => {
+        comp.syncFromTimeline()
+        cb?.()
+      })
+    }
+    if (timeline.data.embeddedMapActivated) comp.syncFromTimeline()
+    return { definition: compDef, component: comp }
+  }
+  if (autoMountEmbeddedMap) mountEmbeddedMap()
   const card = id => nodes(renderTimeline()).find(node => node.attr?.['data-id'] === id &&
     (node.attr.class?.split(/\s+/).includes('scene') || node.attr.bindtap === 'onTapAlbumPhoto'))
   const tick = () => new Promise(resolve => setImmediate(resolve))
@@ -1167,17 +1396,97 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
     return opened
   }
   return {
-    timeline, card, clickCard, openOriginal, renderTimeline, navigations, updates, filters, detailReads, rows, tick, wx,
+    timeline, card, clickCard, openOriginal, renderTimeline, renderEmbedded, mountEmbeddedMap, navigations, updates, filters, detailReads, rows, tick, wx,
     holdDelete() {
       return new Promise(resolve => { nextDelete = new Promise(resume => resolve(resume)) })
     },
     confirmDelete: () => modals.at(-1).success({ confirm: true }),
     shown: () => shown,
+    session,
     openPage,
+    mountYearImprint() {
+      const listeners = new Set()
+      wx.onLazyLoadError ??= fn => listeners.add(fn)
+      wx.offLazyLoadError ??= fn => listeners.delete(fn)
+      let component
+      const origComponent = runtime.Component
+      runtime.Component = definition => {
+        const comp = {
+          properties: {
+            year: 0, years: [], yearIndex: 0, yearPickerRevision: 0, active: false,
+            openingZine: false, today: '', timelineVersion: -1, refreshToken: 0,
+            invalidateToken: 0, checkToken: 0, mountAttempt: 0,
+          },
+          data: structuredClone(definition.data),
+          setData(patch, cb) { Object.assign(this.data, patch); cb?.() },
+          triggerEvent(name, detail) {
+            const eventName = name === 'ready' ? 'onYearImprintReady'
+              : name === 'pickyear' ? 'onYearImprintPickYear'
+              : name === 'openzine' ? 'onYearImprintOpenZine'
+              : name === 'openrecapdate' ? 'onYearImprintOpenDate'
+              : name === 'opencompose' ? 'onYearImprintOpenCompose' : ''
+            if (eventName && typeof timeline[eventName] === 'function') {
+              timeline[eventName]({ detail })
+            }
+          },
+          ...definition.methods,
+        }
+        component = { definition, comp }
+      }
+      load(yearImprint)
+      runtime.Component = origComponent
+      const host = component.comp
+      const syncFromTimeline = () => {
+        const prev = { ...host.properties }
+        host.properties.year = timeline.data.recapYear
+        host.properties.years = timeline.data.recapYears
+        host.properties.yearIndex = timeline.data.recapYearIndex
+        host.properties.yearPickerRevision = timeline.data.recapYearPickerRevision
+        host.properties.active = timeline.data.bootState === 'ready' && timeline.data.viewMode === 'recap'
+        host.properties.openingZine = timeline.data.openingAnnualZine
+        host.properties.today = timeline.data.timelineDayEnd
+        host.properties.timelineVersion = timeline.data.recapTimelineVersion
+        host.properties.refreshToken = timeline.data.yearImprintRefreshToken
+        host.properties.invalidateToken = timeline.data.yearImprintInvalidateToken
+        host.properties.checkToken = timeline.data.yearImprintCheckToken
+        host.properties.mountAttempt = timeline.data.yearImprintAttempt
+        if (host.properties.active && !prev.active && host.properties.year) {
+          component.definition.lifetimes.attached.call(host)
+        } else if (!host.properties.active && prev.active) {
+          component.definition.lifetimes.detached.call(host)
+        } else {
+          if (host.properties.mountAttempt !== prev.mountAttempt) {
+            component.definition.observers.mountAttempt.call(host, host.properties.mountAttempt)
+          }
+          if (host.properties.refreshToken !== prev.refreshToken) {
+            component.definition.observers.refreshToken.call(host, host.properties.refreshToken)
+          }
+          if (host.properties.invalidateToken !== prev.invalidateToken) {
+            component.definition.observers.invalidateToken.call(host, host.properties.invalidateToken)
+          }
+          if (host.properties.checkToken !== prev.checkToken) {
+            component.definition.observers.checkToken.call(host, host.properties.checkToken)
+          }
+          if (host.properties.active !== prev.active || host.properties.year !== prev.year) {
+            component.definition.observers['active, year'].call(host, host.properties.active, host.properties.year)
+          }
+        }
+      }
+      const origSetData = timeline.setData.bind(timeline)
+      timeline.setData = function (patch, cb) {
+        origSetData(patch, cb)
+        syncFromTimeline()
+      }
+      return {
+        component: host,
+        listeners,
+        render: () => renderYearImprint({ ...host.properties, ...host.data }),
+      }
+    },
     async openComposerFromEmptyFootprint() {
-      const action = findByClass(renderTimeline(), 'map-empty__illustration')
+      const action = findByClass(renderEmbedded(), 'map-empty__illustration')
       assert.equal(action.attr.actionText, '记下第一站')
-      dispatch(timeline, action, 'bind:action')
+      dispatch(timeline.embeddedMap, action, 'bind:action')
       assert.equal(navigations.at(-1).url, '/pages/compose/compose')
       timeline.onHide()
       const editor = openPage(compose)
@@ -1194,6 +1503,7 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
       chooseLocation.success(location)
     },
     markerTap(page, tree, place) {
+      const target = page === timeline ? timeline.embeddedMap : page
       const binding = boundNode(tree, 'onSelectMapPlace', 'bindselect')
       assert.equal(binding.tag, 'wx-footprint-map')
       load(footprint)
@@ -1202,16 +1512,16 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
         properties: { selectedId: binding.attr.selectedId },
         data: { ...definition.data, overview: binding.attr.overview },
         setData(patch) { Object.assign(this.data, patch) },
-        triggerEvent(name, detail) { dispatch(page, binding, `bind${name}`, detail) },
+        triggerEvent(name, detail) { dispatch(target, binding, `bind${name}`, detail) },
         ...definition.methods,
       }
       // The standalone WXML renderer serializes array-valued component props as null.
       // Read the bound property name from WXML and pass its unmodified value to the observer.
-      const template = page === timeline ? moments : map
+      const template = page === timeline ? embeddedMap : map
       const placesBinding = fs.readFileSync(path.join(cwd, `${template}.wxml`), 'utf8')
         .match(/<footprint-map\b[^>]*\bplaces="{{(\w+)}}"/)
       assert.ok(placesBinding)
-      definition.observers['places, themeId'].call(component, page.data[placesBinding[1]], binding.attr.themeId)
+      definition.observers['places, themeId'].call(component, target.data[placesBinding[1]], binding.attr.themeId)
       const nativeMap = boundNode(context.$gwx(templates[5])(component.data), 'onMarkerTap', 'bindmarkertap')
       assert.match(fs.readFileSync(path.join(cwd, `${footprint}.wxml`), 'utf8'), /markers="{{markers}}"/)
       const markers = component.data.markers
@@ -1235,7 +1545,7 @@ function placeFixture({ editableNeighbor = false, extraCard = false, idOnlySaveR
         const mapTab = nodes(renderTimeline()).find(node => node.attr?.['data-mode'] === 'map')
         dispatch(timeline, mapTab)
         await tick()
-        dispatch(timeline, boundNode(renderTimeline(), 'onOpenMapPlace'))
+        dispatch(timeline.embeddedMap, boundNode(renderEmbedded(), 'onOpenMapPlace'))
         await tick()
       } else {
         const mapPage = openPage(map)
@@ -1466,12 +1776,12 @@ test('第246轮 从足迹空态补记历史月首站，回切和独立地图均�
     if (failPlaces) return Promise.reject(offline)
     return cloud.call('listMapPlaces', options)
   } })
-  const { timeline, renderTimeline, tick, card, navigations } = fixture
+  const { timeline, renderTimeline, renderEmbedded, tick, card, navigations } = fixture
   await timeline.onShow()
   const mapTab = nodes(renderTimeline()).find(node => node.attr?.['data-mode'] === 'map')
   dispatch(timeline, mapTab)
   await tick()
-  assert.equal(timeline.data.mapPlaceCount, 0)
+  assert.equal(timeline.embeddedMap.data.mapPlaceCount, 0)
   const editor = await fixture.openComposerFromEmptyFootprint()
   const renderEditor = () => renderCompose(editor.data)
   const picker = boundNode(renderEditor(), 'onPickMomentDate', 'bindchange')
@@ -1495,30 +1805,30 @@ test('第246轮 从足迹空态补记历史月首站，回切和独立地图均�
   await dispatch(editor, boundNode(renderEditor(), 'onReturnAfterSave'))
   await tick()
   const readsWhileFeedPending = placeReads - readsBeforeReturn
-  const pendingTree = renderTimeline()
+  const pendingTree = renderEmbedded()
   const emptyWhilePending = Boolean(findByClass(pendingTree, 'map-empty__illustration'))
   const loadingWhilePending = text(pendingTree).includes('加载足迹…')
   holdPlaces = false
   rejectPlaces?.(offline)
   await tick()
-  const errorWhileFeedPending = nodes(renderTimeline()).some(node => node.attr?.bindtap === 'onRetrySecondary')
+  const errorWhileFeedPending = nodes(renderEmbedded()).some(node => node.attr?.bindtap === 'onRetryMap')
   feed.resume()
   await fixture.shown()
   assert.equal(placeReads - readsBeforeReturn, 1, '时间线完成后不应再读一次足迹')
   assert.equal(timeline.data.viewMode, 'map')
-  assert.equal(findByClass(renderTimeline(), 'map-empty__illustration'), undefined)
-  const retry = boundNode(renderTimeline(), 'onRetrySecondary')
+  assert.equal(findByClass(renderEmbedded(), 'map-empty__illustration'), undefined)
+  const retry = boundNode(renderEmbedded(), 'onRetryMap')
   assert.match(text(retry), /合成足迹请求失败.*重试/)
   failPlaces = false
-  dispatch(timeline, retry)
+  dispatch(timeline.embeddedMap, retry)
   await tick()
-  assert.equal(timeline.data.mapPlaceCount, 1)
-  assert.equal(timeline.data.mapMemoryCount, 1)
-  assert.match(text(boundNode(renderTimeline(), 'onTapMapPlace')), /合成历史首站/)
-  fixture.markerTap(timeline, renderTimeline(), historicalPlace)
-  assert.equal(timeline.data.mapOverview, false)
-  assert.match(text(boundNode(renderTimeline(), 'onTapMapStory')), /2024-07-01/)
-  dispatch(timeline, boundNode(renderTimeline(), 'onOpenMapPlace'))
+  assert.equal(timeline.embeddedMap.data.mapPlaceCount, 1)
+  assert.equal(timeline.embeddedMap.data.mapMemoryCount, 1)
+  assert.match(text(boundNode(renderEmbedded(), 'onTapMapPlace')), /合成历史首站/)
+  fixture.markerTap(timeline, renderEmbedded(), historicalPlace)
+  assert.equal(timeline.embeddedMap.data.mapOverview, false)
+  assert.match(text(boundNode(renderEmbedded(), 'onTapMapStory')), /2024-07-01/)
+  dispatch(timeline.embeddedMap, boundNode(renderEmbedded(), 'onOpenMapPlace'))
   await tick()
   assert.equal(timeline.data.dateYear, 0)
   assert.equal(timeline.data.dateMonth, 0)
@@ -1586,7 +1896,7 @@ for (const { label, origin, destination, transition, failures } of [
       const ordinal = ++reads[mode]
       if (ordinal <= failures[mode]) throw new Error(`合成失败 ${mode} ${ordinal}`)
     }
-    const { timeline: page, renderTimeline: render, tick } = placeFixture({
+    const { timeline: page, renderTimeline: render, renderEmbedded, tick } = placeFixture({
       async readPlaces(_options, _session, place) {
         recordRead('map')
         return { places: [place], cities: [] }
@@ -1597,37 +1907,39 @@ for (const { label, origin, destination, transition, failures } of [
       },
     })
     const switchTab = mode => dispatch(page, nodes(render()).find(node => node.attr?.['data-mode'] === mode))
-    const banner = () => nodes(render()).find(node => node.attr?.bindtap === 'onRetrySecondary')
+    const banner = (targetMode = page.data.viewMode) => nodes(targetMode === 'map' ? renderEmbedded() : render())
+      .find(node => node.attr?.bindtap === (targetMode === 'map' ? 'onRetryMap' : 'onRetrySecondary'))
+    const dispatchTarget = targetMode => targetMode === 'map' ? page.embeddedMap : page
     await page.onShow()
     switchTab(origin)
     await tick()
-    const previous = banner()
+    const previous = banner(origin)
     assert.match(text(previous), new RegExp(`合成失败 ${origin} 1`))
 
     if (transition === 'switch') switchTab(destination)
-    if (transition === 'retry') dispatch(page, previous)
+    if (transition === 'retry') dispatch(dispatchTarget(origin), previous)
     if (transition === 'return') {
       page.onHide()
       await page.onShow()
     }
     await tick()
-    const current = banner()
+    const current = banner(destination)
     assert.match(text(current), new RegExp(`合成失败 ${destination} ${failures[destination]}`))
     const before = { ...reads }
-    dispatch(page, previous)
+    dispatch(dispatchTarget(origin), previous)
     await tick()
     const afterOld = { ...reads }
-    const errorAfterOld = banner() ? text(banner()) : ''
-    dispatch(page, current)
+    const errorAfterOld = banner(destination) ? text(banner(destination)) : ''
+    dispatch(dispatchTarget(destination), current)
     await tick()
     const afterCurrent = { ...reads }
     const recoveryAction = destination === 'map' ? 'onTapMapPlace' : 'onTapCollectionTag'
-    const recovered = text(boundNode(render(), recoveryAction))
+    const recovered = text(boundNode(destination === 'map' ? renderEmbedded() : render(), recoveryAction))
     t.diagnostic(`请求数 起始 ${JSON.stringify(before)}，旧点击后 ${JSON.stringify(afterOld)}，当前点击后 ${JSON.stringify(afterCurrent)}；旧点击后提示「${errorAfterOld}」；恢复「${recovered}」`)
     assert.deepEqual(afterOld, before, '旧横幅不能发起任何读取')
     assert.match(errorAfterOld, new RegExp(`合成失败 ${destination} ${failures[destination]}`))
     assert.deepEqual(afterCurrent, { ...before, [destination]: before[destination] + 1 })
-    assert.equal(banner(), undefined)
+    assert.equal(banner(destination), undefined)
     assert.match(recovered, destination === 'map' ? new RegExp(originalPlace.name) : /合成主题.*2 条回忆/)
   })
 }
@@ -1643,31 +1955,32 @@ for (const embedded of [true, false]) {
       },
     })
     const page = embedded ? fixture.timeline : fixture.openPage(map)
-    const render = () => embedded ? fixture.renderTimeline() : renderMap(page.data)
+    const target = embedded ? page.embeddedMap : page
+    const render = () => embedded ? fixture.renderEmbedded() : renderMap(page.data)
     if (!embedded) page.onLoad()
     await page.onShow()
-    if (embedded) dispatch(page, nodes(render()).find(node => node.attr?.['data-mode'] === 'map'))
+    if (embedded) dispatch(page, nodes(fixture.renderTimeline()).find(node => node.attr?.['data-mode'] === 'map'))
     await fixture.tick()
     const image = () => boundNode(render(), embedded ? 'onMapCoverError' : 'onCoverError', 'binderror')
     const retry = () => boundNode(render(), embedded ? 'onRetryMapCover' : 'onRetryCover', 'catchtap')
     assert.equal(image().attr.src, urls[0])
-    dispatch(page, image(), 'binderror')
+    dispatch(target, image(), 'binderror')
     const oldRetry = retry()
     assert.equal(oldRetry.attr.ariaRole, 'button')
     assert.equal(oldRetry.attr.ariaLabel, '封面加载失败，重试加载封面')
-    const styles = fs.readFileSync(path.join(cwd, embedded ? `${moments}.wxss` : `${map}.wxss`), 'utf8')
+    const styles = fs.readFileSync(path.join(cwd, embedded ? `${embeddedMap}.wxss` : `${map}.wxss`), 'utf8')
     assert.match(styles, embedded
       ? /\.map-story__retry\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/
       : /\.story-card__retry,\s*\.story-card__story-retry\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/)
-    dispatch(page, oldRetry, 'catchtap')
+    dispatch(target, oldRetry, 'catchtap')
     await fixture.tick()
     assert.equal(image().attr.src, urls[1])
-    dispatch(page, image(), 'binderror')
+    dispatch(target, image(), 'binderror')
     const currentRetry = retry()
-    dispatch(page, oldRetry, 'catchtap')
+    dispatch(target, oldRetry, 'catchtap')
     await fixture.tick()
     const afterLateTap = failures.slice()
-    dispatch(page, currentRetry, 'catchtap')
+    dispatch(target, currentRetry, 'catchtap')
     await fixture.tick()
     t.diagnostic(`迟到点击后请求 ${JSON.stringify(afterLateTap)}；当前点击后请求 ${JSON.stringify(failures)}；封面 ${image().attr.src}`)
     assert.deepEqual(afterLateTap, [[urls[0]]])
@@ -1686,9 +1999,9 @@ test('round 70 回忆内足迹切出再进入，同一快照的旧图片错误�
     },
     resolveCover: async () => url,
   })
-  const { timeline: page, renderTimeline: render } = fixture
+  const { timeline: page, renderTimeline, renderEmbedded: render } = fixture
   await page.onShow()
-  const switchTab = mode => dispatch(page, nodes(render()).find(node => node.attr?.['data-mode'] === mode))
+  const switchTab = mode => dispatch(page, nodes(renderTimeline()).find(node => node.attr?.['data-mode'] === mode))
   const image = () => nodes(render()).find(node => node.attr?.binderror === 'onMapCoverError')
   switchTab('map')
   await fixture.tick()
@@ -1700,9 +2013,9 @@ test('round 70 回忆内足迹切出再进入，同一快照的旧图片错误�
   await fixture.tick()
   const current = image()
   assert.equal(current.attr.src, url)
-  dispatch(page, before, 'binderror')
+  dispatch(page.embeddedMap, before, 'binderror')
   const afterLateError = image()?.attr.src ?? ''
-  dispatch(page, current, 'binderror')
+  dispatch(page.embeddedMap, current, 'binderror')
   const afterCurrentError = image()?.attr.src ?? ''
   t.diagnostic(`足迹读取 ${reads} 次；迟到错误后封面 ${afterLateError || '无'}；当前错误后封面 ${afterCurrentError || '无'}`)
   assert.equal(reads, 2)
@@ -1980,21 +2293,21 @@ async function enterFootprintDuringFirstTimelineRead() {
   assert.equal(reads.length, 1, '切到足迹立即读一次地点列表')
   assert.deepEqual({ ...reads[0].options }, { deferCoverUrls: true, independent: true })
   assert.equal(reads[0].space, 'synthetic-space')
-  return { ...fixture, reads, feed, shown, switchTab, title: () => findByClass(renderTimeline(), 'map-story__title') }
+  return { ...fixture, reads, feed, shown, switchTab, title: () => findByClass(fixture.renderEmbedded(), 'map-story__title') }
 }
 
 test('第223轮 足迹选站后，本站全部回忆入口在最近故事前', async () => {
   const fixture = await enterFootprintDuringFirstTimelineRead()
-  const { timeline, reads, feed, shown, tick, renderTimeline } = fixture
+  const { timeline, reads, feed, shown, tick, renderEmbedded } = fixture
   reads[0].resolve('首读合成地点')
   feed.resume()
   await shown
   await tick()
-  const station = nodes(renderTimeline()).find(node => node.attr?.['data-id'] === '31,122' && node.attr.bindtap === 'onTapMapPlace')
+  const station = nodes(renderEmbedded()).find(node => node.attr?.['data-id'] === '31,122' && node.attr.bindtap === 'onTapMapPlace')
   assert.ok(station)
-  dispatch(timeline, station)
+  dispatch(timeline.embeddedMap, station)
   await tick()
-  const frame = renderTimeline()
+  const frame = renderEmbedded()
   const controls = nodes(frame)
   const actions = controls.filter(node => node.attr?.bindtap === 'onOpenMapPlace')
   assert.equal(actions.length, 1)
@@ -2005,7 +2318,7 @@ test('第223轮 足迹选站后，本站全部回忆入口在最近故事前', a
   assert.match(text(all), /本站.*回忆/)
   assert.equal(all.attr['data-place-id'], '31,122')
   const previousReads = fixture.filters.length
-  dispatch(timeline, all)
+  dispatch(timeline.embeddedMap, all)
   await tick()
   assert.equal(timeline.data.locationKey, '31,122')
   assert.equal(fixture.filters.length, previousReads + 1)
@@ -2288,9 +2601,9 @@ for (const settlesFirst of [false, true]) {
     await shown
     assert.equal(text(title()), '首读合成地点')
     for (const [id, name] of [['31,122', otherPlace.name], [placeKey, '首读合成地点']]) {
-      const chip = nodes(fixture.renderTimeline()).find(node => node.attr?.['data-id'] === id && node.attr.bindtap === 'onTapMapPlace')
+      const chip = nodes(fixture.renderEmbedded()).find(node => node.attr?.['data-id'] === id && node.attr.bindtap === 'onTapMapPlace')
       assert.ok(chip)
-      dispatch(fixture.timeline, chip)
+      dispatch(fixture.timeline.embeddedMap, chip)
       await tick()
       assert.equal(text(title()), name)
     }
@@ -2308,17 +2621,17 @@ for (const settlesFirst of [false, true]) {
 
 for (const retryBeforeFeedFinishes of [false, true]) {
   test(`第237轮 首读失败后在时间线收尾${retryBeforeFeedFinishes ? '前' : '后'}点 WXML 重试，恰好新增一次读取并恢复`, async () => {
-    const { timeline, renderTimeline, reads, feed, shown, title, tick } = await enterFootprintDuringFirstTimelineRead()
+    const { timeline, renderEmbedded, reads, feed, shown, title, tick } = await enterFootprintDuringFirstTimelineRead()
     reads[0].reject(new Error('合成地点读取失败'))
     await tick()
-    assert.match(text(boundNode(renderTimeline(), 'onRetrySecondary')), /合成地点读取失败.*重试/)
+    assert.match(text(boundNode(renderEmbedded(), 'onRetryMap')), /合成地点读取失败.*重试/)
     if (!retryBeforeFeedFinishes) {
       feed.resume()
       await tick()
       assert.equal(reads.length, 1, '时间线收尾保留已有失败状态')
       await shown
     }
-    dispatch(timeline, boundNode(renderTimeline(), 'onRetrySecondary'))
+    dispatch(timeline.embeddedMap, boundNode(renderEmbedded(), 'onRetryMap'))
     assert.equal(reads.length, 2, '一次点击只新增一次地点列表请求')
     if (retryBeforeFeedFinishes) {
       feed.resume()
@@ -2330,7 +2643,7 @@ for (const retryBeforeFeedFinishes of [false, true]) {
     await tick()
     assert.equal(reads.length, 2)
     assert.equal(text(title()), '人工重试后的合成地点')
-    assert.ok(!nodes(renderTimeline()).some(node => node.attr?.bindtap === 'onRetrySecondary'))
+    assert.ok(!nodes(renderEmbedded()).some(node => node.attr?.bindtap === 'onRetryMap'))
   })
 }
 
@@ -3936,4 +4249,175 @@ test('第188轮 迟到的相邻回忆删除回执刷新主题合辑时保留当�
   t.diagnostic(JSON.stringify(observed))
   assert.equal(filters.at(-1).tag, 'daily')
   assert.deepEqual(observed, { ids: [targetId, survivor], top: -40, scrolls: [340], albumReads: 1 })
+})
+
+test('P2+B10：跨分包年度印记异步加载失败/超时显示降级入口且可重试；伴侣跨设备版本变更与 60s TTL 自动失效缓存', async t => {
+  let timelineVer = 1
+  let anniversaryVer = 1
+  let heatmapCalls = 0
+  const timers = []
+  let nowMs = 1_700_000_000_000
+  const lazyListeners = new Set()
+  const fixture = placeFixture({
+    now: () => nowMs,
+    schedule(fn, ms) {
+      timers.push({ fn, ms })
+      return fn
+    },
+    readHeatmap: async year => {
+      heatmapCalls++
+      return { year, totalMoments: heatmapCalls, activeDays: heatmapCalls, longestStreak: 1, days: [] }
+    },
+  })
+  const { timeline, tick, session, wx, renderTimeline } = fixture
+  wx.onLazyLoadError = fn => lazyListeners.add(fn)
+  wx.offLazyLoadError = fn => lazyListeners.delete(fn)
+  Object.defineProperty(session, 'timelineVersion', { get: () => timelineVer, configurable: true })
+  Object.defineProperty(session, 'anniversaryVersion', { get: () => anniversaryVer, configurable: true })
+  t.after(() => timeline.onUnload())
+  await timeline.onShow()
+  timeline.setData({ recapYear: 2025, recapMonth: 5, viewMode: 'recap' })
+  timeline.beginYearImprintLoad()
+  assert.equal(timeline.data.yearImprintState, 'loading')
+  // Trigger subpackage lazy load error -> fallback card with working zine button + retry button
+  for (const fn of [...lazyListeners]) fn({ type: 'subpackage', subpackage: 'subpages/zine' })
+  assert.equal(timeline.data.yearImprintState, 'failed')
+  assert.ok(findByClass(renderTimeline(), 'year-imprint--fallback'))
+  assert.ok(boundNode(renderTimeline(), 'onRetryYearImprintMount'))
+  // Retry restores loading and mounts component cleanly
+  const imprintHost = fixture.mountYearImprint()
+  dispatch(timeline, boundNode(renderTimeline(), 'onRetryYearImprintMount'))
+  assert.equal(timeline.data.yearImprintState, 'ready')
+  await tick()
+  assert.equal(heatmapCalls, 1)
+  // Cache hit when versions and TTL unchanged
+  timeline.switchView('timeline')
+  timeline.switchView('recap')
+  await tick()
+  assert.equal(heatmapCalls, 1)
+  // Partner edits anniversary on another device -> anniversaryVersion bumps -> cache invalidates automatically
+  anniversaryVer = 2
+  timeline.switchView('timeline')
+  timeline.switchView('recap')
+  await tick()
+  assert.equal(heatmapCalls, 2)
+  // Partner posts on another device -> timelineVersion bumps -> cache invalidates automatically
+  timelineVer = 2
+  timeline.switchView('timeline')
+  timeline.switchView('recap')
+  await tick()
+  assert.equal(heatmapCalls, 3)
+  // 60s TTL expiration -> cache invalidates automatically
+  nowMs += 61_000
+  timeline.switchView('timeline')
+  timeline.switchView('recap')
+  await tick()
+  assert.equal(heatmapCalls, 4)
+  // Timeout unlock check (unmounted / pending subpackage before child attaches)
+  timeline.switchView('timeline')
+  const prevComponent = imprintHost.component
+  imprintHost.component.properties.active = false
+  timeline.setData = Object.getPrototypeOf(timeline).setData || function (patch, cb) {
+    for (const [k, v] of Object.entries(patch)) this.data[k] = v
+    cb?.()
+  }
+  void prevComponent
+  timeline.setData({ viewMode: 'recap', recapYear: 2025, yearImprintState: 'idle' })
+  timeline.beginYearImprintLoad()
+  const timeoutEntry = timers.reverse().find(item => item.ms === 8000)
+  assert.ok(timeoutEntry)
+  timeoutEntry.fn()
+  assert.equal(timeline.data.yearImprintState, 'failed')
+})
+
+test('embedded-map 跨分包异步加载失败/8s超时降级卡片、直接打开完整足迹与点击重试恢复', async t => {
+  const timers = []
+  const lazyListeners = new Set()
+  let mapCalls = 0
+  const fixture = placeFixture({
+    autoMountEmbeddedMap: false,
+    schedule: (fn, ms) => {
+      const entry = { fn, ms }
+      timers.push(entry)
+      return entry
+    },
+    readPlaces: async (_opts, _session, place) => {
+      mapCalls++
+      return { places: [place], cities: [] }
+    },
+  })
+  const { timeline, renderTimeline, renderEmbedded, wx, tick, navigations } = fixture
+  wx.onLazyLoadError = fn => lazyListeners.add(fn)
+  wx.offLazyLoadError = fn => lazyListeners.delete(fn)
+  t.after(() => timeline.onUnload())
+  await timeline.onShow()
+  timeline.switchView('map')
+  assert.equal(timeline.data.embeddedMapState, 'loading')
+  assert.ok(findByClass(renderTimeline(), 'map-panel--loading'))
+  // Trigger subpackage lazy load error -> fallback card with retry + direct full footprint entry
+  for (const fn of [...lazyListeners]) fn({ type: 'subpackage', subpackage: 'subpages/map' })
+  assert.equal(timeline.data.embeddedMapState, 'failed')
+  assert.ok(findByClass(renderTimeline(), 'map-panel--fallback'))
+  assert.ok(boundNode(renderTimeline(), 'onRetryEmbeddedMapMount'))
+  const fullEntry = boundNode(renderTimeline(), 'onOpenFullFootprint')
+  assert.ok(fullEntry)
+  dispatch(timeline, fullEntry)
+  assert.equal(navigations.at(-1).url, '/subpages/map/map')
+  timeline.recapMapNavigation = null
+  // Retry restores loading and mounts embedded-map cleanly
+  fixture.mountEmbeddedMap()
+  dispatch(timeline, boundNode(renderTimeline(), 'onRetryEmbeddedMapMount'))
+  assert.equal(timeline.data.embeddedMapState, 'ready')
+  await tick()
+  assert.equal(mapCalls, 1)
+  assert.match(text(renderEmbedded()), new RegExp(originalPlace.name))
+  // 8000ms timeout unlock check (when subpackage stalls before attaching)
+  timeline.switchView('timeline')
+  timeline.embeddedMap.properties.active = false
+  timeline.setData = function (patch, cb) {
+    for (const [k, v] of Object.entries(patch)) this.data[k] = v
+    cb?.()
+  }
+  timeline.setData({ viewMode: 'map', embeddedMapState: 'idle', embeddedMapActivated: false })
+  timeline.beginEmbeddedMapLoad()
+  assert.equal(timeline.data.embeddedMapState, 'loading')
+  const timeoutEntry = timers.reverse().find(item => item.ms === 8000)
+  assert.ok(timeoutEntry)
+  timeoutEntry.fn()
+  assert.equal(timeline.data.embeddedMapState, 'failed')
+  assert.ok(findByClass(renderTimeline(), 'map-panel--fallback'))
+})
+
+test('P9：合辑地点搜索与清空恢复按 50 条窗口分页展示，不重发全量千条', async t => {
+  const manyPlaces = Array.from({ length: 120 }, (_, i) => ({
+    key: `30.0,${(120 + i * 0.001).toFixed(4)}`,
+    name: `咖啡馆 ${String(i + 1).padStart(3, '0')}`,
+    address: `街道 ${i + 1} 号`,
+    count: 120 - i,
+    latestDate: '2024-12-01',
+  }))
+  const fixture = placeFixture({
+    readCollections: async () => ({ tags: [], places: manyPlaces }),
+  })
+  const { timeline, tick, renderTimeline } = fixture
+  t.after(() => timeline.onUnload())
+  await timeline.onShow()
+  timeline.switchView('collections')
+  await tick()
+  timeline.onPickCollectionSection({ currentTarget: { dataset: { collectionSection: 'places', placeEntryRevision: timeline.data.placeEntryRevision } } })
+  assert.equal(timeline.data.collectionPlaceMatches.length, 50)
+  assert.equal(timeline.data.collectionPlaceHasMore, true)
+  // Search matches 120 items -> still windowed to 50
+  const searchRev = timeline.data.placeEntryRevision
+  timeline.onCollectionPlaceSearchInput({ detail: { value: '咖啡馆' }, currentTarget: { dataset: { placeEntryRevision: searchRev } } })
+  assert.equal(timeline.data.collectionPlaceMatches.length, 50)
+  assert.equal(timeline.data.collectionPlaceHasMore, true)
+  // Clear search -> recovers windowed 50 items, not 120/1000 all at once
+  timeline.onClearCollectionPlaceSearch({ currentTarget: { dataset: { placeEntryRevision: searchRev, placeQueryRevision: timeline.data.collectionPlaceQueryRevision } } })
+  assert.equal(timeline.data.collectionPlaceQuery, '')
+  assert.equal(timeline.data.collectionPlaceMatches.length, 50)
+  assert.equal(timeline.data.collectionPlaceHasMore, true)
+  assert.ok(boundNode(renderTimeline(), 'onShowMoreCollectionPlaces'))
+  dispatch(timeline, boundNode(renderTimeline(), 'onShowMoreCollectionPlaces'))
+  assert.equal(timeline.data.collectionPlaceMatches.length, 100)
 })

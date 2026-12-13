@@ -184,6 +184,7 @@ export async function prepareWxMemories(parsed) {
     anniversaries: records.anniversaries.length, comments: records.moment_comments.length, likes: records.moment_likes.length,
     checkins: records.checkins.length, notes: records.notes.length, rants: records.rants.length,
     curatedBooks: Array.isArray(records.space?.curatedBooks) ? records.space.curatedBooks.length : 0,
+    ...(records.space?.cover?.fileID ? { spaceCover: 1 } : {}),
     voices: omittedVoices, livePhotoTracks: omittedLivePhotoTracks,
   };
   return { ready, skipped, omitted, conflictingSources };

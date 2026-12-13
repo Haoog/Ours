@@ -55,7 +55,7 @@ module.exports = { start: start, move: move }
       bindtouchstart="{{scrub.start}}" bindtouchmove="{{scrub.move}}" bindtouchend="endDrag" bindtouchcancel="cancelDrag"
       aria-hidden="{{recording || disabled || loading || !duration}}" aria-label="语音进度 {{timeLabel}}，点按或横拖跳转">
       <text wx:if="{{dragLabel}}" class="voice-wave__preview">{{dragLabel}}</text>
-      <view wx:for="{{bars}}" wx:key="delay" class="voice-wave__bar {{index < (dragLabel ? dragBars : playedBars) ? 'voice-wave__bar--played' : index === playedBars ? 'voice-wave__bar--current' : ''}}"
+      <view wx:for="{{bars}}" wx:key="delay" class="voice-wave__bar {{index < (dragLabel ? dragBars : playedBars) ? 'voice-wave__bar--played' : !dragLabel && index === playedBars ? 'voice-wave__bar--current' : ''}}"
         style="height: {{item.height}}rpx; animation-delay: {{item.delay}}ms;" />
     </view>
     <text class="voice-wave__time">{{timeLabel}}</text>

@@ -1,3 +1,10 @@
+const YEAR_SCAN_FIELDS = {
+  momentDate: true, createdAt: true, sortAt: true, time: true,
+  kind: true, systemKind: true, archived: true, archivedAt: true, unlockDate: true,
+}
+const LOCKED_MEDIA_FIELDS = {
+  images: true, livePhotos: true, imagePreviews: true, voices: true, videos: true, videoCover: true,
+}
 const MOMENT_FIELDS = {
   momentDate: true, createdAt: true, sortAt: true, time: true, authorOpenid: true, authorRole: true,
   kind: true, systemKind: true, archived: true, archivedAt: true, unlockDate: true,
@@ -100,9 +107,14 @@ function annualZineService({ db, requireMember, getAllByWhere, isAnniversaryColl
       }
     }
 
-    const [posts, legacy, anniversaries, [commentCounts, likeCounts]] = await Promise.all([
-      getAllByWhere('moments', { coupleId, kind: 'post' }, { field: MOMENT_FIELDS }),
-      getAllByWhere('moments', { coupleId, kind: db.command.exists(false) }, { field: MOMENT_FIELDS }),
+    const yearScoped = year !== 'all'
+    const [firstMoments, secondMoments, anniversaries, [commentCounts, likeCounts]] = await Promise.all([
+      yearScoped
+        ? getAllByWhere('moments', { coupleId }, { field: YEAR_SCAN_FIELDS })
+        : getAllByWhere('moments', { coupleId, kind: 'post' }, { field: MOMENT_FIELDS }),
+      yearScoped
+        ? getAllByWhere('moments', { coupleId, momentDate: db.command.gte(`${year}-01-01`).and(db.command.lte(`${year}-12-31`)) }, { field: MOMENT_FIELDS })
+        : getAllByWhere('moments', { coupleId, kind: db.command.exists(false) }, { field: MOMENT_FIELDS }),
       getAllByWhere('anniversaries', { coupleId }, { field: { date: true, yearly: true } }).catch(error => {
         if (isAnniversaryCollectionMissing(error)) return []
         throw error
@@ -124,20 +136,64 @@ function annualZineService({ db, requireMember, getAllByWhere, isAnniversaryColl
     let first, latest
     const compare = (a, b) => a.date.localeCompare(b.date) || a.sortAt - b.sortAt || a.id.localeCompare(b.id)
 
-    for (const row of [...posts, ...legacy]) {
-      if (row.systemKind || row.archived || row.archivedAt) continue
+    let detailRows
+    if (yearScoped) {
+      const byId = new Map(secondMoments.map(row => [row._id, row]))
+      const missingYearIds = []
+      const extraLockedIds = []
+      for (const row of firstMoments) {
+        if ((row.kind && row.kind !== 'post') || row.systemKind || row.archived || row.archivedAt) continue
+        const { momentDate: date } = normalizeMomentFields(row)
+        const recordYear = yearOf(date)
+        addYear(recordYear)
+        if (isLockedCapsule(row, today)) {
+          if (inYear(recordYear)) summary.pendingCapsuleCount++
+          if (!byId.has(row._id)) extraLockedIds.push(row._id)
+          continue
+        }
+        const unlockYear = yearOf(row.unlockDate)
+        if (unlockYear !== null) {
+          addYear(unlockYear)
+          if (inYear(unlockYear)) summary.unlockedCapsuleCount++
+        }
+        if (inYear(recordYear) && !byId.has(row._id)) missingYearIds.push(row._id)
+      }
+      const fetchByIds = async (ids, field) => {
+        const rows = []
+        for (let i = 0; i < ids.length; i += 50) {
+          const batch = ids.slice(i, i + 50)
+          rows.push(...await getAllByWhere('moments', { coupleId, _id: db.command.in(batch) }, { field }))
+        }
+        return rows
+      }
+      const [extraYearRows, extraLockedRows] = await Promise.all([
+        missingYearIds.length ? fetchByIds(missingYearIds, MOMENT_FIELDS) : [],
+        extraLockedIds.length ? fetchByIds(extraLockedIds, LOCKED_MEDIA_FIELDS) : [],
+      ])
+      for (const row of extraLockedRows) {
+        for (const file of collectStoredMedia(row)) protectedFiles.add(file)
+      }
+      detailRows = [...secondMoments, ...extraYearRows]
+    } else {
+      detailRows = [...firstMoments, ...secondMoments]
+    }
+
+    for (const row of detailRows) {
+      if ((row.kind && row.kind !== 'post') || row.systemKind || row.archived || row.archivedAt) continue
       const { momentDate: date, sortAt, createdAt } = normalizeMomentFields(row)
       const recordYear = yearOf(date)
-      addYear(recordYear)
+      if (!yearScoped) addYear(recordYear)
       if (isLockedCapsule(row, today)) {
-        if (inYear(recordYear)) summary.pendingCapsuleCount++
+        if (!yearScoped && inYear(recordYear)) summary.pendingCapsuleCount++
         for (const file of collectStoredMedia(row)) protectedFiles.add(file)
         continue
       }
-      const unlockYear = yearOf(row.unlockDate)
-      if (unlockYear !== null) {
-        addYear(unlockYear)
-        if (inYear(unlockYear)) summary.unlockedCapsuleCount++
+      if (!yearScoped) {
+        const unlockYear = yearOf(row.unlockDate)
+        if (unlockYear !== null) {
+          addYear(unlockYear)
+          if (inYear(unlockYear)) summary.unlockedCapsuleCount++
+        }
       }
       if (!inYear(recordYear)) continue
       const content = typeof row.content === 'string' ? Array.from(row.content) : []

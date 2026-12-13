@@ -1,5 +1,5 @@
 <view class="lover-notes grain" style="{{themeStyle}}">
-  <nav-bar borderless="{{true}}">
+  <nav-bar divider="{{false}}">
     <button class="lover-button lover-icon-button" aria-label="返回" bindtap="onBack" hover-class="u-press">
       <ui-icon name="chevron-left" color="text" size="34" aria-hidden="{{true}}" />
     </button>
@@ -56,7 +56,7 @@
           <view class="lover-card__footer"><text>{{item.categoryLabel}}</text><text>{{item.recorder}} 记下</text></view>
         </button>
         <text wx:if="{{copiedId === item.id}}" class="lover-copied" aria-role="status">已复制</text>
-        <button class="lover-button lover-icon-button lover-more" bindtouchstart="startCard" data-id="{{item.id}}" aria-label="{{item.label}}的更多操作" bindtap="openMenu" hover-class="u-press">···</button>
+        <button class="lover-button lover-icon-button lover-more" bindtouchstart="startCard" data-id="{{item.id}}" aria-label="{{item.label}}的更多操作" bindtap="openMenu" hover-class="u-press"><ui-icon name="more" size="32" color="text" aria-hidden="true" /></button>
       </view>
 
       <view wx:if="{{!subjectTotal && !query}}" class="lover-empty">
@@ -93,7 +93,6 @@
 
   <bottom-sheet visible="{{editing}}" title="{{editId ? '编辑偏爱' : '记下一条偏爱'}}" max-height="88vh" bind:close="stashEditor">
     <button wx:if="{{restored && editing}}" class="lover-button lover-sheet-button" bindtap="closeEditor" disabled="{{busy}}">舍弃草稿</button>
-    <scroll-view class="lover-form-scroll" scroll-y="{{true}}" enhanced="{{true}}" show-scrollbar="{{false}}">
       <view class="lover-form">
         <text class="lover-form__label">关于谁</text>
         <view class="lover-form__choices" aria-label="关于谁">
@@ -108,7 +107,7 @@
         <view class="lover-form__label lover-form__label--count"><text>标题</text><text>{{labelCount}} / 24</text></view>
         <input class="lover-field" value="{{form.label}}" maxlength="-1" cursor-spacing="36" aria-label="标题，最多 24 字" placeholder="例如 奶茶甜度" placeholder-class="lover-placeholder" disabled="{{busy || unresolvedFields}}" bindinput="labelInput" />
         <view class="lover-form__label lover-form__label--count"><text>内容</text><text>{{valueCount}} / 140</text></view>
-        <textarea class="lover-field lover-field--value" value="{{form.value}}" maxlength="-1" cursor-spacing="36" aria-label="内容，最多 140 字" placeholder="例如 去冰，三分糖" placeholder-class="lover-placeholder" disabled="{{busy || unresolvedFields}}" bindinput="valueInput" />
+        <textarea class="lover-field lover-field--value" fixed="{{true}}" value="{{form.value}}" maxlength="-1" cursor-spacing="36" aria-label="内容，最多 140 字" placeholder="例如 去冰，三分糖" placeholder-class="lover-placeholder" disabled="{{busy || unresolvedFields}}" bindinput="valueInput" />
         <button class="lover-button lover-form__pin {{form.pinned ? 'is-selected' : ''}}" aria-pressed="{{form.pinned}}" bindtap="toggleFormPin" disabled="{{busy || unresolvedFields}}">
           <text>置顶这条偏爱</text><text class="lover-toggle" aria-hidden="true" />
         </button>
@@ -137,6 +136,5 @@
           {{busy ? '正在保存…' : (conflict ? '确认保存' : '保存偏爱')}}
         </button>
       </view>
-    </scroll-view>
   </bottom-sheet>
 </view>

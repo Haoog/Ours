@@ -106,7 +106,7 @@ function fixture({ items = [], wishes = [], extraWx = {}, handoff } = {}) {
     '../../services/upload-cleanup': cleanup, '../../services/store': { async listWishes(options) {
       log.wishReads.push(options)
       if (state.wishRead) await state.wishRead
-      return { items: wishes, version: 7, counts: { total: wishes.length } }
+      return state.wishResponse || { items: wishes, version: 7, counts: { total: wishes.length } }
     } } })
   const timers = new Map()
   const intervals = []
@@ -114,6 +114,7 @@ function fixture({ items = [], wishes = [], extraWx = {}, handoff } = {}) {
   let page
   load(`${picks}picks.ts`, {
     './picks-store': store,
+    '../../utils/picked-ticket': load('utils/picked-ticket.ts', {}, { wx }),
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
     '../../services/session': { captureCoupleWriteSession: () => owner, getVerifiedReadySession: () => session },
     '../../services/date': { todayKey: () => '2026-12-11' },
@@ -300,7 +301,7 @@ test('保存回执超时后重试收到原照片，已落库文件退出时不�
 })
 
 test('地图回填、手改地址和主动清坐标', async () => {
-  const { page, state } = fixture()
+  const { page, state, tree } = fixture()
   await page.onShow()
   page.openEditor(event({}))
   await page.chooseLocation()
@@ -314,10 +315,94 @@ test('地图回填、手改地址和主动清坐标', async () => {
   await page.chooseLocation()
   assert.equal(page.data.form.title, '保留自填名称')
   page.editText(input('address', '新地址'))
+  assert.match(tree().map(text).join(''), /地图定位仍在原位置/)
   await page.savePick()
   assert.equal(state.items[0].address, '新地址')
-  assert.equal(state.items[0].latitude, null)
-  assert.equal(state.items[0].longitude, null)
+  assert.equal(state.items[0].latitude, 0)
+  assert.equal(state.items[0].longitude, 113)
+  page.openEditor(event({ id: state.items[0].id }))
+  page.editText(input('address', '   '))
+  assert.equal(page.data.form.latitude, null)
+  assert.equal(page.data.form.longitude, null)
+})
+
+test('跨类别票根读取失败后，按钮、传感器、收下和写回忆均禁止使用旧签池', async () => {
+  let shake
+  const { page, state, storage, log, tree } = fixture({ items: [item('a', { title: '咖啡' })], extraWx: {
+    onAccelerometerChange(fn) { shake = fn }, startAccelerometer() {}, offAccelerometerChange() {}, stopAccelerometer() {},
+  } })
+  const ticket = { id: 'b', mode: 'wishes', day: '2026-12-11', title: '看海', pickedAt: 51 }
+  storage.set('ours_picked_ticket_v1', { space: ticket })
+  page.onLoad({ mode: 'food' })
+  state.wishRead = Promise.resolve()
+  await page.onShow()
+  assert.equal(page.canDraw(), true)
+  const old = page.data.pool[0]
+  storage.set('ours_picked_ticket_v1', { space: ticket })
+  page.setData({ ticket })
+  let reject
+  state.wishRead = new Promise((_, fail) => { reject = fail })
+  const request = page.reopenTicket()
+  assert.equal(page.canDraw(), false)
+  await turn()
+  reject(new Error('offline'))
+  await request
+  assert.equal(page.data.mode.id, 'wishes')
+  assert.ok(page.data.error)
+  page.setData({ pool: [old] })
+  shake({ x: 0, y: 0, z: 0 })
+  shake({ x: 4, y: 0, z: 0 })
+  assert.equal(page.data.result, null)
+  page.setData({ result: old })
+  page.shake()
+  page.takeResult()
+  await page.writeMemory()
+  assert.equal(log.haptics.length + log.drafts.length + log.wishDrafts.length, 0)
+  assert.deepEqual(storage.get('ours_picked_ticket_v1').space, ticket)
+  assert.ok(tree().filter(n => ['shake', 'takeResult', 'writeMemory'].includes(n.attr?.bindtap)).every(n => n.attr.disabled))
+  page.setData({ error: '' })
+  assert.equal(page.canDraw(), false)
+  page.onUnload()
+})
+
+test('同一票根编辑和新读取对齐内容，旧版本和换空间不能抽签', async () => {
+  const { page, state, storage, session } = fixture({ items: [item('a', { title: '咖啡', photoFileId: photoId })] })
+  await page.onShow()
+  page.shake()
+  page.takeResult()
+  await page.drawWrites
+  const ticket = () => storage.get('ours_picked_ticket_v1').space
+  const at = ticket().pickedAt
+  page.openEditor(event({ id: 'a' }))
+  await page.chooseLocation()
+  page.editText(input('title', '新店'))
+  page.editText(input('note', '靠窗'))
+  page.removePhoto()
+  await page.savePick()
+  assert.deepEqual([ticket().title, ticket().address, ticket().note, ticket().latitude, ticket().longitude,
+    ticket().photoFileId, ticket().photoUrl, ticket().pickedAt], ['新店', '东街 8 号', '靠窗', 0, 113, '', '', at])
+  state.items[0].title = '另一半改的'
+  await page.refresh()
+  assert.equal(ticket().title, '另一半改的')
+  assert.equal(page.canDraw(), true)
+  session.coupleId = 'other'
+  assert.equal(page.canDraw(), false)
+  session.coupleId = 'space'
+  page.readRevision++
+  assert.equal(page.canDraw(), false)
+})
+
+test('只有确认单人空间才能邀请，连接异常可恢复', async () => {
+  const { page, session, tree, log } = fixture()
+  session.status = 'pending'
+  await page.onShow()
+  assert.ok(tree().some(node => node.attr?.bindtap === 'refresh' && text(node).includes('恢复连接')))
+  session.status = 'ready'
+  session.couple.memberB = null
+  await page.refresh()
+  assert.ok(tree().some(node => node.attr?.bindtap === 'invitePartner'))
+  page.invitePartner()
+  assert.equal(log.native.at(-1)[1].url, '/pages/bind/bind')
 })
 
 test('替换照片、移除照片和取出签，提交时使用当前版本', async () => {
@@ -478,6 +563,7 @@ test('未赴之约按需加载、只摇未实现心愿、交接标题与版本',
   assert.deepEqual(page.data.pool.map(({ id }) => id), ['w1'])
   assert.equal(log.wishReads.length, 1)
   assert.equal(log.wishReads[0].fresh, true)
+  assert.equal(log.wishReads[0].openOnly, true)
   page.openEditor(event({}))
   assert.equal(page.data.editing, false)
   page.shake()
@@ -619,6 +705,7 @@ test('普通签从结果券进入真实合成页，完整预填，退出无草�
     const drafts = load('services/compose-draft.ts', { './session': sessions, './date': date }, { wx })
     const open = async () => {
       load('pages/compose/compose.ts', {
+        '../../utils/picked-ticket': load('utils/picked-ticket.ts', {}, { wx }),
         '../../services/compose-draft': drafts, '../../services/moments-list-state': handoff,
         '../../services/date': date, '../../services/session': sessions,
         '../../services/page-boot': { ensureCloudReadyState: async () => 'ready' },
@@ -627,6 +714,7 @@ test('普通签从结果券进入真实合成页，完整预填，退出无草�
         '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
         '../../utils/moment-time': load('utils/moment-time.ts', { '../services/date': date }),
         '../../utils/tags': load('utils/tags.ts', {}), './compose-store': {}, './live-photo-util': {},
+        './compose-draft-writer': load('pages/compose/compose-draft-writer.ts', { '../../services/date': date, '../../services/compose-draft': drafts }, { wx }),
       }, { wx, Page: definition => { compose = { ...definition, setData(patch) { Object.assign(this.data, patch) } } },
         setTimeout() {}, clearTimeout() {} })
       await compose.onLoad(options)
@@ -837,6 +925,34 @@ test('实际五套主题纸面文字与主题主按钮两端达到 4.5:1', () =>
   }
 })
 
+test('旧单张和 JSON 票根可重开，无归属票根不跨账号，异空间票根不改写', async () => {
+  const key = 'ours_picked_ticket_v1'
+  const ticket = { id: ' a ', day: '2026-12-11', mode: 'food', title: '晚餐', pickedAt: '73' }
+  for (const raw of [ticket, JSON.stringify(ticket), JSON.stringify({ space: ticket, other: { id: 'kept' } })]) {
+    const { page, session, storage } = fixture({ items: [item('a', { title: '晚餐' })] })
+    storage.set(key, raw)
+    page.onLoad({ ticket: '1' })
+    await page.onShow()
+    assert.equal(page.data.result?.id, 'a')
+    assert.equal(page.data.ticket.pickedAt, 73)
+    page.closeResult()
+    if (storage.get(key)?.space) assert.equal(storage.get(key).other.id, 'kept')
+    else {
+      assert.equal(storage.get(key), raw)
+      session.openid = 'another'
+      await page.reopenTicket()
+      assert.equal(page.data.ticket, null)
+      assert.equal(page.data.result, null)
+    }
+    const foreign = JSON.stringify({ space: { ...ticket, spaceId: 'other' } })
+    storage.set(key, foreign)
+    await page.refresh()
+    assert.equal(page.data.ticket, null)
+    assert.equal(storage.get(key), foreign)
+    page.onUnload()
+  }
+})
+
 test('单签直出，两拍收下，首页重开不计次，删除或赴约后只清当前空间', async () => {
   for (const mode of ['place', 'wishes']) {
     const key = 'ours_picked_ticket_v1'
@@ -865,6 +981,29 @@ test('单签直出，两拍收下，首页重开不计次，删除或赴约后�
     assert.equal(page.data.ticket, null)
     assert.deepEqual(storage.get(key), { other: { id: 'kept' } })
     assert.equal(log.cloud.filter(row => row.action === 'recordPickDraw').length, mode === 'wishes' ? 0 : 1)
+  }
+})
+
+test('同分类与跨分类核验赴约票根时，旧云不清票，权威空清单版本零清票', async () => {
+  for (const mode of ['wishes', 'food']) {
+    const { page, storage, state, log } = fixture()
+    const key = 'ours_picked_ticket_v1'
+    const ticket = { mode: 'wishes', id: 'wish', day: '2026-12-11', pickedAt: 123, title: '日出' }
+    storage.set(key, { space: ticket, other: { id: 'kept' } })
+    state.wishResponse = { items: [], version: 0, supported: false }
+    page.onLoad({ mode })
+    await page.onShow()
+    assert.equal(log.wishReads.length, 1)
+    assert.equal(page.data.mode.id, mode)
+    assert.equal(page.data.ticket.id, ticket.id)
+    assert.equal(page.data.result, null)
+    assert.deepEqual(storage.get(key).space, ticket)
+    state.wishResponse.supported = true
+    await page.refresh()
+    assert.equal(log.wishReads.length, 2)
+    assert.equal(page.data.ticket, null)
+    assert.deepEqual(storage.get(key), { other: { id: 'kept' } })
+    page.onUnload()
   }
 })
 
@@ -927,12 +1066,19 @@ function composeFixture(realDrafts = false) {
       return Promise.resolve({ item: { ...state.row, fulfilled: true, momentId: input.momentId } })
     },
   }
+  const saveComposeDraftSpy = async draft => {
+    writes.push(structuredClone(draft))
+    return { draft, isCurrent: () => true }
+  }
+  const writer = load('pages/compose/compose-draft-writer.ts', {
+    '../../services/date': date,
+    '../../services/compose-draft': drafts,
+  }, { wx })
   let page
   load('pages/compose/compose.ts', {
-    '../../services/compose-draft': realDrafts ? drafts : { ...drafts, saveComposeDraft: async draft => {
-      writes.push(structuredClone(draft))
-      return { draft, isCurrent: () => true }
-    } },
+    '../../utils/picked-ticket': load('utils/picked-ticket.ts', {}, { wx }),
+    '../../services/compose-draft': realDrafts ? drafts : { ...drafts, saveComposeDraft: saveComposeDraftSpy },
+    './live-photo-util': {}, './compose-draft-writer': realDrafts ? writer : { ...writer, saveComposeDraft: saveComposeDraftSpy },
     '../../services/moments-list-state': { ...handoff, markMomentsListStale() {} },
     '../../services/date': date, '../../services/session': sessions,
     '../../services/page-boot': { ensureCloudReadyState: async () => 'ready' },
@@ -940,7 +1086,7 @@ function composeFixture(realDrafts = false) {
     '../../utils/cloud-url-cache': {}, '../../utils/haptics': {}, '../../utils/tags': load('utils/tags.ts', {}),
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     '../../utils/moment-time': load('utils/moment-time.ts', { '../services/date': date }),
-    './live-photo-util': {}, './compose-store': { async addMoment(input) {
+    './compose-store': { async addMoment(input) {
       published.push(input)
       return { ...input, id: 'saved-once' }
     } },
@@ -1035,7 +1181,7 @@ test('赴约发布超时仍保留回忆，重读后不抢占其他关联，重�
   for (const alreadyLinked of [false, true]) {
     const { page, handoff, published, linked, fire, state, storage } = composeFixture()
     const draft = handoff.prepareWishFulfillDraft({ coupleId: 'space', wishId: 'one', title: '看海', version: 3 })
-    storage.set('ours_picked_ticket_v1', { space: { mode: 'wishes', id: 'one' } })
+    storage.set('ours_picked_ticket_v1', { space: { mode: 'wishes', id: 'one', pickedAt: 123, day: '2026-12-11', title: '看海' } })
     await page.onLoad({ wishFulfill: draft.token })
     const sending = page.onSubmit()
     await turn()

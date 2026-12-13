@@ -1,5 +1,5 @@
 <view wx:if="{{fixed && placeholder}}" style="height: {{statusBarHeight + navHeight}}px;" aria-hidden="true" />
-<view class="nav-bar {{fixed ? 'nav-bar--fixed' : ''}} {{translucent ? 'nav-bar--translucent' : ''}} {{borderless ? 'nav-bar--borderless' : ''}}" style="{{themeStyle}}; padding-top: {{statusBarHeight}}px;">
+<view class="nav-bar {{fixed ? 'nav-bar--fixed' : ''}} {{translucent ? 'nav-bar--translucent' : ''}} {{divider === false ? 'nav-bar--no-divider' : ''}} {{borderless ? 'nav-bar--borderless' : ''}}" style="{{themeStyle}}; padding-top: {{statusBarHeight}}px;">
   <view class="nav-bar__paper" aria-hidden="true" />
   <view class="nav-bar__content" style="height: {{navHeight}}px; padding-right: {{capsuleReserve}}px;">
     <view class="nav-bar__slot"><slot /></view>

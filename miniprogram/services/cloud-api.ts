@@ -55,18 +55,30 @@ const HOME_WRITE_ACTIONS = new Set([
 ])
 let homeWriteRevision = 0
 let pendingHomeWrites = 0
+const COVER_WRITE = 'updateCoupleCover'
+let coverWriteRevision = 0
+let pendingCoverWrites = 0
+
+export function getCoupleCoverWriteRevision(): number | undefined {
+  return pendingCoverWrites ? undefined : coverWriteRevision
+}
+
+export function bumpCoupleCoverWriteRevision(): void {
+  coverWriteRevision++
+}
+
 const MOMENT_CHANGE_ACTIONS = new Set([
   'updateMoment', 'updateMomentFields', 'compareAndUpdateMomentFields', 'compareAndRemoveMomentAttachments', 'deleteMoment',
 ])
-const momentChangeListeners = new Set<(coupleId: string, momentId: string) => void>()
+const momentChangeListeners = new Set<(coupleId: string, momentId: string, action?: string) => void>()
 
-export function followMomentChanges(listener: (coupleId: string, momentId: string) => void): void {
+export function followMomentChanges(listener: (coupleId: string, momentId: string, action?: string) => void): void {
   momentChangeListeners.add(listener)
 }
 
 function notifyMomentChange(action: string, { coupleId, momentId }: Record<string, unknown>): void {
   if (MOMENT_CHANGE_ACTIONS.has(action) && typeof coupleId === 'string' && typeof momentId === 'string') {
-    momentChangeListeners.forEach(listener => listener(coupleId, momentId))
+    momentChangeListeners.forEach(listener => listener(coupleId, momentId, action))
   }
 }
 
@@ -150,8 +162,9 @@ function unwrapResult<T>(action: string, res: { result?: CloudResult<T> }): T {
   if (!result) throw new Error('云函数无响应，请重试')
   if (!result.ok) {
     const err: OursError = new Error(result.error || '云函数调用失败')
-    err.business = !((PAGE_READ_ACTIONS.has(action) || isProfileWrite(action)) && result.transient === true)
-    if (isProfileWrite(action) && result.resultUncertain) err.resultUncertain = true
+    const coupleWrite = isProfileWrite(action) || action === COVER_WRITE
+    err.business = !((PAGE_READ_ACTIONS.has(action) || coupleWrite) && result.transient === true)
+    if (coupleWrite && result.resultUncertain) err.resultUncertain = true
     if (action === 'addCommentOnce' && result.commentRejected === true) err.commentRejected = true
     if (result.anniversaryRejected === true) err.anniversaryRejected = true
     if (result.creationDeleted === true) err.creationDeleted = true
@@ -252,6 +265,10 @@ export function callOurs<T>(
     readsByPage = new WeakMap()
     const homeWrite = HOME_WRITE_ACTIONS.has(action)
     if (homeWrite) pendingHomeWrites++
+    const coverWrite = action === COVER_WRITE
+    const owner = coverWrite ? readScope?.() : undefined
+    if (owner && owner.coupleId !== payload.coupleId) return Promise.reject(new Error('当前空间已变化，请重试'))
+    if (coverWrite) pendingCoverWrites++
     const onLateSuccess = MOMENT_CHANGE_ACTIONS.has(action)
       ? () => {
         notifyMomentChange(action, payload)
@@ -259,12 +276,16 @@ export function callOurs<T>(
         readsByPage = new WeakMap()
         homeWriteRevision++
       }
-      : undefined
-    return invokeWithRetry<T>(action, payload, undefined, canRetry, onLateSuccess).then(data => {
+      : coverWrite ? bumpCoupleCoverWriteRevision : undefined
+    return invokeWithRetry<T>(action, payload, owner, canRetry, onLateSuccess).then(data => {
       notifyMomentChange(action, payload)
       return data
     }).finally(() => {
       readsByPage = new WeakMap()
+      if (coverWrite) {
+        pendingCoverWrites--
+        bumpCoupleCoverWriteRevision()
+      }
       if (homeWrite) {
         pendingHomeWrites--
         homeWriteRevision++
@@ -337,5 +358,8 @@ async function invokeWithRetry<T>(
       }
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error('网络异常，请重试')
+  const error = lastErr instanceof Error ? lastErr : new Error('网络异常，请重试')
+  // 扉页即便带 writeId 也只发一次，丢失回执由调用方查证。
+  if (action === COVER_WRITE) throw Object.assign(new Error(error.message), { business: false, resultUncertain: true })
+  throw error
 }

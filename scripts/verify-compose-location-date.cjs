@@ -77,8 +77,37 @@ async function open({ edit = true, now = '2026-11-20T12:00:00Z', tz = 'Asia/Shan
     '../../services/compose-draft': {
       newPublishId: () => 'request-id',
       listAdditionalComposeDrafts: () => [],
+      observeComposeDraftSession: () => () => {},
       readComposeDraft() { draftReads.push(1); return storedDraft },
       waitForComposeDraftSave: async () => {}, hasUnavailableComposeDraftMedia: () => false,
+      async saveComposeDraft(snapshot, _editId, _replaceRequest, _replaceUnread, { skipUnchangedWrite } = {}) {
+        draftSaveCalls.push(1)
+        await onSaveDraft?.(snapshot)
+        const saved = structuredClone(snapshot)
+        if (!trackDraftStorage || !skipUnchangedWrite || JSON.stringify(saved) !== JSON.stringify(storedDraft)) {
+          draftExit.push(['save', saved])
+        }
+        if (trackDraftStorage) {
+          storedDraft = saved
+          return { draft: saved, isCurrent: () => storedDraft === saved }
+        }
+      },
+      async queueUnchangedComposeDraftRemoval() { return false },
+      clearComposeDraft(requestId) {
+        if (!trackDraftStorage || storedDraft?.requestId !== requestId) return
+        draftClears.push(requestId)
+        storedDraft = null
+        return true
+      },
+    },
+    './compose-draft-writer': {
+      newPublishId: () => 'request-id',
+      hasUnavailableComposeDraftMedia: () => false,
+      hasLegacyComposeDraft: () => false,
+      importLegacyComposeDraft: () => null,
+      captureLateComposeVoice() {},
+      protectComposePublishRequest: () => () => {},
+      recoverComposeDraftPhoto: (_id, source) => source,
       async saveComposeDraft(snapshot, _editId, _replaceRequest, _replaceUnread, { skipUnchangedWrite } = {}) {
         draftSaveCalls.push(1)
         await onSaveDraft?.(snapshot)

@@ -4,8 +4,7 @@
     <view wx:if="{{draggable}}" class="sheet-handle" aria-hidden="true" bindtouchstart="onGripStart" catchtouchmove="onGripMove" bindtouchend="onGripEnd" bindtouchcancel="resetGrip">
       <view class="sheet-grip" />
     </view>
-    <view wx:else class="sheet-grip" aria-hidden="true" />
-    <view class="sheet-header">
+    <view class="sheet-header {{draggable ? '' : 'sheet-header--plain'}}">
       <view class="sheet-heading">
         <view wx:if="{{title}}" class="sheet-title">{{title}}</view>
         <view wx:if="{{subtitle}}" class="sheet-subtitle">{{subtitle}}</view>

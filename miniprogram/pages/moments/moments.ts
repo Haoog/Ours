@@ -12,31 +12,20 @@ import {
   type OnThisDayPage,
   getOldestRecapYear,
   getMomentsStats,
-  getYearHeatmap,
-  getAnniversaryScope,
   type RecapCandidates,
   type RecapPairing,
   listMomentCollections,
   type MomentCollections,
   getMomentsBriefStats,
-  listMapPlaces,
   readLegacyRecapPlaces,
-  getMapPlaceStory,
-  getSelectedMapPlaceStory,
   mapLocationKey,
-  mapPlaceCoverUrl,
-  rememberMapPlaceCoverFailure,
-  resolveMapPlaceCover,
-  sameMapPlaceCover,
-  type MapPlaceCoverRecovery,
   getMomentLikes,
   getMomentInteractions,
   setMomentLike,
 } from '../../services/store'
 import { MOMENT_TAG_FILTERS, MOMENT_TAG_POST, tagLabel } from '../../utils/tags'
-import { type Anniversary, Moment, MomentCollectionPlace, MomentCollectionTag, MomentFilters, MomentTag, RecapRecordedDay, RecapSameDay } from '../../services/types'
+import { Moment, MomentCollectionPlace, MomentCollectionTag, MomentFilters, MomentTag, RecapRecordedDay, RecapSameDay, MapPlace } from '../../services/types'
 import { lightHaptic } from '../../utils/haptics'
-import { callOurs, getHomeWriteRevision } from '../../services/cloud-api'
 import { ensureCloudReadyState } from '../../services/page-boot'
 import {
   buildTimelineRows,
@@ -45,8 +34,7 @@ import {
   TimelineRow,
   withoutFailedPreview,
 } from '../../utils/moments-timeline'
-import { MapPlace, MapCityStat, type YearHeatmap, type YearHeatmapDay } from '../../services/types'
-import { labelMapPlaces } from '../../components/footprint-map/place-labels'
+import { labelMapPlaces } from '../../utils/place-labels'
 import { captureCoupleWriteSession, getSession } from '../../services/session'
 import {
   consumeMomentsListStale,
@@ -60,16 +48,22 @@ import {
   type MomentsContext,
 } from '../../services/moments-list-state'
 import { feedCacheKey, invalidateMomentsFeedPrefetch, takePrefetchedFeed } from '../../services/moments-feed-cache'
-import { applyThemeChrome, getThemeStyle, getThemeId, syncTheme } from '../../services/theme'
+import { getThemeStyle, getThemeId, syncTheme } from '../../services/theme'
 import { momentDateOf } from '../../utils/moment-time'
-import { todayKey } from '../../services/date'
+import { daysBetween, todayKey } from '../../services/date'
 import { invalidateCachedUrl, peekCachedUrl, resolveCloudUrls } from '../../utils/cloud-url-cache'
 
 const PAGE_SIZE = 20
 // The cloud accepts up to 50 items. Restore two full timeline pages per request.
 const REFRESH_BATCH_SIZE = 2 * PAGE_SIZE
 const MAX_PRESERVED_FEED_DEPTH = 120
+const MAX_DEEP_REFRESH_PAGES = 3
+const TIMELINE_MEASURE_THROTTLE_MS = 120
 const RECAP_SWIPE_SETTLE_MS = 120
+const RECAP_REEL_PAGE_SIZE = 30
+const COLLECTION_PLACE_WINDOW_SIZE = 50
+const YEAR_IMPRINT_LOAD_TIMEOUT_MS = 8000
+const EMBEDDED_MAP_LOAD_TIMEOUT_MS = 8000
 // Likes and signed media URLs can change independently of the timeline version.
 const TIMELINE_METADATA_TTL_MS = 2 * 60 * 1000
 // Leave room below the 1024 kB bridge limit for serialization overhead.
@@ -105,8 +99,45 @@ type ReelSlide = {
   excerpt: string; moodLabel: string; voiceUrl: string; voiceDuration: number
 }
 
-type ReelState = { title: string; slides: ReelSlide[]; index: number; pace: 'slow' | 'brisk'; ambient: 'off' | 'rain' | 'vinyl'; paused?: boolean }
+type ReelState = { title: string; slides: ReelSlide[]; index: number; pace: 'slow' | 'brisk'; ambient: 'off' | 'rain' | 'vinyl' }
 type ReelAction = Pick<ReelState, 'index' | 'pace' | 'ambient'> & { slide: ReelSlide }
+type RecapReelCursor = {
+  mode: 'recap' | 'collections'
+  title: string
+  filters: MomentFilters
+  nextCursor?: MomentsCursor | null
+  skip: number
+  timelineVersion?: number
+  expectedDate?: string
+  knownTotal?: number
+  volume: number
+}
+
+function isWeakOrOfflineNetwork(): Promise<boolean> {
+  if (typeof wx === 'undefined' || typeof wx.getNetworkType !== 'function') return Promise.resolve(false)
+  return new Promise(resolve => {
+    try {
+      wx.getNetworkType({
+        success: res => resolve(['2g', '3g', 'none'].includes(String(res?.networkType ?? '').toLowerCase())),
+        fail: () => resolve(false),
+      })
+    } catch {
+      resolve(false)
+    }
+  })
+}
+
+function isZineSubpackageError(event: Parameters<WechatMiniprogram.OnLazyLoadErrorCallback>[0]): boolean {
+  const matches = (value: unknown) => typeof value === 'string' && /^\/?(?:subpages\/)?zine(?:\/|$)/.test(value)
+  return event.type === 'subpackage' && [event.subpackage].flat().some(item =>
+    typeof item === 'string' ? matches(item) : matches(item?.name) || matches(item?.root))
+}
+
+function isMapSubpackageError(event: Parameters<WechatMiniprogram.OnLazyLoadErrorCallback>[0]): boolean {
+  const matches = (value: unknown) => typeof value === 'string' && /^\/?(?:subpages\/)?map(?:\/|$)/.test(value)
+  return event.type === 'subpackage' && [event.subpackage].flat().some(item =>
+    typeof item === 'string' ? matches(item) : matches(item?.name) || matches(item?.root))
+}
 
 function reelSlide(moment: Moment): ReelSlide | undefined {
   if (moment.capsuleLocked) return
@@ -124,24 +155,10 @@ function reelSlide(moment: Moment): ReelSlide | undefined {
   }
 }
 
-type HeatmapCell = YearHeatmapDay & { key: string; label: string }
-
-function heatmapMonths(result: YearHeatmap) {
-  const { year } = result
-  const days = new Map(result.days.map(day => [day.date, day]))
-  return Array.from({ length: 12 }, (_, month) => {
-    const prefix = recapMonthKey(year, month + 1)
-    const offset = (new Date(Date.UTC(year, month, 1)).getUTCDay() + 6) % 7
-    const length = new Date(Date.UTC(year, month + 1, 0)).getUTCDate()
-    const cells: HeatmapCell[] = Array.from({ length: 42 }, (_, index) => {
-      const day = index - offset + 1
-      if (day < 1 || day > length) return { key: String(index), date: '', label: '', count: 0, level: 0 }
-      const date = `${prefix}-${String(day).padStart(2, '0')}`
-      const value = days.get(date) ?? { date, count: 0, level: 0 as const }
-      return { ...value, key: date, label: `${year} 年 ${month + 1} 月 ${day} 日` }
-    })
-    return { month: month + 1, cells }
-  })
+function capsuleCountdown(moment: Moment, day: string) {
+  // daysBetween counts both endpoints. Only a valid opening date can enable detail verification.
+  const inclusive = moment.unlockDate && daysBetween(day, moment.unlockDate)
+  return inclusive ? inclusive - 1 : (moment.capsuleDaysLeft || null)
 }
 
 type ViewMode = 'timeline' | 'map' | 'collections' | 'recap'
@@ -277,7 +294,7 @@ function albumPhotos(items: Moment[]): AlbumPhoto[] {
 
 type AlbumViewer = {
   photo: AlbumPhoto; index: number; url: string; state: 'loading' | 'ready' | 'failed'; attempt: number; dayDate: string
-  navHeight: number
+  navHeight: number; canSkipPrevious: boolean; canSkipNext: boolean; showLoading: boolean
 }
 
 type RecapMemory = SceneVO & {
@@ -592,8 +609,6 @@ function featuredCollection(collections: CollectionsVO, photosOnly = false) {
   }, null)
 }
 
-type MapPlaceVO = MapPlace & { chipAddress: string }
-
 function placeDisplay(name: string | undefined, address: string | undefined, key = '') {
   const titleName = typeof name === 'string' ? name.trim() : ''
   const subtitle = typeof address === 'string' ? address.trim() : ''
@@ -612,6 +627,7 @@ function unseenMoments(items: Moment[], seen: Set<string>, loaded?: ReadonlySet<
 type SearchMatch = { before: string; match: string; after: string; inline?: true }
 type LikeTimelineRow = TimelineRow & {
   likesUnknown?: boolean; likeBusy?: boolean; likeUnconfirmed?: boolean; likePop?: boolean; cinemaFailedSrc?: string
+  cinemaReadySrc?: string
   cinemaFit?: { src: string; width: number }
   filmstripCount?: number
   searchMatch?: SearchMatch; searchPosition?: number; editorialFeatured?: true
@@ -784,12 +800,20 @@ Page({
     collectionReelFeature: null as ReturnType<typeof featuredCollection>,
     recapHasReel: false,
     memoryReel: null as ReelState | null,
+    reelInitialPaused: false,
     reelResumeLabel: '',
     reelLoading: false,
-    vinylPlayingId: '', vinylLoadingId: '',
-    yearHeatmap: null as { year: number; totalMoments: number; activeDays: number; longestStreak: number; months: ReturnType<typeof heatmapMonths> } | null,
-    heatmapErrorYear: 0,
-    heatmapDay: null as (HeatmapCell & { year: number }) | null,
+    reelHasMore: false,
+    reelLoadMoreFailed: false,
+    reelRestart: false,
+    reelVolumeLabel: '',
+    vinylPlayingId: '', vinylLoadingId: '', vinylPausedId: '',
+    yearImprintState: 'idle' as 'idle' | 'loading' | 'ready' | 'failed',
+    yearImprintAttempt: 0,
+    yearImprintRefreshToken: 0,
+    yearImprintInvalidateToken: 0,
+    yearImprintCheckToken: 0,
+    recapTimelineVersion: -1,
     reelPostcard: false,
     recapPostcard: { monthLabel: '', summaryLine: '', metaLine: '', imageUrl: '', caption: '', dateLabel: '' } as { monthLabel: string; summaryLine: string; metaLine: string; imageUrl: string; caption: string; dateLabel: string; location?: string; moodLabel?: string },
     ...({} as { recapIndexTarget?: string }),
@@ -800,7 +824,8 @@ Page({
     recapPreviewPhotoCount: 0,
     recapAlbumPhotos: [] as AlbumPhoto[],
     photoAlbumMode: false,
-    feedAlbumPhotos: [] as AlbumPhoto[],
+    feedAlbumCount: 0,
+    albumReturnedKey: '',
     albumWindow: null as AlbumWindow | null,
     albumViewer: null as AlbumViewer | null,
     albumDayPanel: null as AlbumDayPanel | null,
@@ -824,7 +849,6 @@ Page({
     recapRetryRevision: 0,
     secondaryRetryRevision: 0,
     placeEntryRevision: 0,
-    mapOverviewRevision: 0,
     secondaryError: '',
     secondaryLoading: false,
     briefStats: { total: null as number | null },
@@ -865,41 +889,29 @@ Page({
     collectionTagQueryRevision: 0,
     collectionPlaceQuery: '',
     collectionPlaceMatches: null as CollectionPlaceVO[] | null,
+    collectionPlaceHasMore: false,
     ...({} as {
       collectionPlaceQueryRevision?: number
       collectionPlaceBrowse?: { key: string; previous: string; next: string } | null
     }),
     hasCollectionsSnapshot: false,
     collections: { tags: [] as CollectionTagVO[], places: [] as CollectionPlaceVO[] } as CollectionsVO,
-    mapEmpty: true,
-    places: [] as MapPlaceVO[],
-    cities: [] as MapCityStat[],
-    mapPlaceCount: 0,
-    mapMemoryCount: 0,
-    mapCityCount: 0,
-    unknownCityMomentCount: 0,
-    selectedMapChipId: '',
-    selectedMapPlaceId: '',
-    selectedMapPlace: null as MapPlace | null,
-    mapOverview: true,
-    mapCoverUrl: '',
-    mapCoverAttempt: 0,
-    mapCoverFailed: false,
-    mapStoryState: 'idle' as 'idle' | 'loading' | 'failed',
-    mapStoryRetryRevision: 0,
+    embeddedMapState: 'idle' as 'idle' | 'loading' | 'ready' | 'failed',
+    embeddedMapActivated: false,
+    embeddedMapAttempt: 0,
+    embeddedMapRefreshToken: 0,
+    embeddedMapInvalidateToken: 0,
+    embeddedMapCheckToken: 0,
+    embeddedMapResetToken: 0,
+    embeddedMapHideToken: 0,
+    embeddedMapRestorePlaceId: '',
+    embeddedMapRestoreToken: 0,
   },
 
-  mapLoaded: false,
-  mapSnapshot: null as Awaited<ReturnType<typeof listMapPlaces>> | null,
-  mapInvalidationRevision: 0,
-  mapRead: null as { revision: number; sessionKey: string; done: Promise<void> } | null,
-  mapStoryRevision: 0,
-  mapLegacyStories: undefined as { sessionKey: string; stories: Map<string, Promise<MapPlace>> } | undefined,
-  mapCoverRecoveries: undefined as { sessionKey: string; recoveries: Map<string, MapPlaceCoverRecovery> } | undefined,
-  mapCoverRetry: undefined as (MapPlaceCoverRecovery & { sessionKey: string }) | undefined,
-  mapChipScrollRevision: 0,
-  mapSpaceId: undefined as string | null | undefined,
-  mapOwner: '',
+  embeddedSelectedPlaceId: '',
+  embeddedMapActivitySeq: 0,
+  embeddedMapInvalidationSeq: 0,
+  embeddedMapSessionKey: '',
   mapReturn: null as { placeId: string; scrollTop: number; isCurrent: () => boolean } | null,
   feedRevision: 0,
   pendingFeedRefreshes: new Map<string, number>(),
@@ -950,19 +962,31 @@ Page({
   recapYearsRevision: 0,
   recapYearsRead: null as Promise<void> | null,
   recapWarmTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  recapWarmDirection: -1 as -1 | 1,
   recapCache: {} as Partial<Record<string, RecapCacheEntry>>,
-  heatmapCache: new Map<string, YearHeatmap>(),
-  heatmapWriteRevision: null as number | null,
-  heatmapWriteTimer: undefined as ReturnType<typeof setTimeout> | undefined,
-  staleHeatmapKeys: new Set<string>(),
-  heatmapReads: new Map<string, Promise<YearHeatmap>>(),
-  heatmapFailures: new Set<string>(),
+  yearImprintTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  yearImprintLazyListener: undefined as WechatMiniprogram.OnLazyLoadErrorCallback | undefined,
+  yearImprintAttemptSeq: 0,
+  embeddedMapTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  embeddedMapLazyListener: undefined as WechatMiniprogram.OnLazyLoadErrorCallback | undefined,
+  embeddedMapAttemptSeq: 0,
+  collectionPlaceLimit: COLLECTION_PLACE_WINDOW_SIZE,
+  timelineLayoutRevision: 0,
+  timelineMeasurePending: null as { key: string; promise: Promise<{ cards: WechatMiniprogram.BoundingClientRectCallbackResult[]; scrollTop: number } | undefined> } | null,
+  timelineMeasureCache: null as { key: string; at: number; layout: { cards: WechatMiniprogram.BoundingClientRectCallbackResult[]; scrollTop: number } | undefined } | null,
   vinylAudio: undefined as WechatMiniprogram.InnerAudioContext | undefined,
   vinylRequest: undefined as symbol | undefined,
-  anniversaryOpening: undefined as symbol | undefined,
-  reelBookmark: null as (ReelState & { owner: string; view: ViewMode }) | null,
+  vinylInterruption: undefined as (() => void) | undefined,
+  vinylCurrent: undefined as (() => boolean) | undefined,
+  reelBookmark: null as (ReelState & { owner: string; view: ViewMode; cursorState?: RecapReelCursor | null; hasMore?: boolean; volumeLabel?: string }) | null,
+  reelCursorState: null as RecapReelCursor | null,
   reelRequest: undefined as symbol | undefined,
   recapRequests: {} as Partial<Record<string, RecapRequest>>,
+  feedAlbumPhotos: [] as AlbumPhoto[],
+  albumIndex: new Map<string, number>(),
+  albumLoadingTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  albumReturnHighlightTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  albumReturnHighlightToken: 0,
   albumPhotoAttempt: 0,
   albumDayScrollRevision: 0,
   albumDayScrollTop: 0,
@@ -1147,6 +1171,11 @@ Page({
     }
   },
 
+  onThemeBoundary() {
+    const themeId = getThemeId()
+    if (themeId !== this.data.themeId) this.setAlbumHeaderData({ themeId })
+  },
+
   async onShow() {
     (this.getTabBar?.() as { syncTab?: (index: number) => void } | undefined)?.syncTab?.(1)
     this.pageVisible = true
@@ -1167,7 +1196,7 @@ Page({
     if (detailSearch && detailSearch.visibility !== this.visibilityRevision - 1) this.detailSearchReturn = null
     const day = todayKey(now)
     const crossedDay = Boolean(this.onThisDayDate && this.onThisDayDate !== day)
-    if (this.data.timelineDayEnd !== day) this.setData({ timelineDayEnd: day })
+    this.syncTimelineDay(day)
     this.clearExpiredOnThisDay(day)
     if (this.onThisDayFailure && !this.hasCurrentOnThisDayFailure(this.currentLikeOwner(), day)) {
       this.onThisDayFailure = null
@@ -1185,6 +1214,9 @@ Page({
     if (viewTabsHeight !== this.data.viewTabsHeight) headerPatch.viewTabsHeight = viewTabsHeight
     if (showingAlbum && this.data.albumViewer) {
       this.setAlbumTabBarHidden(true)
+      if (this.data.albumViewer.state === 'loading' && !this.data.albumViewer.showLoading) {
+        this.delayAlbumLoading(this.data.albumViewer.attempt)
+      }
       const navHeight = this.getMomentsNavHeight()
       if (navHeight !== this.data.albumViewer.navHeight) headerPatch['albumViewer.navHeight'] = navHeight
     }
@@ -1192,10 +1224,10 @@ Page({
     if (returningFromPostcard && this.data.recapPostcardOpen && this.data.bootState === 'ready' &&
         (this.data.viewMode === 'recap' || this.data.viewMode === 'collections') &&
         this.likeOwner === this.currentLikeOwner() && !this.pendingMomentsContext) {
-      void this.loadYearHeatmap(this.data.recapYear)
+      if (this.data.viewMode === 'recap') this.beginYearImprintLoad(true)
       return
     }
-    const previousMapRead = this.mapRead
+    const prevMapActivity = this.embeddedMapActivitySeq
     this.cancelComposeHandoff?.()
     this.cancelComposeHandoff = null
     const savedVisit = this.mapVisitSaved
@@ -1215,8 +1247,11 @@ Page({
     if (visibility === this.visibilityRevision && this.data.bootState === 'ready' && this.data.viewMode === 'map') {
       if (savedVisit?.isCurrent()) {
         if (savedVisit.changedPlace) wx.showToast({ title: '已保存，地点已更改', icon: 'none' })
-        void this.loadMap({ force: true, independent: true })
-      } else if (this.mapRead === previousMapRead) void this.loadMap()
+        this.embeddedMapActivitySeq++
+        this.setData({ embeddedMapRefreshToken: this.data.embeddedMapRefreshToken + 1 })
+      } else if (this.embeddedMapActivitySeq === prevMapActivity) {
+        this.beginEmbeddedMapLoad(true)
+      }
     }
   },
 
@@ -1229,7 +1264,8 @@ Page({
         pace: player?.duration == null ? reel.pace : player.duration === 3200 ? 'brisk' : 'slow' })
     }
     this.pageVisible = false
-    this.anniversaryOpening = undefined
+    this.timelineLayoutRevision++
+    this.timelineMeasureCache = null
     cancelCuratedSheet(this, true)
     this.suspendMemoryReel()
     if (this.reelBookmark && !this.detailNavigation && !this.recapPostcardPreviewUntil) {
@@ -1243,7 +1279,10 @@ Page({
       })
     }
     this.stopVinyl()
-    this.clearHeatmapWriteTimer()
+    this.clearAlbumLoading()
+    this.clearAlbumReturnHighlight()
+    this.cancelYearImprintLoad(false)
+    this.cancelEmbeddedMapLoad(false)
     this.albumGridMeasure = null
     // Keep the marker for the whole native visit once it has hidden the page.
     this.recapPostcardPreviewUntil = this.recapPostcardPreviewUntil > Date.now() ? Infinity : 0
@@ -1267,8 +1306,7 @@ Page({
       secondaryRetryRevision: this.data.secondaryRetryRevision + 1,
       placeEntryRevision: this.data.placeEntryRevision + 1,
       ...(this.data.collectionSearchReturnRevision ? { collectionSearchReturnRevision: ++this.collectionSearchRevision } : {}),
-      ...(this.data.mapCoverFailed ? { mapCoverAttempt: this.data.mapCoverAttempt + 1 } : {}),
-      mapStoryRetryRevision: this.data.mapStoryRetryRevision + 1,
+      embeddedMapHideToken: this.data.embeddedMapHideToken + 1,
       placeMonthPickerRevision: this.data.placeMonthPickerRevision + 1,
     })
   },
@@ -1277,7 +1315,12 @@ Page({
     cancelCuratedSheet(this)
     this.onCloseMemoryReel()
     this.stopVinyl()
-    this.clearHeatmapWriteTimer()
+    this.clearAlbumLoading()
+    this.clearAlbumReturnHighlight()
+    this.cancelYearImprintLoad(false)
+    this.cancelEmbeddedMapLoad(false)
+    this.timelineLayoutRevision++
+    this.timelineMeasureCache = null
     this.cancelRecapWarmup()
     this.albumGridMeasure = null
     this.stopAlbumScrollUpdate()
@@ -1322,6 +1365,17 @@ Page({
     this.onThisDayTimer = undefined
   },
 
+  syncTimelineDay(day: string) {
+    if (day === this.data.timelineDayEnd) return
+    const patch: WechatMiniprogram.IAnyObject = { timelineDayEnd: day }
+    const locked = new Map(this.rawMoments.filter(m => m.capsuleLocked).map(m => [m.id, m]))
+    if (locked.size) this.data.rows.forEach((row, index) => {
+      const moment = row.type === 'moment' && locked.get(row.key)
+      if (moment) patch[`rows[${index}].scene.capsuleDaysLeft`] = capsuleCountdown(moment, day)
+    })
+    this.setData(patch)
+  },
+
   scheduleOnThisDayUpdate(now: Date) {
     if (this.onThisDayTimer !== undefined) clearTimeout(this.onThisDayTimer)
     const day = todayKey(now)
@@ -1330,7 +1384,7 @@ Page({
       if (!this.pageVisible) return
       const currentTime = new Date()
       const currentDay = todayKey(currentTime)
-      if (this.data.timelineDayEnd !== currentDay) this.setData({ timelineDayEnd: currentDay })
+      this.syncTimelineDay(currentDay)
       if (this.onThisDayDate !== currentDay) {
         this.clearExpiredOnThisDay(currentDay)
         this.refreshOnThisDay()
@@ -1486,6 +1540,23 @@ Page({
     }))
   },
 
+  onEntryNavigationFailed() {
+    if (this.unloaded || this.data.bootState === 'offline') return
+    this.showEntryError()
+  },
+
+  showEntryError() {
+    cancelCuratedSheet(this, true)
+    this.closeAlbumViewer()
+    this.setData({
+      bootState: 'offline', loading: false, loadingMore: false, loadError: '暂时连不上，请稍后重试',
+      recapPostcardOpen: false,
+      feedRetryRevision: this.data.feedRetryRevision + 1,
+      secondaryRetryRevision: this.data.secondaryRetryRevision + 1,
+    })
+    this.trimTimelineLikes()
+  },
+
   async loadPage(crossedDay = false, afterFeedRender?: () => void, deletionAnchor?: Promise<TimelineAnchor | undefined>) {
     if (this.checkingSession || this.data.bootState === 'redirecting') return
     this.checkingSession = true
@@ -1495,16 +1566,13 @@ Page({
     const albumReturn = this.albumReturn?.visibility === visibility - 1 ? this.albumReturn : null
     if (peekMomentsListStale()) {
       this.feedRevision++
-      if (this.data.viewMode === 'map' && this.data.mapEmpty) {
-        this.setData({ secondaryLoading: true, secondaryError: '' })
-      }
     }
     const firstSearchRevision = this.feedRevision + (this.data.loading ? 0 : 1)
     if (this.data.bootState !== 'ready') this.setData({ bootState: 'checking' })
     let state
     let context: MomentsContext | null = null
     try {
-      state = await ensureCloudReadyState()
+      state = await ensureCloudReadyState(() => !this.unloaded && this.data.bootState !== 'offline')
       if (state === 'ready') {
         while (this.pendingMomentsContext) {
           const pending = this.pendingMomentsContext
@@ -1518,28 +1586,19 @@ Page({
     } finally {
       this.checkingSession = false
     }
-    if (state !== 'ready') {
-      cancelCuratedSheet(this, true)
-      this.closeAlbumViewer()
-    }
-    if (state === 'offline') {
-      this.setData({
-        bootState: state, loading: false, loadingMore: false, loadError: '暂时连不上，请稍后重试',
-        recapPostcardOpen: false,
-        feedRetryRevision: this.data.feedRetryRevision + 1,
-        secondaryRetryRevision: this.data.secondaryRetryRevision + 1,
-      })
-      this.trimTimelineLikes()
-      return
-    }
+    if (this.unloaded || this.data.bootState === 'offline') return
+    if (state === 'offline') return this.showEntryError()
     this.setData({ bootState: state })
     if (state === 'redirecting') {
+      cancelCuratedSheet(this, true)
+      this.closeAlbumViewer()
       this.pendingMomentsContext = null
       return
     }
     const momentsStale = consumeMomentsListStale()
-    if (momentsStale) this.invalidateYearHeatmap()
-    const stale = momentsStale || (this.data.viewMode === 'map' && this.mapDeletionNeedsRead) ||
+    if (momentsStale) this.invalidateYearHeatmap(this.data.viewMode === 'recap')
+    const mapRefreshNeeded = momentsStale || (this.data.viewMode === 'map' && this.mapDeletionNeedsRead)
+    const stale = mapRefreshNeeded ||
       Object.keys(this.data.pendingPlaceScenes).length > 0
     if (context?.mode === 'recap') {
       if (this.data.viewMode === 'timeline' && !this.recapSearchReturn?.openedAlbum) {
@@ -1583,6 +1642,7 @@ Page({
     const likeOwnerChanged = likeOwner !== this.likeOwner || Boolean(matchingSearch &&
       (matchingSearch.owner !== likeOwner || matchingSearch.spaceId !== getSession()?.coupleId))
     if (likeOwnerChanged) {
+      this.stopVinyl()
       this.closeAlbumViewer()
       this.clearTimelineFilterUndo()
       if (!context && this.data.footprintReturn) this.setData({ footprintReturn: null })
@@ -1626,25 +1686,15 @@ Page({
       if (likeOwnerChanged) {
         this.collectionsCache = null
         this.renderedCollections = null
-        const mapOwnerChanged = this.mapSpaceId !== undefined &&
-          (this.mapSpaceId !== getSession()?.coupleId || this.mapOwner !== likeOwner)
-        if (mapOwnerChanged) {
-          this.mapSnapshot = null
-          this.mapStoryRevision++
-          this.mapSpaceId = undefined
-          this.mapOwner = ''
-        }
+        this.embeddedSelectedPlaceId = ''
         this.setData({
           collectionFeature: null, collectionCoverVersion: 0, emptyPlaceChoices: [], placeSearchOriginal: '',
           collectionReelFeature: null, collections: { tags: [], places: [] }, collectionTagTotal: 0, collectionPlaceTotal: 0, hasCollectionsSnapshot: false,
           collectionSection: 'tags', collectionTagQuery: '', collectionTagMatches: null,
           collectionPlaceQuery: '', collectionPlaceMatches: null,
           placeEntryRevision: this.data.placeEntryRevision + 1,
-          ...(mapOwnerChanged ? {
-            ...this.mapSelectionData(null), selectedMapChipId: '', mapOverview: true,
-            mapEmpty: true, places: [], cities: [], mapPlaceCount: 0, mapMemoryCount: 0,
-            mapCityCount: 0, unknownCityMomentCount: 0,
-          } : {}),
+          embeddedMapResetToken: this.data.embeddedMapResetToken + 1,
+          embeddedMapRestorePlaceId: '',
         })
       }
       this.invalidateRecap(!likeOwnerChanged)
@@ -1666,7 +1716,7 @@ Page({
       this.setData({
         ...controls,
         awaitingSearch: true, searchInputFocused: false, hasActiveFilters: false, filterTagLabel: '',
-        rows: [], timelineMonths: [], feedAlbumPhotos: [], albumWindow: null, feedLoaded: false, empty: true, hasMore: false, skip: 0, total: 0,
+        rows: [], timelineMonths: [], ...this.resetAlbumPhotos(), feedLoaded: false, empty: true, hasMore: false, skip: 0, total: 0,
         loading: false, loadingMore: false, loadError: '', loadMoreError: '',
         pendingSearchKeyword: '', resultSearchKeyword: '', searchResultCount: 0,
         onThisDay: [], onThisDayHasMore: false, onThisDayLoadingMore: false, onThisDayError: false, onThisDayRetrying: false,
@@ -1723,7 +1773,7 @@ Page({
       if (stale || likeOwnerChanged) this.invalidateSecondaryViews()
       if (likeOwnerChanged) {
         this.feedRevision++
-        this.setData({ rows: [], timelineMonths: [], feedAlbumPhotos: [], albumWindow: null,
+        this.setData({ rows: [], timelineMonths: [], ...this.resetAlbumPhotos(),
           feedLoaded: false, empty: true, loading: false, loadingMore: false, loadError: '', loadMoreError: '' })
       }
       if (this.data.viewMode === 'recap') {
@@ -1731,14 +1781,21 @@ Page({
         await this.refreshVisibleRecap(stale)
         return
       }
-      if (this.data.viewMode === 'map' && !this.mapLoaded) await this.loadMap()
+      if (this.data.viewMode === 'map') {
+        const wasActivated = this.data.embeddedMapActivated
+        this.beginEmbeddedMapLoad(false)
+        if (wasActivated && (mapRefreshNeeded || likeOwnerChanged)) {
+          this.embeddedMapActivitySeq++
+          this.setData({ embeddedMapRefreshToken: this.data.embeddedMapRefreshToken + 1 })
+        }
+      }
       if (this.data.viewMode === 'collections' && !this.collectionsLoaded &&
           (stale || likeOwnerChanged || !this.data.secondaryError)) await this.loadCollections()
       this.restoreScrollTop(() => visibility === this.visibilityRevision && scrollRevision === this.scrollRestoreRevision)
       return
     }
     if (stale || likeOwnerChanged) this.invalidateSecondaryViews()
-    const mapInvalidationRevision = this.mapInvalidationRevision
+    const mapInvalidationSeq = this.embeddedMapInvalidationSeq
     if (refreshFeed) {
       const revision = this.feedRevision
       const revalidate = this.timelineDirty !== 'full' && !this.data.loadError
@@ -1799,8 +1856,8 @@ Page({
         if (stillCurrent()) this.restoreScrollTop(stillCurrent)
       }
       // The user may have opened a secondary tab while the foreground timeline read was pending.
-      if ((this.data.viewMode as ViewMode) === 'map' && mapInvalidationRevision === this.mapInvalidationRevision &&
-          this.mapRead && (this.mapRead.sessionKey !== this.mapSessionKey() || peekMomentsListStale())) {
+      if ((this.data.viewMode as ViewMode) === 'map' && mapInvalidationSeq === this.embeddedMapInvalidationSeq &&
+          this.embeddedMapSessionKey && (this.embeddedMapSessionKey !== this.currentMapSessionKey() || peekMomentsListStale())) {
         await this.loadPage()
         return
       }
@@ -1871,10 +1928,11 @@ Page({
 
   invalidateSecondaryViews() {
     this.secondaryRevision++
-    this.mapInvalidationRevision++
-    this.mapRead = null
-    this.mapLoaded = false
+    this.embeddedMapInvalidationSeq++
     this.collectionsLoaded = false
+    if (this.data.embeddedMapActivated) {
+      this.setData({ embeddedMapInvalidateToken: this.data.embeddedMapInvalidateToken + 1 })
+    }
   },
 
   invalidateRecap(preserveCurrent: boolean) {
@@ -1882,11 +1940,9 @@ Page({
     if (!preserveCurrent) {
       this.onCloseMemoryReel()
       this.stopVinyl()
-      this.staleHeatmapKeys.clear()
-      this.heatmapCache.clear()
-      this.heatmapReads.clear()
-      this.heatmapFailures.clear()
-      this.setData({ yearHeatmap: null, heatmapErrorYear: 0, heatmapDay: null })
+      this.recapWarmDirection = -1
+      this.cancelYearImprintLoad(true)
+      this.invalidateYearHeatmap(false)
       this.recapOwnerRevision++
       this.recapAlbumReturn = null
       this.recapSearchReturn = null
@@ -1925,10 +1981,14 @@ Page({
   },
 
   onPageScroll(e: WechatMiniprogram.Page.IPageScrollOption) {
+    if (Math.abs(e.scrollTop - this.pageScrollTop) >= 1) {
+      this.timelineLayoutRevision++
+      this.timelineMeasureCache = null
+    }
     this.pageScrollTop = e.scrollTop
     this.scrollRestoreRevision++
     saveMomentsScrollTop(e.scrollTop)
-    if (this.albumScrollTimer !== undefined || !this.data.albumWindow || !this.data.photoAlbumMode ||
+    if (this.albumScrollTimer !== undefined || this.data.feedAlbumCount <= ALBUM_WINDOW_THRESHOLD || !this.data.albumWindow || !this.data.photoAlbumMode ||
         this.data.viewMode !== 'timeline') return
     this.albumScrollTimer = setTimeout(() => {
       this.albumScrollTimer = undefined
@@ -1972,9 +2032,8 @@ Page({
         this.recapSameDayRequests === requests && this.isCurrentRecapMonth(key)
       const years = this.refreshRecapYears()
       const recap = this.loadRecap(true)
-      const heatmap = this.loadYearHeatmap(this.data.recapYear)
       const sameDay = requests.get(key)
-      await Promise.all([years, recap, heatmap])
+      await Promise.all([years, recap])
       if (sameDay && ownsRecapPull()) await sameDay
       if (ownsRecapPull()) await requests.get(key)
     })()
@@ -2011,7 +2070,13 @@ Page({
         await this.recapPullWork
         return
       }
-      if (viewMode === 'map') await this.loadMap({ force: true })
+      if (viewMode === 'map') {
+        this.embeddedMapActivitySeq++
+        this.beginEmbeddedMapLoad(false)
+        const embedded = this.selectComponent?.('#embedded-map') as { loadMap?: (options?: { force?: boolean; independent?: boolean }) => Promise<void> } | null
+        if (embedded?.loadMap) await embedded.loadMap({ force: true })
+        else this.setData({ embeddedMapRefreshToken: this.data.embeddedMapRefreshToken + 1 })
+      }
       else if (viewMode === 'collections') await this.loadCollections()
       else {
         if (this.confirmedSpaceTotal?.version === undefined) this.confirmedSpaceTotal = null
@@ -2024,6 +2089,10 @@ Page({
   },
 
   async onReachBottom() {
+    if (this.data.viewMode === 'collections' && this.data.collectionSection === 'places' && this.data.collectionPlaceHasMore) {
+      this.appendMoreCollectionPlaces()
+      return
+    }
     if (this.data.loadMoreError) return
     await this.onRetryMore()
   },
@@ -2234,9 +2303,15 @@ Page({
     } else if (mode !== 'recap') {
       this.recapSearchReturn = null
     }
+    const embedded = mode === 'map'
+      ? (this.selectComponent?.('#embedded-map') as { data?: { selectedMapPlaceId?: string } } | null)
+      : null
+    const selectedMapPlaceId = embedded?.data?.selectedMapPlaceId ?? this.embeddedSelectedPlaceId
     const savedMap = mode === 'map' && leavingTimeline && this.mapReturn?.isCurrent() &&
-      this.mapReturn.placeId === this.data.selectedMapPlaceId ? this.mapReturn : null
-    const savedMapIndex = savedMap ? this.data.places.findIndex(place => place.id === savedMap.placeId) : -1
+      this.mapReturn.placeId === selectedMapPlaceId ? this.mapReturn : null
+    if (leavingTimeline && this.data.albumReturnedKey) this.clearAlbumReturnHighlight()
+    if (this.data.viewMode === 'recap' && mode !== 'recap') this.cancelYearImprintLoad(false)
+    if (this.data.viewMode === 'map' && mode !== 'map') this.cancelEmbeddedMapLoad(false)
     this.mapReturn = null
     const scrollRevision = ++this.scrollRestoreRevision
     const visibility = this.visibilityRevision
@@ -2247,10 +2322,9 @@ Page({
       ...(leavingTimeline ? this.retireTimelineControls() : {}),
       ...(mode === 'recap' || this.data.viewMode === 'recap'
         ? { ...this.retireRecapControls(), recapDayPanel: null, recapSavedMomentId: '' } : {}),
-      ...(mode === 'map' ? {
-        mapCoverAttempt: this.data.mapCoverAttempt + 1,
-        mapStoryRetryRevision: this.data.mapStoryRetryRevision + 1,
-        ...(savedMapIndex >= 0 ? { selectedMapChipId: `embedded-place-${savedMapIndex}` } : {}),
+      ...(mode === 'map' && savedMap ? {
+        embeddedMapRestorePlaceId: savedMap.placeId,
+        embeddedMapRestoreToken: this.data.embeddedMapRestoreToken + 1,
       } : {}),
       ...(savedOverview ? { collectionSection: savedOverview.kind === 'tag' ? 'tags' as const : 'places' as const } : {}),
       ...(mode === 'timeline' ? { searchKeyword: this.data.searchKeyword } : {}),
@@ -2270,9 +2344,11 @@ Page({
     const hasRecapReturn = mode === 'recap' && !!this.recapAlbumReturn
     const rendered = savedOverview
       ? new Promise<void>(resolve => this.setData(patch, resolve))
-      : this.setData(patch, savedMap && savedMapIndex >= 0 ? () => {
+      : this.setData(patch, savedMap ? () => {
+        const currentEmbedded = this.selectComponent?.('#embedded-map') as { data?: { selectedMapPlaceId?: string } } | null
+        const currentSelectedId = currentEmbedded?.data?.selectedMapPlaceId ?? this.embeddedSelectedPlaceId
         if (!this.pageVisible || visibility !== this.visibilityRevision || scrollRevision !== this.scrollRestoreRevision ||
-          this.data.viewMode !== 'map' || this.data.selectedMapPlaceId !== savedMap.placeId || !savedMap.isCurrent()) return
+          this.data.viewMode !== 'map' || currentSelectedId !== savedMap.placeId || !savedMap.isCurrent()) return
         consumeMomentsScrollTop()
         if (this.pageScrollTop !== savedMap.scrollTop) wx.pageScrollTo({ scrollTop: savedMap.scrollTop, duration: 0 })
       } : savedSearch || recapSearch || hasRecapReturn ? undefined : restoreViewScroll)
@@ -2283,7 +2359,7 @@ Page({
       if (choices) this.setData(choices)
     }
     if (mode === 'map') {
-      void this.loadMap({ independent: true })
+      this.beginEmbeddedMapLoad(false)
     } else if (mode === 'collections') {
       const loading = !this.collectionsLoaded || this.collectionsCache?.snapshot.timelineVersion !== undefined
         ? this.loadCollections(false, Boolean(savedOverview)) : undefined
@@ -2375,6 +2451,13 @@ Page({
       : this.data.collections.places.findIndex(item => item.rowKey === saved.key)
     const section = saved.kind === 'tag' ? 'tags' : 'places'
     if (this.data.collectionSection !== section) return
+    if (saved.kind === 'place' && index >= 0 && !this.data.collectionPlaceQuery &&
+        this.data.collections.places.length > this.collectionPlaceLimit && index >= this.collectionPlaceLimit) {
+      this.collectionPlaceLimit = Math.min(this.data.collections.places.length, index + COLLECTION_PLACE_WINDOW_SIZE)
+      const windowPatch = this.collectionPlaceWindowPatch(this.data.collections.places, this.data.collectionPlaceQuery)
+      await new Promise<void>(resolve => this.setData(windowPatch, resolve))
+      if (!isCurrent()) return
+    }
     const card = top !== undefined && index >= 0 ? await this.measureCollectionCard(`collection-${saved.kind}-${index}`) : undefined
     if (!isCurrent()) return
     const current = card?.scrollTop ?? this.pageScrollTop
@@ -2826,6 +2909,10 @@ Page({
     this.setAlbumHeaderData({ photoAlbumMode: true, ...(this.data.albumWindow ? { rows: [], timelineMonths: [] } : {}) })
   },
 
+  onClearTimelineMedia(e: WechatMiniprogram.BaseEvent) {
+    if (this.isCurrentTimelineFilterAction(e) && this.data.mediaFilter) return this.toggleTimelineMedia('')
+  },
+
   onPickTimelineMedia(e: WechatMiniprogram.BaseEvent) {
     if (!this.isCurrentTimelineFilterAction(e)) return
     const { media } = e.currentTarget.dataset
@@ -2875,7 +2962,7 @@ Page({
 
   onPickTimelineAuthor(e: WechatMiniprogram.BaseEvent) {
     if (!this.isCurrentTimelineFilterAction(e)) return
-    const { author } = e.currentTarget.dataset
+    const author = e.currentTarget.dataset.clear ? this.data.authorFilter : e.currentTarget.dataset.author
     if (author !== 'me' && author !== 'partner') return
     if (this.isDraftControl(e)) return this.stageTimelineFilters(e, { authorFilter: this.data.filterDraft?.authorFilter === author ? '' : author })
     lightHaptic()
@@ -3075,13 +3162,51 @@ Page({
     this.updateCollectionPlaceQuery('', placeEntryRevision)
   },
 
+  collectionPlaceWindowPatch(places: CollectionPlaceVO[], query: string, limit?: number) {
+    const windowLimit = limit ?? this.collectionPlaceLimit
+    const filtered = matchCollectionPlaces(places, query)
+    const list = filtered ?? places
+    const shouldWindow = Boolean(filtered) || places.length > windowLimit
+    const windowed = shouldWindow ? list.slice(0, windowLimit) : null
+    return {
+      collectionPlaceMatches: windowed,
+      collectionPlaceHasMore: list.length > windowLimit,
+    }
+  },
+
+  appendMoreCollectionPlaces() {
+    const { collections, collectionPlaceQuery, collectionPlaceMatches } = this.data
+    const list = matchCollectionPlaces(collections.places, collectionPlaceQuery) ?? collections.places
+    const currentLength = collectionPlaceMatches ? collectionPlaceMatches.length : collections.places.length
+    const nextLimit = Math.min(list.length, Math.max(this.collectionPlaceLimit, currentLength) + COLLECTION_PLACE_WINDOW_SIZE)
+    if (nextLimit <= currentLength) return
+    this.collectionPlaceLimit = nextLimit
+    const patch: WechatMiniprogram.IAnyObject = { collectionPlaceHasMore: list.length > nextLimit }
+    if (collectionPlaceMatches) {
+      list.slice(currentLength, nextLimit).forEach((item, offset) => {
+        patch[`collectionPlaceMatches[${currentLength + offset}]`] = item
+      })
+    } else {
+      patch.collectionPlaceMatches = list.slice(0, nextLimit)
+    }
+    this.setData(patch)
+  },
+
+  onShowMoreCollectionPlaces(e: WechatMiniprogram.BaseEvent) {
+    const { placeEntryRevision, placeQueryRevision } = e.currentTarget.dataset
+    if (!this.canOpenCollectionEntry(placeEntryRevision) ||
+        (placeQueryRevision !== undefined && placeQueryRevision !== (this.data.collectionPlaceQueryRevision ?? 0))) return
+    this.appendMoreCollectionPlaces()
+  },
+
   updateCollectionPlaceQuery(query: string, revision: unknown) {
     const { collections, collectionSection, collectionPlaceQuery, collectionPlaceQueryRevision } = this.data
     if (revision === undefined || collectionSection === 'tags' || query === collectionPlaceQuery ||
         !this.canOpenCollectionEntry(revision)) return
+    this.collectionPlaceLimit = COLLECTION_PLACE_WINDOW_SIZE
     this.setData({
       collectionPlaceQuery: query,
-      collectionPlaceMatches: matchCollectionPlaces(collections.places, query),
+      ...this.collectionPlaceWindowPatch(collections.places, query, COLLECTION_PLACE_WINDOW_SIZE),
       collectionPlaceQueryRevision: (collectionPlaceQueryRevision ?? 0) + 1,
     })
   },
@@ -3184,7 +3309,7 @@ Page({
   },
 
   showCollectionPlaceNeighbors(key: string) {
-    const places = this.data.collectionPlaceMatches ?? this.data.collections.places
+    const places = matchCollectionPlaces(this.data.collections.places, this.data.collectionPlaceQuery) ?? this.data.collections.places
     const index = places.findIndex(place => place.rowKey === key)
     const previous = index > 0 ? places[index - 1] : undefined
     const next = index >= 0 ? places[index + 1] : undefined
@@ -3201,7 +3326,7 @@ Page({
     if (!this.isCurrentTimelineFilterAction(e) || this.checkingSession || loading ||
         saved?.kind !== 'place' || saved.owner !== this.currentLikeOwner() ||
         collectionPlaceBrowse?.key !== key || (placeOffset !== -1 && placeOffset !== 1)) return
-    const places = this.data.collectionPlaceMatches ?? this.data.collections.places
+    const places = matchCollectionPlaces(this.data.collections.places, this.data.collectionPlaceQuery) ?? this.data.collections.places
     const index = places.findIndex(place => place.rowKey === key)
     const target = index >= 0 ? places[index + placeOffset] : undefined
     if (!target) return
@@ -3676,14 +3801,6 @@ Page({
     })
   },
 
-  onJumpToRecapPreview(e: WechatMiniprogram.BaseEvent) {
-    const { monthKey, revision } = e.currentTarget.dataset
-    if (!this.isCurrentRecapControl(monthKey, revision) ||
-        (this.data.recapStats?.sameDay.length ?? 0) < 3 || !this.data.recapMemories.length) return
-    this.scrollRestoreRevision++
-    this.scrollBelowNav('#recap-month-preview')
-  },
-
   onReturnToRecapMonthPicker(e: WechatMiniprogram.BaseEvent) {
     const { monthKey, revision } = e.currentTarget.dataset
     if (!this.isCurrentRecapControl(monthKey, revision) ||
@@ -3802,11 +3919,10 @@ Page({
     if (!isCurrent()) return false
     if (position && !this.data.loadError) {
       while (scrollRestoreRevision === this.scrollRestoreRevision && !this.data.albumViewer && !this.detailNavigation) {
-        const index = this.data.feedAlbumPhotos.findIndex(photo => photo.key === position.photoKey &&
-          !this.data.deletedMoments[photo.id])
-        if (index >= 0) {
+        const index = this.albumIndex.get(position.photoKey) ?? -1
+        if (index >= 0 && !this.data.deletedMoments[this.feedAlbumPhotos[index].id]) {
           // A pending change can hide a photo temporarily without invalidating its saved position.
-          if (this.data.pendingPlaceScenes[this.data.feedAlbumPhotos[index].id]) break
+          if (this.data.pendingPlaceScenes[this.feedAlbumPhotos[index].id]) break
           if (position.skip === Infinity) this.scrollBelowNav('#feed-photo-album')
           await this.showAlbumPhoto(index)
           return true
@@ -3829,7 +3945,7 @@ Page({
         if (this.data.loadMoreError || this.data.skip <= skip) break
       }
     }
-    if (this.data.feedAlbumPhotos.length && !this.data.albumViewer && scrollRestoreRevision === this.scrollRestoreRevision) {
+    if (this.feedAlbumPhotos.length && !this.data.albumViewer && scrollRestoreRevision === this.scrollRestoreRevision) {
       this.scrollBelowNav('#feed-photo-album')
     }
     return true
@@ -3858,10 +3974,155 @@ Page({
   },
 
   onOpenFullFootprint(e: WechatMiniprogram.BaseEvent) {
-    const { placeId, placeEntryRevision } = e.currentTarget.dataset
+    const { placeEntryRevision } = e.currentTarget.dataset
     if (!this.isCurrentPlaceEntry('map', placeEntryRevision) || this.recapMapNavigation || this.likeOwner !== this.currentLikeOwner()) return
-    if (placeId && (placeId !== this.data.selectedMapPlaceId || this.mapOwner !== this.currentLikeOwner())) return
+    this.navigateToFootprint('')
+  },
+
+  clearEmbeddedMapTimers() {
+    if (this.embeddedMapTimer !== undefined) {
+      clearTimeout(this.embeddedMapTimer)
+      this.embeddedMapTimer = undefined
+    }
+    if (this.embeddedMapLazyListener) {
+      wx.offLazyLoadError?.(this.embeddedMapLazyListener)
+      this.embeddedMapLazyListener = undefined
+    }
+  },
+
+  cancelEmbeddedMapLoad(resetIdle = false) {
+    this.clearEmbeddedMapTimers()
+    if ((resetIdle && this.data.embeddedMapState !== 'idle') ||
+        (!resetIdle && this.data.embeddedMapState === 'loading')) {
+      this.setData({ embeddedMapState: 'idle' })
+    }
+  },
+
+  beginEmbeddedMapLoad(checkIfReady = false) {
+    if (!this.pageVisible || this.unloaded || this.data.bootState !== 'ready' ||
+        this.data.viewMode !== 'map') return
+    if (this.data.embeddedMapState === 'ready') {
+      if (checkIfReady) {
+        this.embeddedMapActivitySeq++
+        this.setData({ embeddedMapCheckToken: this.data.embeddedMapCheckToken + 1 })
+      }
+      return
+    }
+    if (this.data.embeddedMapState === 'failed' && checkIfReady) return
+    this.clearEmbeddedMapTimers()
+    const attempt = ++this.embeddedMapAttemptSeq
+    const owner = this.currentLikeOwner()
+    this.embeddedMapActivitySeq++
+    this.setData({
+      embeddedMapActivated: true,
+      embeddedMapState: 'loading',
+      embeddedMapAttempt: attempt,
+    })
+    const isCurrent = () => !this.unloaded && this.pageVisible && this.data.bootState === 'ready' &&
+      this.data.viewMode === 'map' && this.currentLikeOwner() === owner &&
+      this.data.embeddedMapAttempt === attempt && this.data.embeddedMapState === 'loading'
+    if (typeof wx.onLazyLoadError === 'function') {
+      const listener: WechatMiniprogram.OnLazyLoadErrorCallback = event => {
+        if (!isMapSubpackageError(event)) return
+        if (this.embeddedMapLazyListener === listener) this.clearEmbeddedMapTimers()
+        if (isCurrent()) this.setData({ embeddedMapState: 'failed' })
+      }
+      this.embeddedMapLazyListener = listener
+      wx.onLazyLoadError(listener)
+    }
+    const timer = setTimeout(() => {
+      if (this.embeddedMapTimer !== timer) return
+      this.embeddedMapTimer = undefined
+      if (isCurrent()) {
+        this.clearEmbeddedMapTimers()
+        this.setData({ embeddedMapState: 'failed' })
+      }
+    }, EMBEDDED_MAP_LOAD_TIMEOUT_MS)
+    this.embeddedMapTimer = timer
+    const handle = timer as ReturnType<typeof setTimeout> & { unref?: () => void }
+    handle.unref?.()
+  },
+
+  onEmbeddedMapReady(e: WechatMiniprogram.CustomEvent<{ attempt?: number }>) {
+    const attempt = Number(e?.detail?.attempt)
+    if (this.unloaded || attempt !== this.data.embeddedMapAttempt) return
+    this.clearEmbeddedMapTimers()
+    if (this.data.embeddedMapState !== 'ready') this.setData({ embeddedMapState: 'ready' })
+  },
+
+  onRetryEmbeddedMapMount() {
+    if (!this.pageVisible || this.unloaded || this.data.bootState !== 'ready' ||
+        this.data.viewMode !== 'map') return
+    this.setData({
+      embeddedMapState: 'idle',
+      embeddedMapRefreshToken: this.data.embeddedMapRefreshToken + 1,
+    })
+    this.beginEmbeddedMapLoad()
+  },
+
+  currentMapSessionKey() {
+    const session = getSession()
+    return JSON.stringify([session?.status, session?.coupleId, session?.openid, session?.role])
+  },
+
+  onEmbeddedMapRead() {
+    if (this.unloaded) return
+    this.embeddedMapActivitySeq++
+    this.embeddedMapSessionKey = this.currentMapSessionKey()
+  },
+
+  onEmbeddedMapPlaceSelect(e: WechatMiniprogram.CustomEvent<{ placeId?: string }>) {
+    if (this.unloaded) return
+    this.embeddedSelectedPlaceId = String(e?.detail?.placeId || '')
+  },
+
+  onEmbeddedMapOpenFootprint(e: WechatMiniprogram.CustomEvent<{ placeId?: string }>) {
+    if (!this.pageVisible || this.unloaded || this.data.bootState !== 'ready' ||
+        this.data.viewMode !== 'map' || this.recapMapNavigation || this.likeOwner !== this.currentLikeOwner()) return
+    const placeId = String(e?.detail?.placeId || '')
     this.navigateToFootprint(placeId ? `?place=${encodeURIComponent(placeId)}` : '')
+  },
+
+  onEmbeddedMapOpenPlace(e: WechatMiniprogram.CustomEvent<{ place?: MapPlace; label?: string }>) {
+    const place = e?.detail?.place
+    if (!place || !this.pageVisible || this.unloaded || this.data.bootState !== 'ready' ||
+        this.data.viewMode !== 'map' || this.likeOwner !== this.currentLikeOwner()) return
+    const session = getSession()
+    if (session?.status === 'ready' && session.coupleId) {
+      const captured = captureCoupleWriteSession()
+      this.mapReturn = { placeId: place.id, scrollTop: this.pageScrollTop, isCurrent: () => Boolean(captured.getCurrent()) }
+    }
+    this.embeddedSelectedPlaceId = place.id
+    this.openPlaceTimeline({ locationKey: place.id, label: e?.detail?.label || place.name })
+  },
+
+  onEmbeddedMapOpenStory(e: WechatMiniprogram.CustomEvent<{ id?: string; locationKey?: string }>) {
+    const id = String(e?.detail?.id || '')
+    const locationKey = String(e?.detail?.locationKey || '')
+    if (!id || !this.pageVisible || this.unloaded || this.data.bootState !== 'ready' ||
+        this.data.viewMode !== 'map' || this.likeOwner !== this.currentLikeOwner()) return
+    this.openMomentDetail(id, { locationKey })
+  },
+
+  onEmbeddedMapRecordVisit(e: WechatMiniprogram.CustomEvent<{ place?: MapPlace }>) {
+    const place = e?.detail?.place
+    if (!place || !this.pageVisible || this.unloaded || this.data.bootState !== 'ready' ||
+        this.data.viewMode !== 'map' || this.composeNavigation || this.likeOwner !== this.currentLikeOwner()) return
+    const session = captureCoupleWriteSession()
+    const isCurrent = () => !this.unloaded && !!session.getCurrent() && this.data.viewMode === 'map' &&
+      this.embeddedSelectedPlaceId === place.id
+    const handoff = prepareFootprintVisit({
+      location: { name: place.name, address: place.address, latitude: place.latitude, longitude: place.longitude },
+      month: '',
+      isCurrent,
+      onSaved: (_date, location) => {
+        if (!isCurrent()) return
+        const samePlace = location && `${location.latitude.toFixed(4)},${location.longitude.toFixed(4)}` === place.id
+        this.mapVisitSaved = { isCurrent, changedPlace: !samePlace }
+      },
+    })
+    this.cancelComposeHandoff = handoff.cancel
+    this.openCompose(`/pages/compose/compose?footprintVisit=${handoff.token}`, handoff.cancel)
   },
 
   onReturnToFullFootprint(e: WechatMiniprogram.BaseEvent) {
@@ -3967,85 +4228,84 @@ Page({
     return this.refresh()
   },
 
-  clearHeatmapWriteTimer() {
-    if (this.heatmapWriteTimer !== undefined) clearTimeout(this.heatmapWriteTimer)
-    this.heatmapWriteTimer = undefined
+  clearYearImprintTimers() {
+    if (this.yearImprintTimer !== undefined) {
+      clearTimeout(this.yearImprintTimer)
+      this.yearImprintTimer = undefined
+    }
+    if (this.yearImprintLazyListener) {
+      wx.offLazyLoadError?.(this.yearImprintLazyListener)
+      this.yearImprintLazyListener = undefined
+    }
+  },
+
+  cancelYearImprintLoad(resetIdle = false) {
+    this.clearYearImprintTimers()
+    if ((resetIdle && this.data.yearImprintState !== 'idle') ||
+        (!resetIdle && this.data.yearImprintState === 'loading')) {
+      this.setData({ yearImprintState: 'idle' })
+    }
+  },
+
+  beginYearImprintLoad(checkIfReady = false) {
+    if (!this.pageVisible || this.unloaded || this.data.bootState !== 'ready' ||
+        this.data.viewMode !== 'recap' || !this.data.recapYear) return
+    if (this.data.yearImprintState === 'ready') {
+      if (checkIfReady) this.setData({ yearImprintCheckToken: this.data.yearImprintCheckToken + 1 })
+      return
+    }
+    this.clearYearImprintTimers()
+    const attempt = ++this.yearImprintAttemptSeq
+    const owner = this.currentLikeOwner()
+    this.setData({ yearImprintState: 'loading', yearImprintAttempt: attempt })
+    const isCurrent = () => !this.unloaded && this.pageVisible && this.data.bootState === 'ready' &&
+      this.data.viewMode === 'recap' && this.currentLikeOwner() === owner &&
+      this.data.yearImprintAttempt === attempt && this.data.yearImprintState === 'loading'
+    if (typeof wx.onLazyLoadError === 'function') {
+      const listener: WechatMiniprogram.OnLazyLoadErrorCallback = event => {
+        if (!isZineSubpackageError(event)) return
+        if (this.yearImprintLazyListener === listener) this.clearYearImprintTimers()
+        if (isCurrent()) this.setData({ yearImprintState: 'failed' })
+      }
+      this.yearImprintLazyListener = listener
+      wx.onLazyLoadError(listener)
+    }
+    const timer = setTimeout(() => {
+      if (this.yearImprintTimer !== timer) return
+      this.yearImprintTimer = undefined
+      if (isCurrent()) {
+        this.clearYearImprintTimers()
+        this.setData({ yearImprintState: 'failed' })
+      }
+    }, YEAR_IMPRINT_LOAD_TIMEOUT_MS)
+    this.yearImprintTimer = timer
+    const handle = timer as ReturnType<typeof setTimeout> & { unref?: () => void }
+    handle.unref?.()
+  },
+
+  onYearImprintReady(e: WechatMiniprogram.CustomEvent<{ attempt?: number }>) {
+    const attempt = Number(e?.detail?.attempt)
+    if (this.unloaded || attempt !== this.data.yearImprintAttempt) return
+    this.clearYearImprintTimers()
+    if (this.data.yearImprintState !== 'ready') this.setData({ yearImprintState: 'ready' })
+  },
+
+  onRetryYearImprintMount() {
+    if (!this.pageVisible || this.unloaded || this.data.bootState !== 'ready' ||
+        this.data.viewMode !== 'recap' || !this.data.recapYear) return
+    this.setData({
+      yearImprintState: 'idle',
+      yearImprintRefreshToken: this.data.yearImprintRefreshToken + 1,
+    })
+    this.beginYearImprintLoad()
   },
 
   invalidateYearHeatmap(forceCurrent = false) {
-    for (const keys of [this.heatmapCache.keys(), this.heatmapReads.keys(), this.heatmapFailures.keys()]) {
-      for (const key of keys) this.staleHeatmapKeys.add(key)
-    }
-    const owner = this.currentLikeOwner()
-    if (forceCurrent && owner) this.staleHeatmapKeys.add(JSON.stringify([owner, this.data.recapYear]))
-    this.heatmapCache.clear()
-    this.heatmapReads.clear()
-    this.heatmapFailures.clear()
-    if (this.data.yearHeatmap || this.data.heatmapErrorYear || this.data.heatmapDay) {
-      this.setData({ yearHeatmap: null, heatmapErrorYear: 0, heatmapDay: null })
-    }
-  },
-
-  async loadYearHeatmap(year: number, retry = false) {
-    if (typeof getYearHeatmap !== 'function' || !year || !this.pageVisible || this.data.viewMode !== 'recap') return
-    const owner = this.currentLikeOwner()
-    if (!owner || owner !== this.likeOwner || this.data.recapYear !== year) return
-    const writeRevision = getHomeWriteRevision()
-    this.clearHeatmapWriteTimer()
-    if (writeRevision === undefined) {
-      this.heatmapWriteTimer = setTimeout(() => {
-        this.heatmapWriteTimer = undefined
-        if (owner === this.currentLikeOwner()) void this.loadYearHeatmap(year, retry)
-      }, 250)
-      return
-    }
-    if (this.heatmapWriteRevision !== null && this.heatmapWriteRevision !== writeRevision) this.invalidateYearHeatmap(true)
-    this.heatmapWriteRevision = writeRevision
-    const key = JSON.stringify([owner, year])
-    const isCurrent = () => this.pageVisible && !this.unloaded && this.data.viewMode === 'recap' &&
-      this.data.recapYear === year && owner === this.currentLikeOwner()
-    const canApply = () => {
-      if (this.heatmapReads.get(key) !== read || this.unloaded || owner !== this.currentLikeOwner()) return false
-      if (getHomeWriteRevision() === writeRevision) return true
-      this.staleHeatmapKeys.add(key)
-      this.heatmapReads.delete(key)
-      if (isCurrent()) void this.loadYearHeatmap(year, retry)
-      return false
-    }
-    const show = (result: YearHeatmap) => {
-      if (!isCurrent() || this.data.yearHeatmap?.year === year) return
-      const { totalMoments, activeDays, longestStreak } = result
-      this.setData({ yearHeatmap: { year, totalMoments, activeDays, longestStreak, months: heatmapMonths(result) }, heatmapErrorYear: 0 })
-    }
-    const cached = this.heatmapCache.get(key)
-    if (cached) { show(cached); return }
-    if (this.heatmapFailures.has(key) && !retry) {
-      if (isCurrent() && this.data.heatmapErrorYear !== year) this.setData({ heatmapErrorYear: year })
-      return
-    }
-    if (retry) {
-      this.heatmapFailures.delete(key)
-      this.setData({ heatmapErrorYear: 0 })
-    }
-    let read = this.heatmapReads.get(key)
-    if (!read) {
-      const fresh = retry || this.staleHeatmapKeys.has(key)
-      read = Promise.resolve().then(() => fresh ? getYearHeatmap(year, { fresh: true }) : getYearHeatmap(year))
-      this.heatmapReads.set(key, read)
-    }
-    try {
-      const result = await read
-      if (result.year !== year || !Array.isArray(result.days)) throw new Error('年度印记暂不可用')
-      if (!canApply()) return
-      this.heatmapCache.set(key, result)
-      this.staleHeatmapKeys.delete(key)
-      show(result)
-    } catch {
-      if (!canApply()) return
-      this.heatmapFailures.add(key)
-      if (isCurrent()) this.setData({ heatmapErrorYear: year })
-    } finally {
-      if (this.heatmapReads.get(key) === read) this.heatmapReads.delete(key)
+    if (!forceCurrent && !this.data.yearImprintAttempt && this.data.yearImprintState === 'idle') return
+    if (forceCurrent) {
+      this.setData({ yearImprintRefreshToken: this.data.yearImprintRefreshToken + 1 })
+    } else {
+      this.setData({ yearImprintInvalidateToken: this.data.yearImprintInvalidateToken + 1 })
     }
   },
 
@@ -4083,61 +4343,63 @@ Page({
     }
   },
 
-  onRetryYearHeatmap() {
-    void this.loadYearHeatmap(this.data.recapYear, true)
+  onYearImprintPickYear(e: WechatMiniprogram.CustomEvent<{ value?: number; revision?: number }>) {
+    this.onPickRecapYear({
+      detail: { value: e.detail?.value ?? 0 },
+      currentTarget: { dataset: { revision: e.detail?.revision } },
+    } as unknown as WechatMiniprogram.PickerChange)
   },
 
-  onPickHeatmapDay(e: WechatMiniprogram.BaseEvent) {
-    const { yearHeatmap, recapYear, viewMode, heatmapDay } = this.data
-    const { date, month } = e.currentTarget.dataset
-    if (!this.pageVisible || viewMode !== 'recap' || yearHeatmap?.year !== recapYear) return
-    const day = yearHeatmap.months[Number(month) - 1]?.cells.find(cell => cell.date === date)
-    if (!day?.date || !(day.count || day.anniversaryTitle)) return
-    lightHaptic()
-    if (day.anniversaryTitle && date > todayKey()) {
-      if (this.likeOwner !== this.currentLikeOwner() || this.anniversaryOpening) return
-      this.setData({ heatmapDay: { ...day, year: recapYear } })
-      return this.openHeatmapAnniversary(day)
+  onYearImprintOpenZine(e: WechatMiniprogram.CustomEvent<{ year?: number }>) {
+    this.onOpenZine({
+      currentTarget: { dataset: { year: e.detail?.year ?? this.data.recapYear } },
+    } as unknown as WechatMiniprogram.BaseEvent)
+  },
+
+  onYearImprintOpenDate(e: WechatMiniprogram.CustomEvent<{ date?: string }>) {
+    const date = String(e.detail?.date || '')
+    const { bootState, viewMode } = this.data
+    if (!date || !this.pageVisible || bootState !== 'ready' || viewMode !== 'recap' ||
+        this.likeOwner !== this.currentLikeOwner()) return
+    this.onOpenRecap(undefined, { date })
+  },
+
+  onYearImprintOpenCompose(e: WechatMiniprogram.CustomEvent<{ date?: string }>) {
+    const date = String(e.detail?.date || '')
+    const { bootState, viewMode, recapYear } = this.data
+    if (!date || !this.pageVisible || bootState !== 'ready' || viewMode !== 'recap' ||
+        this.likeOwner !== this.currentLikeOwner()) return
+    this.openRecapDateCompose(date, () => this.data.viewMode === 'recap' && this.data.recapYear === recapYear, () => () => {})
+  },
+
+  canUseRawMomentsForMonthReel(owner: string, recapVersion?: number): boolean {
+    if (!owner || this.rawMomentsOwner !== owner || !this.data.feedLoaded || this.data.loadError ||
+        this.data.hasMore || this.continuationNeedsRefresh) return false
+    if (this.timelineVersion === undefined || recapVersion === undefined || this.timelineVersion !== recapVersion) return false
+    const filters = this.feedFilters()
+    if (Object.values(filters).some(Boolean)) return false
+    return this.loadedQueryKey === JSON.stringify(filters) &&
+      !this.data.hasActiveFilters && !this.data.filterTag && !this.data.searchActive
+  },
+
+  async resolveReelSlideUrls(drafts: (ReelSlide | undefined)[], isCurrent: () => boolean): Promise<ReelSlide[] | null> {
+    const unique = new Map<string, ReelSlide>()
+    for (const slide of drafts) {
+      if (slide && !unique.has(slide.id) && !this.data.deletedMoments[slide.id]) unique.set(slide.id, slide)
     }
-    this.setData({ heatmapDay: heatmapDay?.date === date ? null : { ...day, year: recapYear } })
-  },
-
-  onOpenHeatmapDay(e: WechatMiniprogram.BaseEvent) {
-    const { date } = e.currentTarget.dataset
-    const { viewMode, recapYear, heatmapDay } = this.data
-    if (!this.pageVisible || viewMode !== 'recap' || !heatmapDay || heatmapDay.date !== date ||
-        heatmapDay.year !== recapYear || this.likeOwner !== this.currentLikeOwner()) return
-    lightHaptic()
-    if (heatmapDay.count) return this.onOpenRecap(undefined, { date })
-    if (date > todayKey()) {
-      return this.openHeatmapAnniversary(heatmapDay)
-    }
-    this.openRecapDateCompose(date, () => this.data.viewMode === 'recap' &&
-      this.data.recapYear === recapYear && this.data.heatmapDay?.date === date, () => () => {})
-  },
-
-  async openHeatmapAnniversary(cell: HeatmapCell) {
-    const scope = getAnniversaryScope()
-    const day = todayKey()
-    const visibility = this.visibilityRevision
-    const coupleId = getSession()?.coupleId
-    if (!scope || !coupleId || this.anniversaryOpening) return
-    const request = this.anniversaryOpening = Symbol()
-    const release = () => { if (this.anniversaryOpening === request) this.anniversaryOpening = undefined }
-    const occurrenceDate = cell.date
-    let url = '/subpages/anniversaries/anniversaries'
-    try {
-      // Heatmap rows carry titles only. The list uses the same stable date/id ordering.
-      const records = await callOurs<Anniversary[]>('listAnniversaries', { coupleId })
-      const days = (Date.parse(occurrenceDate) - Date.parse(day)) / 86400000
-      const id = records.find(row => row.title === cell.anniversaryTitle && row.daysLeft === days)?.id
-      if (id) url += '?focus=' + encodeURIComponent(JSON.stringify({ id, scope, day, occurrenceDate }))
-    } catch { /* The list can still load independently. */ }
-    if (!this.pageVisible || this.anniversaryOpening !== request || this.visibilityRevision !== visibility ||
-        this.data.viewMode !== 'recap' || this.data.heatmapDay?.date !== occurrenceDate ||
-        this.data.heatmapDay.anniversaryTitle !== cell.anniversaryTitle || this.data.recapYear !== this.data.heatmapDay.year ||
-        scope !== getAnniversaryScope() || day !== todayKey()) return release()
-    wx.navigateTo({ url, complete: release })
+    const slides = [...unique.values()].sort((a, b) => b.dateLabel.localeCompare(a.dateLabel))
+    const cloudFiles = (paths: string[]) => [...new Set(paths.filter(url => url.startsWith('cloud://')))]
+    const imageIds = cloudFiles(slides.map(slide => slide.src))
+    const voiceIds = cloudFiles(slides.map(slide => slide.voiceUrl))
+    const [imageUrls, voiceUrls] = await Promise.all([
+      imageIds.length ? resolveCloudUrls(imageIds) : {},
+      voiceIds.length ? resolveCloudUrls(voiceIds).catch((): Record<string, string> => ({})) : {},
+    ])
+    if (!isCurrent()) return null
+    const resolved = (url: string, urls: Record<string, string>) => url.startsWith('cloud://') ? urls[url] || '' : url
+    return slides
+      .map(slide => ({ ...slide, src: resolved(slide.src, imageUrls), voiceUrl: resolved(slide.voiceUrl, voiceUrls) }))
+      .filter(slide => slide.src && !this.data.deletedMoments[slide.id])
   },
 
   async onOpenMemoryReel(e: WechatMiniprogram.BaseEvent) {
@@ -4153,45 +4415,67 @@ Page({
       this.data.viewMode === viewMode && (viewMode === 'recap' ? this.isCurrentRecapControl(monthKey, revision) :
         this.data.collectionReelFeature === feature && revision === this.data.placeEntryRevision)
     lightHaptic()
-    this.setData({ reelLoading: true })
+    this.setData({ reelLoading: true, reelLoadMoreFailed: false, reelRestart: false })
     try {
-      let drafts: (ReelSlide | undefined)[]
+      let drafts: (ReelSlide | undefined)[] = []
       let title: string
+      let nextCursorState: RecapReelCursor | null = null
+      let hasMore = false
+      let volumeLabel = ''
       if (viewMode === 'recap') {
         title = recapYear + ' 年 ' + recapMonth + ' 月'
-        const loaded = this.rawMomentsOwner === owner ? this.rawMoments.filter(item =>
-          momentDateOf(item).startsWith(monthKey + '-')) : []
-        const locked = new Set(loaded.filter(item => item.capsuleLocked).map(item => item.id))
-        drafts = [...this.data.recapMemories.filter(memory => !locked.has(memory.id)).map(memory => memory.reelSlide), ...loaded.map(reelSlide)]
+        const monthPrefix = `${monthKey}-`
+        const recapVersion = this.recapCache[monthKey]?.previewVersion ??
+          (this.data.recapTimelineVersion >= 0 ? this.data.recapTimelineVersion : undefined)
+        if (this.canUseRawMomentsForMonthReel(owner, recapVersion)) {
+          const loaded = this.rawMoments.filter(item =>
+            !item.capsuleLocked && momentDateOf(item).startsWith(monthPrefix))
+          drafts = loaded.map(reelSlide)
+        } else {
+          const filters: MomentFilters = { year: recapYear, month: recapMonth, mediaFilter: 'image' }
+          const page = await listMomentsPage({
+            ...filters, reelProjection: true, limit: RECAP_REEL_PAGE_SIZE, cursor: null,
+          })
+          if (!isCurrent()) return
+          if (page.timelineChanged) throw new Error('本月回忆有更新')
+          drafts = page.items.filter(item => !item.capsuleLocked && momentDateOf(item).startsWith(monthPrefix)).map(reelSlide)
+          hasMore = Boolean(page.hasMore && page.nextCursor)
+          if (hasMore) {
+            volumeLabel = '第 1 卷'
+            nextCursorState = {
+              mode: 'recap',
+              title,
+              filters,
+              nextCursor: page.nextCursor,
+              skip: page.scannedCount ?? page.items.length,
+              timelineVersion: page.timelineVersion,
+              expectedDate: page.cachedDate,
+              knownTotal: page.total,
+              volume: 2,
+            }
+          }
+        }
       } else {
         if (!feature) return
         title = feature.title
         const filters: MomentFilters = feature.kind === 'tag' ? { tag: feature.key as MomentTag } :
           feature.key ? { locationKey: feature.key } : { locationName: feature.sourceName }
-        const page = await listMomentsPage({ ...filters, mediaFilter: 'image', limit: 20, cursor: null })
+        const page = await listMomentsPage({ ...filters, mediaFilter: 'image', reelProjection: true, limit: 20, cursor: null })
         if (!isCurrent()) return
         if (page.timelineChanged) throw new Error('合辑有更新')
         drafts = page.items.map(reelSlide)
       }
-      const unique = new Map<string, ReelSlide>()
-      for (const slide of drafts) {
-        if (slide && !unique.has(slide.id) && !this.data.deletedMoments[slide.id]) unique.set(slide.id, slide)
-      }
-      const slides = [...unique.values()].sort((a, b) => b.dateLabel.localeCompare(a.dateLabel))
-      const cloudFiles = (paths: string[]) => [...new Set(paths.filter(url => url.startsWith('cloud://')))]
-      const imageIds = cloudFiles(slides.map(slide => slide.src))
-      const voiceIds = cloudFiles(slides.map(slide => slide.voiceUrl))
-      const [imageUrls, voiceUrls] = await Promise.all([
-        imageIds.length ? resolveCloudUrls(imageIds) : {},
-        voiceIds.length ? resolveCloudUrls(voiceIds).catch((): Record<string, string> => ({})) : {},
-      ])
-      if (!isCurrent()) return
-      const resolved = (url: string, urls: Record<string, string>) => url.startsWith('cloud://') ? urls[url] || '' : url
-      const ready = slides.map(slide => ({ ...slide, src: resolved(slide.src, imageUrls), voiceUrl: resolved(slide.voiceUrl, voiceUrls) }))
-        .filter(slide => slide.src && !this.data.deletedMoments[slide.id])
+      const ready = await this.resolveReelSlideUrls(drafts, isCurrent)
+      if (!ready) return
       if (!ready.length) throw new Error('这一章的影像暂不可用')
       this.reelBookmark = null
-      this.setData({ reelResumeLabel: '', memoryReel: { title, slides: ready, index: 0, pace: 'slow', ambient: 'off', paused: false }, sheetAttempt: openCuratedSheet(this, () => this.onCloseMemoryReel()) })
+      this.reelCursorState = nextCursorState
+      this.setData({
+        reelResumeLabel: '', reelInitialPaused: false,
+        reelHasMore: hasMore, reelLoadMoreFailed: false, reelRestart: false, reelVolumeLabel: volumeLabel,
+        memoryReel: { title, slides: ready, index: 0, pace: 'slow', ambient: 'off' },
+        sheetAttempt: openCuratedSheet(this, () => this.onCloseMemoryReel()),
+      })
     } catch {
       if (isCurrent()) wx.showToast({ title: '影像暂未准备好，稍后再试', icon: 'none' })
     } finally {
@@ -4200,6 +4484,96 @@ Page({
         this.setData({ reelLoading: false })
       }
     }
+  },
+
+  async loadMoreMemoryReel() {
+    const cursorState = this.reelCursorState
+    const reel = this.data.memoryReel
+    if (!this.pageVisible || this.unloaded || this.reelRequest || !reel || !cursorState?.nextCursor) return
+    const owner = this.currentLikeOwner()
+    if (!owner || owner !== this.likeOwner) return
+    const request = this.reelRequest = Symbol()
+    const isCurrent = () => this.reelRequest === request && !this.unloaded && this.pageVisible &&
+      owner === this.currentLikeOwner() && Boolean(this.data.memoryReel)
+    this.setData({ reelLoading: true, reelLoadMoreFailed: false, reelRestart: false })
+    let swapping = false
+    const release = () => {
+      if (this.reelRequest !== request) return
+      this.reelRequest = undefined
+      this.setData({ reelLoading: false })
+    }
+    try {
+      const page = await listMomentsPage({
+        ...cursorState.filters,
+        reelProjection: true,
+        limit: RECAP_REEL_PAGE_SIZE,
+        skip: cursorState.skip,
+        cursor: cursorState.nextCursor,
+        knownTotal: cursorState.knownTotal,
+        expectedTimelineVersion: cursorState.timelineVersion,
+        expectedDate: cursorState.expectedDate,
+      })
+      if (!isCurrent()) return
+      if (page.timelineChanged || (cursorState.timelineVersion !== undefined && page.timelineVersion !== cursorState.timelineVersion)) {
+        this.reelCursorState = {
+          ...cursorState,
+          nextCursor: null,
+          skip: 0,
+          timelineVersion: undefined,
+          expectedDate: undefined,
+          knownTotal: undefined,
+          volume: 1,
+        }
+        this.setData({ reelRestart: true, reelHasMore: true, reelLoadMoreFailed: false })
+        wx.showToast({ title: '回忆有更新，重新放映', icon: 'none' })
+        return
+      }
+      const monthPrefix = cursorState.filters.year && cursorState.filters.month
+        ? `${recapMonthKey(cursorState.filters.year, cursorState.filters.month)}-` : ''
+      const drafts = page.items
+        .filter(item => !item.capsuleLocked && (!monthPrefix || momentDateOf(item).startsWith(monthPrefix)))
+        .map(reelSlide)
+      const ready = await this.resolveReelSlideUrls(drafts, isCurrent)
+      if (!ready) return
+      const more = Boolean(page.hasMore && page.nextCursor)
+      const nextCursor: RecapReelCursor | null = more ? {
+        ...cursorState,
+        nextCursor: page.nextCursor,
+        skip: cursorState.skip + (page.scannedCount ?? page.items.length),
+        timelineVersion: page.timelineVersion ?? cursorState.timelineVersion,
+        expectedDate: page.cachedDate ?? cursorState.expectedDate,
+        knownTotal: page.total,
+        volume: cursorState.volume + 1,
+      } : null
+      this.reelCursorState = nextCursor
+      if (ready.length) {
+        swapping = true
+        this.setData({
+          'memoryReel.slides': ready,
+          reelHasMore: more,
+          reelLoadMoreFailed: false,
+          reelRestart: false,
+          reelVolumeLabel: `第 ${cursorState.volume} 卷`,
+        }, release)
+      } else {
+        this.setData({ reelHasMore: more, reelLoadMoreFailed: false, reelRestart: false })
+        wx.showToast({ title: more ? '本卷没有照片，可继续翻看下一卷' : '没有更多可放映的照片', icon: 'none' })
+      }
+    } catch {
+      if (isCurrent()) this.setData({ reelHasMore: true, reelLoadMoreFailed: true })
+    } finally {
+      if (!swapping) release()
+    }
+  },
+
+  onLoadMoreMemoryReel() {
+    if (this.data.reelLoading || !this.data.reelHasMore || this.data.reelLoadMoreFailed || !this.reelCursorState) return
+    return this.loadMoreMemoryReel()
+  },
+
+  onRetryMoreMemoryReel() {
+    if (this.data.reelLoading || !this.data.reelLoadMoreFailed || !this.reelCursorState) return
+    return this.loadMoreMemoryReel()
   },
 
   suspendMemoryReel() {
@@ -4211,7 +4585,10 @@ Page({
   onCloseMemoryReel() {
     this.suspendMemoryReel()
     this.reelBookmark = null
-    if (this.data.reelResumeLabel) this.setData({ reelResumeLabel: '' })
+    this.reelCursorState = null
+    if (this.data.reelResumeLabel || this.data.reelHasMore || this.data.reelLoadMoreFailed || this.data.reelRestart || this.data.reelVolumeLabel) {
+      this.setData({ reelResumeLabel: '', reelHasMore: false, reelLoadMoreFailed: false, reelRestart: false, reelVolumeLabel: '' })
+    }
   },
 
   rememberReelFrame({ index, slide: reported, pace, ambient }: ReelAction) {
@@ -4219,8 +4596,11 @@ Page({
     const slide = reel?.slides[index]
     if (!this.pageVisible || !reel || !slide || slide.momentId !== reported?.momentId ||
         this.data.deletedMoments[slide.id] || this.likeOwner !== this.currentLikeOwner()) return
-    this.reelBookmark = { owner: this.likeOwner, view: this.data.viewMode, title: reel.title, slides: reel.slides,
-      index, pace: pace || 'slow', ambient: ambient || 'off' }
+    this.reelBookmark = {
+      owner: this.likeOwner, view: this.data.viewMode, title: reel.title, slides: reel.slides,
+      index, pace: pace || 'slow', ambient: ambient || 'off',
+      cursorState: this.reelCursorState, hasMore: this.data.reelHasMore, volumeLabel: this.data.reelVolumeLabel,
+    }
     this.suspendMemoryReel()
     this.setData({ reelResumeLabel: '继续放映 · ' + (index + 1) + ' / ' + reel.slides.length })
     return slide
@@ -4240,15 +4620,16 @@ Page({
     const slides = saved.slides.filter(available)
     if (!slides.length) return this.onCloseMemoryReel()
     const index = Math.min(saved.slides.slice(0, saved.index).filter(available).length, slides.length - 1)
-    this.setData({ memoryReel: { title: saved.title, slides, index, pace: saved.pace, ambient: saved.ambient, paused },
-      sheetAttempt: openCuratedSheet(this, () => this.suspendMemoryReel()) })
-  },
-
-  onReelReady(e: WechatMiniprogram.CustomEvent<{ attempt: number }>) {
-    if (e.detail.attempt !== this.data.sheetAttempt) return
-    onCuratedSheetReady.call(this, e)
-    // The reel starts its clock on mount. Only a postcard return should stop it.
-    if (this.data.memoryReel?.paused) this.selectComponent('#moments-reel')?.setPlayback(false)
+    this.reelCursorState = saved.cursorState ?? null
+    this.setData({
+      reelInitialPaused: paused,
+      reelHasMore: Boolean(saved.hasMore && saved.cursorState),
+      reelLoadMoreFailed: false,
+      reelRestart: false,
+      reelVolumeLabel: saved.volumeLabel ?? '',
+      memoryReel: { title: saved.title, slides, index, pace: saved.pace, ambient: saved.ambient },
+      sheetAttempt: openCuratedSheet(this, () => this.suspendMemoryReel()),
+    })
   },
 
   onMemoryReelOpen(e: WechatMiniprogram.CustomEvent<ReelAction>) {
@@ -4274,18 +4655,34 @@ Page({
         this.data.pendingPlaceScenes[id] || this.data.deletedMoments[id]) return
     const moment = this.rawMoments.find(item => item.id === id)
     const file = moment?.voices?.[0]?.fileID
-    if (!file || moment?.capsuleLocked || moment?.images?.length || moment?.videos?.length || moment?.livePhotos?.length ||
-        this.data.vinylLoadingId === id) return
-    const wasPlaying = this.data.vinylPlayingId === id
-    this.stopVinyl()
-    lightHaptic()
-    if (wasPlaying) return
     const owner = this.currentLikeOwner()
+    if (!owner || owner !== this.likeOwner) return this.stopVinyl()
+    if (this.vinylCurrent && !this.vinylCurrent()) this.stopVinyl()
+    if (!file || moment?.capsuleLocked || moment?.images?.length || moment?.videos?.length || moment?.livePhotos?.length) return
+    lightHaptic()
+    if (this.data.vinylLoadingId === id) return this.stopVinyl()
+    const player = this.vinylAudio
+    if (player && (this.data.vinylPlayingId === id || this.data.vinylPausedId === id)) {
+      const pause = this.data.vinylPlayingId === id
+      this.setData({ vinylPlayingId: pause ? '' : id, vinylPausedId: pause ? id : '' })
+      try {
+        if (pause) player.pause()
+        else player.play()
+      } catch { this.stopVinyl() }
+      return
+    }
+    this.stopVinyl()
     const request = this.vinylRequest = Symbol()
     this.setData({ vinylLoadingId: id })
-    const isCurrent = () => this.vinylRequest === request && this.pageVisible && this.data.viewMode === 'timeline' &&
-      owner === this.currentLikeOwner() && !this.data.deletedMoments[id] && !this.data.pendingPlaceScenes[id] &&
-      revision === this.data.feedActionRevision
+    const session = captureCoupleWriteSession()
+    const isCurrent = this.vinylCurrent = () => {
+      if (this.vinylRequest !== request || !this.pageVisible || this.data.viewMode !== 'timeline' ||
+          !session.getCurrent() || owner !== this.likeOwner || owner !== this.currentLikeOwner() ||
+          this.data.deletedMoments[id] || this.data.pendingPlaceScenes[id]) return false
+      const current = this.rawMoments.find(item => item.id === id)
+      return current?.voices?.[0]?.fileID === file && !current.capsuleLocked &&
+        !current.images?.length && !current.videos?.length && !current.livePhotos?.length
+    }
     const onInterrupted = () => {
       if (this.vinylRequest === request) this.stopVinyl()
     }
@@ -4296,15 +4693,22 @@ Page({
       wx.showToast({ title: '语音暂时无法播放', icon: 'none' })
     }
     try {
+      if (typeof wx.onAudioInterruptionBegin === 'function' && typeof wx.offAudioInterruptionBegin === 'function') {
+        this.vinylInterruption = onInterrupted
+        wx.onAudioInterruptionBegin(onInterrupted)
+      }
       const src = file.startsWith('cloud://') ? (await resolveCloudUrls([file]))[file] : file
       if (!isCurrent()) { onInterrupted(); return }
       if (!src) { onError(); return }
       const audio = this.vinylAudio = wx.createInnerAudioContext()
       audio.onPlay(() => {
         if (!isCurrent()) { onInterrupted(); return }
-        this.setData({ vinylPlayingId: id, vinylLoadingId: '' })
+        if (this.data.vinylLoadingId === id) this.setData({ vinylPlayingId: id, vinylLoadingId: '' })
       })
-      audio.onPause(onInterrupted)
+      audio.onPause(() => {
+        // Keep deliberate pauses. Ignore a delayed pause event after playback resumed.
+        if (!isCurrent() || (this.data.vinylPausedId !== id && audio.paused !== false)) onInterrupted()
+      })
       audio.onStop(onInterrupted)
       audio.onEnded(onInterrupted)
       audio.onError(onError)
@@ -4315,13 +4719,21 @@ Page({
 
   stopVinyl() {
     this.vinylRequest = undefined
+    this.vinylCurrent = undefined
+    const interruption = this.vinylInterruption
+    this.vinylInterruption = undefined
+    if (interruption) {
+      try { wx.offAudioInterruptionBegin(interruption) } catch { /* 请求已失效，继续释放播放器 */ }
+    }
     const audio = this.vinylAudio
     this.vinylAudio = undefined
     if (audio) {
       try { audio.stop() } catch {}
       try { audio.destroy() } catch {}
     }
-    if (this.data.vinylPlayingId || this.data.vinylLoadingId) this.setData({ vinylPlayingId: '', vinylLoadingId: '' })
+    if (this.data.vinylPlayingId || this.data.vinylLoadingId || this.data.vinylPausedId) {
+      this.setData({ vinylPlayingId: '', vinylLoadingId: '', vinylPausedId: '' })
+    }
   },
 
   onOpenRecapPostcard(e: WechatMiniprogram.BaseEvent) {
@@ -4370,10 +4782,6 @@ Page({
     const recapDetailsExpanded = !this.data.recapDetailsExpanded
     if (recapDetailsExpanded) lightHaptic()
     this.setData({ recapDetailsExpanded, recapIndexTarget: '' })
-  },
-
-  onOpenRecapContents(e: WechatMiniprogram.BaseEvent) {
-    return this.onOpenRecap(e)
   },
 
   onOpenRecap(e?: WechatMiniprogram.BaseEvent, { mediaFilter = '', tag = '', authorFilter = '', dayPanel, place, date = dayPanel?.date }: {
@@ -4426,7 +4834,21 @@ Page({
       total, 0, myRole, startDate, '', this.milestoneDates, this.data.authorNames,
     )
     const rendered = this.decorateTimelineRows(rows, this.rawMoments, keyword ?? this.data.resultSearchKeyword)
-    if (!preserveVisible) return rendered
+    if (!preserveVisible) {
+      // A keyed native image with an unchanged src may not fire bindload again after a row refresh.
+      const ready = new Map<string, LikeTimelineRow>()
+      for (const row of this.data.rows) {
+        if (row.type === 'moment' && row.cinemaReadySrc && !row.cinemaFailedSrc) ready.set(row.scene.id, row)
+      }
+      if (ready.size) for (const row of rendered) {
+        if (row.type !== 'moment' || !row.scene.coverUrl) continue
+        const previous = ready.get(row.scene.id)
+        if (previous?.cinemaReadySrc !== row.scene.coverUrl) continue
+        row.cinemaReadySrc = previous.cinemaReadySrc
+        if (previous.cinemaFit?.src === row.scene.coverUrl) row.cinemaFit = previous.cinemaFit
+      }
+      return rendered
+    }
     // Preserve rendered previews and interaction state during date-only updates.
     const visibleMoments = new Map(this.data.rows.filter(row => row.type === 'moment').map(row => [row.key, row]))
     const visibleMonths = this.data.rows.filter(row => row.type === 'month')
@@ -4456,25 +4878,24 @@ Page({
     })
   },
 
-  setTimelineData(patch: WechatMiniprogram.IAnyObject, callback?: () => void, smallAppend = false) {
+  setTimelineData(patch: WechatMiniprogram.IAnyObject, callback?: () => void) {
+    this.timelineLayoutRevision++
+    this.timelineMeasureCache = null
     if (patch.rows) patch.timelineMonths = timelineMonthLinks(patch.rows)
     const json = JSON.stringify(patch)
-    // UTF-8 uses at most three bytes per UTF-16 code unit. Small appends can skip the exact count.
-    if ((smallAppend && json.length * 3 <= TIMELINE_PATCH_MAX_BYTES) || jsonBytes(json) <= TIMELINE_PATCH_MAX_BYTES) {
+    // UTF-8 uses at most three bytes per UTF-16 code unit.
+    if (json.length * 3 <= TIMELINE_PATCH_MAX_BYTES || jsonBytes(json) <= TIMELINE_PATCH_MAX_BYTES) {
       this.setData(patch, callback)
       return
     }
-    const { rows, feedAlbumPhotos, ...fields } = patch
+    const { rows, ...fields } = patch
     const entries: [string, unknown][] = []
     const reset: WechatMiniprogram.IAnyObject = {}
     if (rows) {
       if (rows.length < this.data.rows.length) reset.rows = []
       rows.forEach((row: LikeTimelineRow, index: number) => entries.push([`rows[${index}]`, row]))
     }
-    if (feedAlbumPhotos) {
-      if (feedAlbumPhotos.length < this.data.feedAlbumPhotos.length) reset.feedAlbumPhotos = []
-      feedAlbumPhotos.forEach((photo: AlbumPhoto, index: number) => entries.push([`feedAlbumPhotos[${index}]`, photo]))
-    }
+
     entries.push(...Object.entries(fields))
     if (Object.keys(reset).length) this.setData(reset)
     let batch: WechatMiniprogram.IAnyObject = {}
@@ -4548,9 +4969,9 @@ Page({
     const queryKey = JSON.stringify(options)
     const sameQuery = queryKey === this.loadedQueryKey
     if (!sameQuery) {
+      this.stopVinyl()
       this.closeAlbumViewer()
-      this.albumGridLayout = null
-      this.albumGridMeasure = null
+      this.invalidateAlbumGridLayout()
     }
     // Every retry of this search can restore the original depth until it succeeds or the scope changes.
     const returningToSearch = this.currentSearchReturnRecovery(interactionOwner, queryKey)
@@ -4570,15 +4991,15 @@ Page({
     const targetDepth = (ids?: readonly string[]) => {
       let preservedDepth = Math.min(this.rawMoments.length, MAX_PRESERVED_FEED_DEPTH)
       if (manualPull || additionalItems > 0) {
-        preservedDepth = this.rawMoments.length + additionalItems
+        preservedDepth = Math.min(this.rawMoments.length + additionalItems, MAX_PRESERVED_FEED_DEPTH)
       } else if (preserve && sameQuery && ids?.length) {
         for (let idx = this.rawMoments.length - 1; idx >= MAX_PRESERVED_FEED_DEPTH; idx--) {
           if (!ids.includes(this.rawMoments[idx].id)) continue
-          preservedDepth = Math.min(this.rawMoments.length, Math.max(MAX_PRESERVED_FEED_DEPTH, idx + PAGE_SIZE))
+          preservedDepth = Math.min(this.rawMoments.length, MAX_PRESERVED_FEED_DEPTH, Math.max(PAGE_SIZE, idx + PAGE_SIZE))
           break
         }
       }
-      return Math.max(PAGE_SIZE, minimumDepth, preserve && sameQuery ? preservedDepth : 0)
+      return Math.min(MAX_PRESERVED_FEED_DEPTH, Math.max(PAGE_SIZE, minimumDepth, preserve && sameQuery ? preservedDepth : 0))
     }
     let targetCount = targetDepth(anchorIds)
     if (this.data.viewMode === 'timeline') this.secondaryRevision++
@@ -4595,7 +5016,7 @@ Page({
       this.continuationNeedsRefresh = false
       this.timelineVersion = undefined
       this.timelineCachedDate = undefined
-      this.setAlbumHeaderData({ rows: [], timelineMonths: [], emptyPlaceChoices: [], feedAlbumPhotos: [], albumWindow: null, pendingPlaceScenes: {}, onThisDay: [], onThisDayHasMore: false, onThisDayLoadingMore: false, onThisDayError: false, onThisDayRetrying: false, empty: true, feedLoaded: false, skip: 0, total: 0, hasMore: false, loadMoreError: '',
+      this.setAlbumHeaderData({ rows: [], timelineMonths: [], emptyPlaceChoices: [], ...this.resetAlbumPhotos(), pendingPlaceScenes: {}, onThisDay: [], onThisDayHasMore: false, onThisDayLoadingMore: false, onThisDayError: false, onThisDayRetrying: false, empty: true, feedLoaded: false, skip: 0, total: 0, hasMore: false, loadMoreError: '',
         ...(this.data.resultSearchKeyword ? { resultSearchKeyword: '' } : {}),
       })
     }
@@ -4698,9 +5119,9 @@ Page({
       this.timelineCachedDate = result.cachedDate
       this.rawMomentsOwner = interactionOwner
       this.rawMoments = this.reconcileFeedInteractions(items, likeRevision, sameQuery)
+      if (this.vinylCurrent && !this.vinylCurrent()) this.stopVinyl()
       this.loadedMomentIds = seen
-      const feedAlbumPhotos = options.mediaFilter === 'image' ? albumPhotos(this.rawMoments) : []
-      const albumWindow = this.makeAlbumWindow(feedAlbumPhotos, this.pageScrollTop)
+      const { feedAlbumCount, albumWindow } = this.resetAlbumPhotos(options.mediaFilter === 'image' ? albumPhotos(this.rawMoments) : [])
       const windowed = Boolean(photoAlbum && albumWindow)
       const rows = windowed ? [] : this.rebuildTimelineRows(this.coupleStartDate(), hasActiveFilters ? null : total, myRole, false, options.keyword ?? '')
       const empty = !windowed && !rows.length
@@ -4725,21 +5146,8 @@ Page({
       const rowPatch = preserve && sameQuery ? changedTimelineRows(this.data.rows, rows) : { rows }
       const resultSearchKeyword = empty ? '' : keyword
       const suggestSingleSearchWord = !totalUnconfirmed && total === 0 && empty && !page.hasMore && /\S\s+\S/u.test(keyword)
-      const currentPhotos = this.data.feedAlbumPhotos
-      const photoPatch: WechatMiniprogram.IAnyObject = {}
-      if (albumWindow && sameQuery && feedAlbumPhotos.length >= currentPhotos.length) {
-        const photoFields = Object.keys(feedAlbumPhotos[0]) as (keyof AlbumPhoto)[]
-        feedAlbumPhotos.forEach((photo, index) => {
-          const previous = currentPhotos[index]
-          if (!previous || photoFields.some(key => previous[key] !== photo[key])) {
-            photoPatch[`feedAlbumPhotos[${index}]`] = photo
-          }
-        })
-      } else if (currentPhotos.length || feedAlbumPhotos.length) {
-        photoPatch.feedAlbumPhotos = feedAlbumPhotos
-      }
       const patch = {
-        ...rowPatch, ...photoPatch, albumWindow,
+        ...rowPatch, feedAlbumCount, albumWindow,
         ...(resultSearchKeyword !== this.data.resultSearchKeyword ? { resultSearchKeyword } : {}),
         ...(this.data.pendingSearchKeyword ? { pendingSearchKeyword: '' } : {}),
         pendingPlaceScenes: {},
@@ -4835,7 +5243,10 @@ Page({
       // One extra page can recover anchors pushed past the previous depth by new records.
       let checkedAnchorPage = false
       const needsAnchorPage = () => !checkedAnchorPage && anchorIds.length > 0 && !anchorIds.some(id => seen.has(id))
-      while (page.hasMore && (page.scannedCount ?? page.items.length) && (items.length < targetCount || needsAnchorPage())) {
+      let pagesRead = 1
+      while (pagesRead < MAX_DEEP_REFRESH_PAGES && page.hasMore && (page.scannedCount ?? page.items.length) &&
+          (items.length < targetCount || needsAnchorPage())) {
+        pagesRead++
         checkedAnchorPage = items.length >= targetCount
         page = await listMomentsPage({
           ...options, limit: targetCount - items.length > PAGE_SIZE ? REFRESH_BATCH_SIZE : PAGE_SIZE,
@@ -4872,8 +5283,8 @@ Page({
       await reading
       return this.finishAlbumReturn(albumRetry.detail, retryRevision, albumRetry.scrollRevision)
     }
-    const { rows, mediaFilter, photoAlbumMode, feedAlbumPhotos } = this.data
-    const hasVisibleFeed = rows.length || (mediaFilter === 'image' && photoAlbumMode && feedAlbumPhotos.length)
+    const { rows, mediaFilter, photoAlbumMode, feedAlbumCount } = this.data
+    const hasVisibleFeed = rows.length || (mediaFilter === 'image' && photoAlbumMode && feedAlbumCount)
     if (!e || this.data.viewMode !== 'timeline' ||
         (!this.data.hasActiveFilters && this.rawMoments.length <= MAX_PRESERVED_FEED_DEPTH) ||
         this.loadedQueryKey !== JSON.stringify(this.feedFilters()) || !hasVisibleFeed || !this.data.loadError) {
@@ -4916,7 +5327,6 @@ Page({
       if (bootState !== 'offline' && (bootState !== 'ready' || !this.data.secondaryError || this.data.secondaryLoading)) return
     }
     if (bootState !== 'ready') return this.loadPage()
-    if (viewMode === 'map') void this.loadMap()
     if (viewMode === 'collections') void this.loadCollections(true)
   },
 
@@ -4991,10 +5401,9 @@ Page({
         ...(this.data.resultSearchKeyword ? { searchResultCount: this.rawMoments.length } : {}),
       }
       if (this.data.mediaFilter === 'image') {
-        const currentPhotos = this.data.feedAlbumPhotos
-        const photoStart = currentPhotos.length
-        const newPhotos = albumPhotos(items)
-        const nextWindow = this.makeAlbumWindow(currentPhotos, this.pageScrollTop, newPhotos)
+        this.appendAlbumPhotos(albumPhotos(items))
+        patch.feedAlbumCount = this.feedAlbumPhotos.length
+        const nextWindow = this.makeAlbumWindow(this.feedAlbumPhotos, this.pageScrollTop)
         const currentWindow = this.data.albumWindow
         if (nextWindow) {
           if (!currentWindow || nextWindow.start !== currentWindow.start || nextWindow.photos.length !== currentWindow.photos.length) {
@@ -5005,9 +5414,11 @@ Page({
             if (nextWindow.bottom !== currentWindow.bottom) patch['albumWindow.bottom'] = nextWindow.bottom
           }
         }
-        newPhotos.forEach((photo, index) => {
-          patch[`feedAlbumPhotos[${photoStart + index}]`] = photo
-        })
+        const viewer = this.data.albumViewer
+        if (viewer) {
+          const flags = this.albumSkipFlags(viewer.index, patch.hasMore)
+          if (flags.canSkipNext !== viewer.canSkipNext) patch['albumViewer.canSkipNext'] = flags.canSkipNext
+        }
       }
       const windowed = this.data.photoAlbumMode && this.data.mediaFilter === 'image' && (patch.albumWindow || this.data.albumWindow)
       if (windowed) {
@@ -5029,8 +5440,8 @@ Page({
           patch[`rows[${rowStart + index}]`] = row
         })
       }
-      const afterRender = patch.albumWindow && !this.albumGridLayout ? () => { void this.measureAlbumGrid() } : undefined
-      this.setTimelineData(patch, afterRender, !patch.rows?.length && items.length <= PAGE_SIZE)
+      const afterRender = patch.feedAlbumCount > ALBUM_WINDOW_THRESHOLD && !this.albumGridLayout ? () => { void this.measureAlbumGrid() } : undefined
+      this.setTimelineData(patch, afterRender)
     } catch (err) {
       if (revision !== this.feedRevision) return
       const msg = err instanceof Error ? err.message : '加载更多失败'
@@ -5042,328 +5453,6 @@ Page({
         this.trimTimelineLikes()
       }
     }
-  },
-
-  mapSessionKey() {
-    const session = getSession()
-    return JSON.stringify([session?.status, session?.coupleId, session?.openid, session?.role])
-  },
-
-  loadMap(options: { force?: boolean; independent?: boolean } = {}) {
-    const revision = ++this.secondaryRevision
-    const sessionKey = this.mapSessionKey()
-    const readOptions = this.mapDeletionNeedsRead ? { ...options, force: true } : options
-    this.mapDeletionNeedsRead = false
-    const done = this.readMap(revision, sessionKey, readOptions)
-    this.mapRead = { revision, sessionKey, done }
-    return done
-  },
-
-  async readMap(revision: number, sessionKey: string, options: { force?: boolean; independent?: boolean }) {
-    const coupleId = getSession()?.coupleId
-    const isCurrent = () => revision === this.secondaryRevision && this.data.viewMode === 'map' &&
-      sessionKey === this.mapSessionKey()
-    this.setData({ secondaryLoading: true, secondaryError: '' })
-    try {
-      const snapshot = await listMapPlaces({ deferCoverUrls: true, ...options })
-      if (!isCurrent()) return
-      this.mapLoaded = true
-      if (snapshot === this.mapSnapshot) return
-      this.mapSnapshot = snapshot
-      this.mapLegacyStories = undefined
-      const covers = this.mapCoverRecoveries?.sessionKey === sessionKey ? this.mapCoverRecoveries.recoveries : undefined
-      const { places: rawPlaces, cities, unknownCityMomentCount = 0 } = snapshot
-      const places = labelMapPlaces(rawPlaces)
-      const previous = this.mapSpaceId === coupleId
-        ? places.find(place => place.id === this.data.selectedMapPlaceId)
-        : undefined
-      this.mapSpaceId = coupleId
-      this.mapOwner = this.currentLikeOwner()
-      const selectedMapPlace = previous ?? places[0] ?? null
-      const recoveries = new Map<string, MapPlaceCoverRecovery>()
-      if (covers?.size) {
-        for (const place of places) {
-          if (place.id === selectedMapPlace?.id) continue
-          const recovery = covers.get(place.id)
-          // 旧协议切回时先补查原文，再核对封面并复用回执。
-          if (recovery && (!place.latestMomentId || sameMapPlaceCover(place, recovery.place))) {
-            recoveries.set(place.id, recovery)
-          }
-        }
-      }
-      this.mapCoverRecoveries = { sessionKey, recoveries }
-      const previousPlace = this.data.selectedMapPlace
-      const remembered = selectedMapPlace ? covers?.get(selectedMapPlace.id) : undefined
-      const coverRetry = this.mapCoverRetry?.sessionKey === sessionKey ? this.mapCoverRetry : undefined
-      // A completed retry still owns the replacement URL after the active retry clears.
-      const coverRecovery = previousPlace && selectedMapPlace?.id === previousPlace.id
-        ? coverRetry ?? (previousPlace.latestMomentId && this.data.mapCoverFailed
-          ? rememberMapPlaceCoverFailure(previousPlace, this.data.mapCoverUrl, remembered)
-          : remembered)
-        : remembered
-      const sameCover = !options.force && coverRecovery && sameMapPlaceCover(selectedMapPlace, coverRecovery.place)
-      const keepCoverFailure = sameCover && coverRecovery.retry === false
-      const legacyCover = !options.force && selectedMapPlace && !selectedMapPlace.latestMomentId &&
-        selectedMapPlace.id === coverRecovery?.place.id ? coverRecovery : undefined
-      const pendingCover = sameCover && coverRecovery?.retry ? coverRecovery : legacyCover
-      const hideCover = pendingCover && selectedMapPlace &&
-        (sameCover || pendingCover.failedUrls.includes(mapPlaceCoverUrl(selectedMapPlace)))
-      this.setData({
-        mapEmpty: places.length === 0,
-        places,
-        cities: places.length ? cities : [],
-        mapPlaceCount: places.length,
-        mapMemoryCount: places.reduce((sum, place) => sum + place.momentCount, 0),
-        mapCityCount: places.length ? cities.length : 0,
-        unknownCityMomentCount,
-        selectedMapChipId: previous && !this.data.mapOverview ? `embedded-place-${places.indexOf(previous)}` : '',
-        mapOverview: !previous || this.data.mapOverview,
-        placeEntryRevision: this.data.placeEntryRevision + 1,
-        ...this.mapSelectionData(selectedMapPlace),
-        ...(keepCoverFailure ? { mapCoverUrl: coverRecovery.failedUrls[0] ?? '', mapCoverFailed: true } : {}),
-        ...(hideCover ? { mapCoverUrl: '' } : {}),
-      })
-      if (keepCoverFailure) {
-        this.mapStoryRevision++
-        this.mapCoverRetry = undefined
-        recoveries.set(coverRecovery.place.id, coverRecovery)
-      } else void this.loadMapStory(selectedMapPlace, pendingCover)
-    } catch (err) {
-      if (!isCurrent()) return
-      const msg = err instanceof Error ? err.message : '地图加载失败'
-      wx.showToast({ title: msg, icon: 'none' })
-      this.setData({ secondaryError: msg, secondaryRetryRevision: this.data.secondaryRetryRevision + 1 })
-    } finally {
-      if (revision === this.secondaryRevision) this.setData({ secondaryLoading: false })
-    }
-  },
-
-  onTapMapPlace(e: WechatMiniprogram.BaseEvent) {
-    const id = String(e.currentTarget.dataset.id || '')
-    this.selectMapPlace(id)
-  },
-
-  mapSelectionData(place: MapPlace | null) {
-    return {
-      selectedMapPlaceId: place?.id ?? '',
-      selectedMapPlace: place,
-      mapCoverUrl: place ? mapPlaceCoverUrl(place) : '',
-      mapCoverAttempt: this.data.mapCoverAttempt + 1,
-      mapCoverFailed: false,
-      mapStoryState: 'idle' as const,
-    }
-  },
-
-  selectMapPlace(id: string, revealChip = false) {
-    const index = this.data.places.findIndex(item => item.id === id)
-    const place = this.data.places[index]
-    if (!place || this.mapSpaceId !== getSession()?.coupleId) return
-    const scrollRevision = ++this.mapChipScrollRevision
-    const chip = revealChip ? `embedded-place-${index}` : ''
-    const repeat = chip && chip === this.data.selectedMapChipId
-    const samePlace = id === this.data.selectedMapPlaceId
-    if (!samePlace) lightHaptic()
-    if (!samePlace) this.scrollRestoreRevision++
-    const covers = this.mapCoverRecoveries
-    const remembered = covers?.sessionKey === this.mapSessionKey() ? covers.recoveries.get(id) : undefined
-    const recovery = remembered && (!place.latestMomentId || sameMapPlaceCover(place, remembered.place))
-      ? remembered : undefined
-    const selection = this.mapSelectionData(place)
-    if (recovery && (place.latestMomentId || recovery.failedUrls.includes(selection.mapCoverUrl))) selection.mapCoverUrl = ''
-    const patch = {
-      mapOverview: false,
-      mapOverviewRevision: this.data.mapOverviewRevision + 1,
-      selectedMapChipId: repeat ? '' : chip,
-      ...(samePlace ? {} : { ...selection, placeEntryRevision: this.data.placeEntryRevision + 1 }),
-    }
-    if (repeat) {
-      this.setData(patch, () => {
-        if (scrollRevision === this.mapChipScrollRevision && this.data.viewMode === 'map' &&
-            !this.data.mapOverview && this.data.places[index]?.id === id && this.mapSpaceId === getSession()?.coupleId) {
-          this.setData({ selectedMapChipId: chip })
-        }
-      })
-    } else this.setData(patch)
-    if (samePlace) {
-      if (this.data.mapStoryState === 'failed') this.onRetryMapStory()
-      else if (this.data.mapCoverFailed) this.onRetryMapCover()
-      return
-    }
-    void this.loadMapStory(place, recovery)
-  },
-
-  onShowAllMapPlaces(e: WechatMiniprogram.BaseEvent) {
-    const { placeEntryRevision, mapOverviewRevision } = e.currentTarget.dataset
-    if (this.data.mapOverview || !this.isCurrentPlaceEntry('map', placeEntryRevision) ||
-        mapOverviewRevision !== this.data.mapOverviewRevision || this.mapSpaceId !== getSession()?.coupleId) return
-    this.mapChipScrollRevision++
-    this.setData({ mapOverview: true, selectedMapChipId: '' })
-  },
-
-  onMapCoverError(event: WechatMiniprogram.BaseEvent) {
-    const place = this.data.selectedMapPlace
-    const failedUrl = this.data.mapCoverUrl
-    if (this.unloaded || this.data.viewMode !== 'map' || !place || !failedUrl ||
-      this.mapSpaceId !== getSession()?.coupleId ||
-      Number(event.currentTarget.dataset.coverAttempt) !== this.data.mapCoverAttempt) return
-    const recoveries = this.getMapCoverRecoveries(this.mapSessionKey())
-    recoveries.set(place.id, rememberMapPlaceCoverFailure(place, failedUrl, recoveries.get(place.id)))
-    this.setData({ mapCoverFailed: true })
-  },
-
-  onRetryMapCover(event?: WechatMiniprogram.BaseEvent) {
-    const place = this.data.selectedMapPlace
-    if (this.unloaded || this.data.viewMode !== 'map' || !place || !this.data.mapCoverFailed ||
-      this.mapSpaceId !== getSession()?.coupleId ||
-      (event && Number(event.currentTarget.dataset.coverAttempt) !== this.data.mapCoverAttempt)) return
-    const remembered = this.getMapCoverRecoveries(this.mapSessionKey()).get(place.id)
-    const recovery = rememberMapPlaceCoverFailure(place, this.data.mapCoverUrl, remembered)
-    this.setData({ mapCoverUrl: '', mapCoverAttempt: this.data.mapCoverAttempt + 1, mapCoverFailed: false })
-    void this.loadMapStory(place, { ...recovery, retry: true })
-  },
-
-  onRetryMapStory(event?: WechatMiniprogram.BaseEvent) {
-    if (this.unloaded || !this.pageVisible || this.data.viewMode !== 'map' || this.data.mapStoryState !== 'failed' ||
-        this.mapSpaceId !== getSession()?.coupleId ||
-        (event && Number(event.currentTarget.dataset.storyRetryRevision) !== this.data.mapStoryRetryRevision)) return
-    const recovery = this.mapCoverRetry?.sessionKey === this.mapSessionKey() ? this.mapCoverRetry : undefined
-    return this.loadMapStory(this.data.selectedMapPlace, recovery)
-  },
-
-  getLegacyMapStory(place: MapPlace, sessionKey: string): Promise<MapPlace> {
-    if (this.mapLegacyStories?.sessionKey !== sessionKey) {
-      this.mapLegacyStories = { sessionKey, stories: new Map() }
-    }
-    const { stories } = this.mapLegacyStories
-    const existing = stories.get(place.id)
-    if (existing) return existing
-    // Share pending and confirmed stories for this snapshot. Allow another attempt after a failed lookup.
-    const isCurrent = () => !this.unloaded && this.mapLegacyStories?.stories === stories && sessionKey === this.mapSessionKey()
-    const request = getMapPlaceStory(place, isCurrent).catch(() => place).then(story => {
-      if (!story.latestMomentId) stories.delete(place.id)
-      return story
-    })
-    stories.set(place.id, request)
-    return request
-  },
-
-  getMapCoverRecoveries(sessionKey: string) {
-    if (this.mapCoverRecoveries?.sessionKey !== sessionKey) {
-      this.mapCoverRecoveries = { sessionKey, recoveries: new Map() }
-    }
-    return this.mapCoverRecoveries.recoveries
-  },
-
-  async loadMapStory(place: MapPlace | null, recovery?: MapPlaceCoverRecovery) {
-    const revision = ++this.mapStoryRevision
-    const sessionKey = this.mapSessionKey()
-    this.mapCoverRetry = recovery && { ...recovery, sessionKey }
-    if (!place || this.unloaded) return
-    const isCurrent = () => !this.unloaded && revision === this.mapStoryRevision && sessionKey === this.mapSessionKey()
-    const recoveries = this.getMapCoverRecoveries(sessionKey)
-    // 在当前快照中按地点保留错误和重签结果，切站时只更新当前卡片。
-    if (recovery) recoveries.set(place.id, recovery)
-    if (!place.latestMomentId) this.setData({ mapStoryState: 'loading' })
-    let preserveRecovery = false
-    try {
-      const story = await (place.latestMomentId
-        ? getSelectedMapPlaceStory(place, recovery?.retry === true)
-        : this.getLegacyMapStory(place, sessionKey))
-      if (!isCurrent()) return
-      if (!story.latestMomentId) {
-        // 补查未确认新版原文时，留给最近回忆重试继续核对封面。
-        preserveRecovery = Boolean(recovery)
-        this.setData({ mapStoryState: 'failed', mapStoryRetryRevision: this.data.mapStoryRetryRevision + 1 })
-        return
-      }
-      const matchingRecovery = recovery && (place === recovery.place || sameMapPlaceCover(story, recovery.place))
-        ? recovery : undefined
-      if (!matchingRecovery) recoveries.delete(place.id)
-      const keepFailure = matchingRecovery?.retry === false
-      this.setData({
-        mapStoryState: 'idle',
-        ...(story !== place ? { selectedMapPlace: story } : {}),
-        ...(keepFailure ? { mapCoverUrl: matchingRecovery.failedUrls[0] ?? '', mapCoverFailed: true } : {}),
-      })
-      if (keepFailure) return
-      const retry = matchingRecovery?.retry === true
-      const pending = matchingRecovery?.pending ?? resolveMapPlaceCover(story, retry ? matchingRecovery.failedUrls : undefined)
-      const activeRetry = retry ? { ...matchingRecovery, place: story, pending } : undefined
-      this.mapCoverRetry = activeRetry && { ...activeRetry, sessionKey }
-      if (activeRetry) recoveries.set(place.id, activeRetry)
-      const url = await pending
-      if (isCurrent()) {
-        if (url !== this.data.mapCoverUrl) {
-          this.setData({ mapCoverUrl: url, mapCoverAttempt: this.data.mapCoverAttempt + 1, mapCoverFailed: false })
-        }
-      }
-    } catch {
-      if (isCurrent()) {
-        const failed = recoveries.get(place.id)
-        if (failed) recoveries.set(place.id, { place: failed.place, failedUrls: failed.failedUrls, retry: false })
-        this.setData({ mapCoverFailed: true })
-      }
-    } finally {
-      if (revision === this.mapStoryRevision && !preserveRecovery) this.mapCoverRetry = undefined
-    }
-  },
-
-  onSelectMapPlace(e: WechatMiniprogram.CustomEvent<{ id: string }>) {
-    this.selectMapPlace(e.detail.id, true)
-  },
-
-  openMapPlaceTimeline(place: MapPlace) {
-    const session = getSession()
-    if (session?.status === 'ready' && session.coupleId) {
-      const captured = captureCoupleWriteSession()
-      this.mapReturn = { placeId: place.id, scrollTop: this.pageScrollTop, isCurrent: () => Boolean(captured.getCurrent()) }
-    }
-    const chipAddress = this.data.places.find(item => item.id === place.id)?.chipAddress
-    const label = chipAddress ? `${place.name} · ${chipAddress}` : place.name
-    this.openPlaceTimeline({ locationKey: place.id, label })
-  },
-
-  onTapMapStory(event?: WechatMiniprogram.BaseEvent) {
-    const place = this.data.selectedMapPlace
-    if (!place || this.data.viewMode !== 'map' || this.mapSpaceId !== getSession()?.coupleId) return
-    const target = event?.currentTarget.dataset
-    const id = place.latestMomentId || ''
-    if (target && (target.placeId !== place.id || target.id !== id ||
-        (!id && !this.isCurrentPlaceEntry('map', target.placeEntryRevision)))) return
-    if (!id) return this.openMapPlaceTimeline(place)
-    this.openMomentDetail(id, { locationKey: place.id })
-  },
-
-  onRecordMapVisit(e: WechatMiniprogram.BaseEvent) {
-    const { selectedMapPlace: place, mapOverview, secondaryLoading, secondaryError } = this.data
-    const { placeId, placeEntryRevision } = e.currentTarget.dataset
-    if (!place || mapOverview || secondaryLoading || secondaryError || this.composeNavigation ||
-        placeId !== place.id || !this.isCurrentPlaceEntry('map', placeEntryRevision) ||
-        this.mapSpaceId !== getSession()?.coupleId) return
-    const session = captureCoupleWriteSession()
-    const isCurrent = () => !this.unloaded && !!session.getCurrent() && this.data.viewMode === 'map' &&
-      this.data.selectedMapPlaceId === place.id
-    const handoff = prepareFootprintVisit({
-      location: { name: place.name, address: place.address, latitude: place.latitude, longitude: place.longitude },
-      month: '',
-      isCurrent,
-      onSaved: (_date, location) => {
-        if (!isCurrent()) return
-        const samePlace = location && `${location.latitude.toFixed(4)},${location.longitude.toFixed(4)}` === place.id
-        this.mapVisitSaved = { isCurrent, changedPlace: !samePlace }
-      },
-    })
-    this.cancelComposeHandoff = handoff.cancel
-    this.openCompose(`/pages/compose/compose?footprintVisit=${handoff.token}`, handoff.cancel)
-  },
-
-  onOpenMapPlace(e: WechatMiniprogram.BaseEvent) {
-    const place = this.data.selectedMapPlace
-    if (!place || this.unloaded || this.data.viewMode !== 'map') return
-    const { placeId, placeEntryRevision } = e.currentTarget.dataset
-    if (placeEntryRevision !== undefined && (!this.isCurrentPlaceEntry('map', placeEntryRevision) || placeId !== place.id ||
-        (this.mapSpaceId !== undefined && this.mapSpaceId !== getSession()?.coupleId))) return
-    this.openMapPlaceTimeline(place)
   },
 
   onReopenTagSource(e: WechatMiniprogram.BaseEvent) {
@@ -5481,6 +5570,7 @@ Page({
         })),
       }
       if (sameSnapshot && !fallbackChanged) return
+      if (!sameSnapshot) this.collectionPlaceLimit = COLLECTION_PLACE_WINDOW_SIZE
       this.renderedCollections = raw
       this.setData({
         collections,
@@ -5494,7 +5584,7 @@ Page({
           collectionPlaceTotal: collections.places.reduce((sum, item) => sum + item.count, 0),
         } : {}),
         collectionTagMatches: matchCollectionTags(collections.tags, this.data.collectionTagQuery),
-        collectionPlaceMatches: matchCollectionPlaces(collections.places, this.data.collectionPlaceQuery),
+        ...this.collectionPlaceWindowPatch(collections.places, this.data.collectionPlaceQuery, this.collectionPlaceLimit),
       })
     } catch (err) {
       if (!isCurrent()) return
@@ -5868,7 +5958,7 @@ Page({
       if (this.recapWarmTimer !== timer) return
       this.recapWarmTimer = undefined
       if (this.pageVisible && this.currentLikeOwner() === owner && this.isCurrentRecapMonth(recapMonthKey(year, month))) {
-        this.warmRecapNeighbors(year, month)
+        void this.warmRecapNeighbors(year, month, owner)
       }
     }, 1500)
     this.recapWarmTimer = timer
@@ -5876,17 +5966,30 @@ Page({
     handle.unref?.()
   },
 
-  warmRecapNeighbors(year: number, month: number) {
-    for (const offset of [-1, 1]) {
+  async warmRecapNeighbors(year: number, month: number, targetOwner?: string) {
+    const owner = targetOwner ?? this.currentLikeOwner()
+    const key = recapMonthKey(year, month)
+    if (!this.pageVisible || this.unloaded || this.data.viewMode !== 'recap' ||
+        this.currentLikeOwner() !== owner || !this.isCurrentRecapMonth(key)) return
+    if (await isWeakOrOfflineNetwork()) return
+    if (!this.pageVisible || this.unloaded || this.data.viewMode !== 'recap' ||
+        this.currentLikeOwner() !== owner || !this.isCurrentRecapMonth(key)) return
+    const primary = this.recapWarmDirection
+    const resolveNeighbor = (offset: -1 | 1) => {
       const date = new Date(year, month - 1 + offset, 1)
       const neighborYear = date.getFullYear()
       const neighborMonth = date.getMonth() + 1
-      const key = recapMonthKey(neighborYear, neighborMonth)
-      const cached = this.recapCache[key]
-      if ((this.data.recapCurrentMonthKey && key > this.data.recapCurrentMonthKey) ||
-          !this.data.recapYears.includes(neighborYear) || cached?.statsSupplementFailed || (cached?.expiresAt ?? 0) > Date.now()) continue
-      void this.requestRecap(neighborYear, neighborMonth, false, 'prewarm').complete.catch(() => {})
+      const neighborKey = recapMonthKey(neighborYear, neighborMonth)
+      const inRange = (!this.data.recapCurrentMonthKey || neighborKey <= this.data.recapCurrentMonthKey) &&
+        this.data.recapYears.includes(neighborYear)
+      return { neighborYear, neighborMonth, neighborKey, inRange }
     }
+    let target = resolveNeighbor(primary)
+    if (!target.inRange) target = resolveNeighbor(-primary as -1 | 1)
+    if (!target.inRange) return
+    const cached = this.recapCache[target.neighborKey]
+    if (cached?.statsSupplementFailed || (cached?.expiresAt ?? 0) > Date.now()) return
+    void this.requestRecap(target.neighborYear, target.neighborMonth, false, 'prewarm').complete.catch(() => {})
   },
 
   requestRecapSameDay(year: number, month: number) {
@@ -5993,6 +6096,11 @@ Page({
     const { year = this.data.recapYear, month = this.data.recapMonth, yearIndex = this.data.recapYearIndex } = selection
     const yearChanged = year !== this.data.recapYear
     const selectionChanged = yearChanged || month !== this.data.recapMonth
+    if (selection.turn === 'newer') this.recapWarmDirection = 1
+    else if (selection.turn === 'older') this.recapWarmDirection = -1
+    else if (selectionChanged && this.data.recapYear && this.data.recapMonth) {
+      this.recapWarmDirection = recapMonthKey(year, month) > recapMonthKey(this.data.recapYear, this.data.recapMonth) ? 1 : -1
+    }
     if (selectionChanged) {
       this.closeAlbumViewer()
       this.stopRecapPull()
@@ -6048,9 +6156,14 @@ Page({
       recapPhotoListAvailable: !needsRefresh && this.canOpenRecapPhotoList(cached),
       recapPhotoCanResume: Boolean(readRecapPhotoPosition(owner, key)),
       recapMemoriesFromCache: !hasPreview && recapMemories.length > 0,
+      ...(typeof cached?.previewVersion === 'number'
+        ? { recapTimelineVersion: cached.previewVersion }
+        : typeof this.timelineVersion === 'number'
+          ? { recapTimelineVersion: this.timelineVersion }
+          : {}),
       ...(hasPreview ? this.recapDiaryData(recapMemories, recapStats) : this.recapMemoryData(recapMemories, recapStats)),
     })
-    if (this.data.viewMode === 'recap') void this.loadYearHeatmap(year)
+    if (this.data.viewMode === 'recap') this.beginYearImprintLoad(true)
     const isCurrent = () => revision === this.secondaryRevision && this.data.viewMode === 'recap' &&
       this.currentLikeOwner() === owner
     // Join an active retry before it can settle during the swipe delay.
@@ -6115,6 +6228,7 @@ Page({
       secondaryError: [...errors, errors.length && showingCache && '当前显示该月缓存'].filter(Boolean).join('。'),
       recapStatsFailed: Boolean(statsError), recapPreviewFailed: Boolean(previewError),
       recapTotalsChanged: totalsChanged,
+      ...(typeof snapshot.previewVersion === 'number' ? { recapTimelineVersion: snapshot.previewVersion } : {}),
     })
     this.syncRecapAlbumCovers()
     const sameDayStatus = snapshot.recapStats?.sameDayStatus
@@ -6125,9 +6239,34 @@ Page({
     if (!force && !errors.length) this.scheduleRecapWarmup(year, month, owner)
   },
 
-  makeAlbumWindow(photos: AlbumPhoto[], scrollTop: number, appended: AlbumPhoto[] = []): AlbumWindow | null {
-    const count = photos.length + appended.length
-    if (count <= ALBUM_WINDOW_THRESHOLD || !wx.createSelectorQuery) return null
+  resetAlbumPhotos(photos: AlbumPhoto[] = []) {
+    this.clearAlbumReturnHighlight(false)
+    this.feedAlbumPhotos = photos
+    this.albumIndex = new Map<string, number>()
+    photos.forEach((photo, index) => this.albumIndex.set(photo.key, index))
+    return { feedAlbumCount: photos.length, albumReturnedKey: '', albumWindow: this.makeAlbumWindow(photos, this.pageScrollTop) }
+  },
+
+  appendAlbumPhotos(photos: AlbumPhoto[]) {
+    for (const photo of photos) {
+      this.albumIndex.set(photo.key, this.feedAlbumPhotos.length)
+      this.feedAlbumPhotos.push(photo)
+    }
+  },
+
+  albumSkipFlags(index: number, hasMore: boolean) {
+    const photos = this.feedAlbumPhotos
+    const id = photos[index].id
+    return {
+      canSkipPrevious: photos[index - 1]?.id === id && photos[0].id !== id,
+      canSkipNext: photos[index + 1]?.id === id && (hasMore || photos[photos.length - 1].id !== id),
+    }
+  },
+
+  makeAlbumWindow(photos: AlbumPhoto[], scrollTop: number): AlbumWindow | null {
+    const count = photos.length
+    if (!count) return null
+    if (count <= ALBUM_WINDOW_THRESHOLD) return { start: 0, photos: photos.slice(), top: 0, bottom: 0 }
     const layout = this.albumGridLayout
     const rows = Math.ceil(count / ALBUM_COLUMNS)
     const row = layout ? Math.max(0, Math.floor((scrollTop - layout.top) / layout.pitch)) : 0
@@ -6138,7 +6277,7 @@ Page({
     const start = startRow * ALBUM_COLUMNS
     const end = endRow * ALBUM_COLUMNS
     return {
-      start, photos: photos.slice(start, end).concat(appended.slice(Math.max(0, start - photos.length), Math.max(0, end - photos.length))),
+      start, photos: photos.slice(start, end),
       top: startRow * (layout?.pitch ?? 0), bottom: (rows - endRow) * (layout?.pitch ?? 0),
     }
   },
@@ -6146,14 +6285,14 @@ Page({
   updateAlbumWindow(scrollTop?: number) {
     scrollTop ??= this.pageScrollTop
     if (this.data.viewMode !== 'timeline' || !this.data.photoAlbumMode || this.data.mediaFilter !== 'image' ||
-        this.data.feedAlbumPhotos.length <= ALBUM_WINDOW_THRESHOLD) return
+        this.feedAlbumPhotos.length <= ALBUM_WINDOW_THRESHOLD) return
     const current = this.data.albumWindow
     // Keep the rendered rows and spacers until their new origin has been measured.
     if (current && !this.albumGridLayout) {
       void this.measureAlbumGrid()
       return
     }
-    const next = this.makeAlbumWindow(this.data.feedAlbumPhotos, scrollTop)
+    const next = this.makeAlbumWindow(this.feedAlbumPhotos, scrollTop)
     if (next && (next.start !== current?.start || next.top !== current?.top || next.bottom !== current?.bottom ||
         next.photos.length !== current?.photos.length)) this.setData({ albumWindow: next })
     if (!this.albumGridLayout) void this.measureAlbumGrid()
@@ -6161,7 +6300,7 @@ Page({
 
   measureAlbumGrid(): Promise<AlbumGridLayout | null> {
     if (!wx.createSelectorQuery || this.data.viewMode !== 'timeline' ||
-        !this.data.photoAlbumMode || this.data.feedAlbumPhotos.length <= ALBUM_WINDOW_THRESHOLD) {
+        !this.data.photoAlbumMode || this.feedAlbumPhotos.length <= ALBUM_WINDOW_THRESHOLD) {
       return Promise.resolve(this.albumGridLayout)
     }
     const { feedRevision, visibilityRevision, viewSwitchRevision } = this
@@ -6198,22 +6337,47 @@ Page({
   },
 
   measureTimeline() {
-    return new Promise<{
+    const gallery = Boolean(this.data.photoAlbumMode && this.data.mediaFilter === 'image' && this.feedAlbumPhotos.length)
+    const key = `${this.timelineLayoutRevision}|${this.feedRevision}|${this.visibilityRevision}|${this.viewSwitchRevision}|${this.data.viewMode}|${gallery}|${this.data.rows.length}|${Boolean(this.data.loadError)}|${Boolean(this.data.loadingMore)}|${Boolean(this.data.loadMoreError)}|${this.data.albumWindow?.start ?? -1}|${this.data.albumWindow?.photos.length ?? 0}`
+    const cached = this.timelineMeasureCache
+    if (cached && cached.key === key && Date.now() - cached.at <= TIMELINE_MEASURE_THROTTLE_MS) {
+      return Promise.resolve(cached.layout)
+    }
+    if (this.timelineMeasurePending?.key === key) {
+      return this.timelineMeasurePending.promise
+    }
+    let resolveMeasure!: (layout: { cards: WechatMiniprogram.BoundingClientRectCallbackResult[]; scrollTop: number } | undefined) => void
+    const promise = new Promise<{
       cards: WechatMiniprogram.BoundingClientRectCallbackResult[]
       scrollTop: number
     } | undefined>(resolve => {
-      if (!wx.createSelectorQuery) return resolve(undefined)
-      const query = wx.createSelectorQuery()
-      const gallery = this.data.photoAlbumMode && this.data.mediaFilter === 'image' && this.data.feedAlbumPhotos.length
-      query.selectAll(gallery ? '#feed-photo-album .photo-album__tile' : '.reel-stream .scene').boundingClientRect()
-      query.selectViewport().scrollOffset()
-      query.exec(([cards, viewport] = []) => {
-        resolve(Array.isArray(cards) && Number.isFinite(viewport?.scrollTop) ? { cards, scrollTop: viewport.scrollTop } : undefined)
-      })
+      resolveMeasure = resolve
     })
+    const pending = { key, promise }
+    this.timelineMeasurePending = pending
+    if (!wx.createSelectorQuery) {
+      this.timelineMeasurePending = null
+      resolveMeasure(undefined)
+      return promise
+    }
+    const query = wx.createSelectorQuery()
+    query.selectAll(gallery ? '#feed-photo-album .photo-album__tile' : '.reel-stream .scene').boundingClientRect()
+    query.selectViewport().scrollOffset()
+    query.exec(([cards, viewport] = []) => {
+      if (this.timelineMeasurePending === pending) this.timelineMeasurePending = null
+      const layout = Array.isArray(cards) && Number.isFinite(viewport?.scrollTop)
+        ? { cards, scrollTop: viewport.scrollTop } : undefined
+      if (layout) this.timelineMeasureCache = { key, at: Date.now(), layout }
+      resolveMeasure(layout)
+    })
+    return promise
   },
 
   async captureTimelineAnchor(preferredId?: string, photoKey?: string): Promise<TimelineAnchor | undefined> {
+    if (!preferredId && !photoKey && this.pageScrollTop <= 0 &&
+        this.timelineMeasureCache?.layout && this.timelineMeasureCache.layout.scrollTop <= 0) {
+      return
+    }
     const layout = await this.measureTimeline()
     if (!layout || (layout.scrollTop <= 0 && !preferredId && !photoKey)) return
     const firstVisible = layout.cards.findIndex(card => card.bottom > 0 && card.dataset?.id)
@@ -6229,8 +6393,8 @@ Page({
     }))
     const grid = this.albumGridLayout
     if (photoKey && !preferred && grid && this.data.albumWindow) {
-      const index = this.data.feedAlbumPhotos.findIndex(photo => photo.key === photoKey)
-      if (index >= 0) measured.unshift({ id: this.data.feedAlbumPhotos[index].id, photoKey,
+      const index = this.albumIndex.get(photoKey) ?? -1
+      if (index >= 0) measured.unshift({ id: this.feedAlbumPhotos[index].id, photoKey,
         top: grid.top + Math.floor(index / ALBUM_COLUMNS) * grid.pitch - layout.scrollTop })
     }
     return { scrollTop: layout.scrollTop, candidates: measured }
@@ -6252,7 +6416,7 @@ Page({
       if (grid && layout) {
         for (const card of anchor.candidates) {
           if (!card.photoKey || byPhotoKey.has(card.photoKey)) continue
-          const index = this.data.feedAlbumPhotos.findIndex(photo => photo.key === card.photoKey)
+          const index = this.albumIndex.get(card.photoKey) ?? -1
           if (index >= 0) byPhotoKey.set(card.photoKey, grid.top + Math.floor(index / ALBUM_COLUMNS) * grid.pitch - layout.scrollTop)
         }
       }
@@ -6263,6 +6427,8 @@ Page({
     consumeMomentsScrollTop()
     const scrollChanged = layout ? Math.abs(scrollTop - layout.scrollTop) >= 1 : scrollTop > 0
     if (reapplyScroll || scrollChanged) {
+      this.timelineLayoutRevision++
+      this.timelineMeasureCache = null
       this.updateAlbumWindow(scrollTop)
       wx.pageScrollTo({ scrollTop, duration: 0 })
     }
@@ -6407,18 +6573,20 @@ Page({
   syncAlbumViewer() {
     const viewer = this.data.albumViewer
     if (!viewer) return
-    const index = this.data.feedAlbumPhotos.findIndex(photo => photo.key === viewer.photo.key)
+    const index = this.albumIndex.get(viewer.photo.key) ?? -1
     if (index < 0 || this.data.deletedMoments[viewer.photo.id] || this.data.pendingPlaceScenes[viewer.photo.id]) {
       this.closeAlbumViewer()
     } else {
-      const photo = this.data.feedAlbumPhotos[index]
+      const photo = this.feedAlbumPhotos[index]
       const dayDate = this.albumDayDate(photo)
-      this.setData({ 'albumViewer.index': index, 'albumViewer.photo': photo, 'albumViewer.dayDate': dayDate,
+      this.setData({ albumViewer: { ...viewer, photo, index, dayDate, ...this.albumSkipFlags(index, this.data.hasMore) },
         ...(this.data.albumDayPanel?.date !== dayDate ? { albumDayPanel: null } : {}) })
     }
   },
 
   setAlbumTabBarHidden(hidden: boolean) {
+    // The boundary timer reuses the last chrome options registered for this page.
+    syncTheme(this, { skipNavColor: hidden })
     if (hidden) {
       wx.setNavigationBarColor?.({ frontColor: '#ffffff', backgroundColor: '#141210' })
       if (this.albumTabBar) return
@@ -6429,23 +6597,78 @@ Page({
     } else {
       this.albumTabBar?.setHidden(false)
       this.albumTabBar = null
-      if (typeof wx.setNavigationBarColor === 'function') applyThemeChrome()
     }
   },
 
-  closeAlbumViewer() {
+  clearAlbumLoading() {
+    if (this.albumLoadingTimer !== undefined) clearTimeout(this.albumLoadingTimer)
+    this.albumLoadingTimer = undefined
+  },
+
+  delayAlbumLoading(attempt: number) {
+    this.clearAlbumLoading()
+    this.albumLoadingTimer = setTimeout(() => {
+      this.albumLoadingTimer = undefined
+      const viewer = this.data.albumViewer
+      if (this.pageVisible && !this.unloaded && viewer?.attempt === attempt && viewer.state === 'loading') {
+        this.setData({ 'albumViewer.showLoading': true })
+      }
+    }, 250)
+  },
+
+  clearAlbumReturnHighlight(clearData = true) {
+    this.albumReturnHighlightToken++
+    if (this.albumReturnHighlightTimer !== undefined) {
+      clearTimeout(this.albumReturnHighlightTimer)
+      this.albumReturnHighlightTimer = undefined
+    }
+    if (clearData && this.data.albumReturnedKey) this.setData({ albumReturnedKey: '' })
+  },
+
+  armAlbumReturnHighlightTimer(key: string) {
+    const token = ++this.albumReturnHighlightToken
+    if (this.albumReturnHighlightTimer !== undefined) clearTimeout(this.albumReturnHighlightTimer)
+    const timer = setTimeout(() => {
+      if (this.albumReturnHighlightTimer !== timer) return
+      this.albumReturnHighlightTimer = undefined
+      if (!this.unloaded && this.albumReturnHighlightToken === token && this.data.albumReturnedKey === key) {
+        this.setData({ albumReturnedKey: '' })
+      }
+    }, 800)
+    this.albumReturnHighlightTimer = timer
+    const handle = timer as ReturnType<typeof setTimeout> & { unref?: () => void }
+    handle.unref?.()
+  },
+
+  closeAlbumViewer(returnedKey = '') {
+    this.clearAlbumLoading()
+    this.clearAlbumReturnHighlight(false)
     this.albumNativePreview = null
     this.albumTouchStart = null
     this.albumReturn = null
     this.albumReturnRetry = null
     if (this.data.albumViewer) {
       this.setAlbumTabBarHidden(false)
-      this.setData({ albumViewer: null, albumDayPanel: null })
+      this.setData({
+        albumViewer: null,
+        albumDayPanel: null,
+        ...(returnedKey ? { albumReturnedKey: returnedKey } : this.data.albumReturnedKey ? { albumReturnedKey: '' } : {}),
+      })
+      if (returnedKey) this.armAlbumReturnHighlightTimer(returnedKey)
+    } else if (this.data.albumReturnedKey) {
+      this.setData({ albumReturnedKey: '' })
     }
   },
 
   onCloseAlbumViewer(e: WechatMiniprogram.BaseEvent) {
-    if (this.isAlbumViewerAction(e)) this.closeAlbumViewer()
+    if (!this.isAlbumViewerAction(e)) return
+    const viewer = this.data.albumViewer
+    const returnedKey = viewer && viewer.state === 'ready' && !this.data.albumDayPanel &&
+      this.data.viewMode === 'timeline' && this.data.photoAlbumMode && this.data.mediaFilter === 'image' &&
+      !this.data.deletedMoments[viewer.photo.id] && !this.data.pendingPlaceScenes[viewer.photo.id] &&
+      this.data.albumWindow?.photos.some(item => item.key === viewer.photo.key)
+      ? viewer.photo.key : ''
+    this.closeAlbumViewer(returnedKey)
   },
 
   onShowAllAlbumMemories(e: WechatMiniprogram.BaseEvent) {
@@ -6559,8 +6782,8 @@ Page({
   },
 
   async restoreAlbumDayTimeline(saved: AlbumDayTimelineReturn, canRestore: () => boolean) {
-    const index = this.data.feedAlbumPhotos.findIndex(photo => photo.key === saved.photoKey)
-    if (index < 0 || this.data.albumViewer || this.albumDayDate(this.data.feedAlbumPhotos[index]) !== saved.panel.date) return
+    const index = this.albumIndex.get(saved.photoKey) ?? -1
+    if (index < 0 || this.data.albumViewer || this.albumDayDate(this.feedAlbumPhotos[index]) !== saved.panel.date) return
     const viewerAttempt = this.albumPhotoAttempt + 1
     const showing = this.showAlbumPhoto(index)
     if (!this.isCurrentAlbumViewer(viewerAttempt)) return
@@ -6624,14 +6847,14 @@ Page({
       return this.openRecapPhotoList(e, { photoKey, skip: Infinity })
     }
     if (!this.isCurrentTimelineFilterAction(e) || this.likeOwner !== this.currentLikeOwner()) return
-    const index = this.data.feedAlbumPhotos.findIndex(photo => photo.key === photoKey &&
-      !this.data.deletedMoments[photo.id] && !this.data.pendingPlaceScenes[photo.id])
+    const index = this.albumIndex.get(photoKey) ?? -1
     if (index >= 0) return this.showAlbumPhoto(index)
   },
 
   async showAlbumPhoto(index: number) {
-    const photo = this.data.feedAlbumPhotos[index]
+    const photo = this.feedAlbumPhotos[index]
     if (!photo || this.data.albumDayPanel || this.data.deletedMoments[photo.id] || this.data.pendingPlaceScenes[photo.id]) return
+    this.clearAlbumReturnHighlight()
     const attempt = ++this.albumPhotoAttempt
     this.albumNativePreview = null
     const scope = captureCoupleWriteSession()
@@ -6643,8 +6866,10 @@ Page({
     if (opening) this.setAlbumTabBarHidden(true)
     this.setData({
       albumViewer: { photo, index, url: fromCloud ? cachedUrl : original, state: 'loading', attempt, dayDate,
+        showLoading: false, ...this.albumSkipFlags(index, this.data.hasMore),
         navHeight: this.data.albumViewer?.navHeight ?? this.getMomentsNavHeight() },
     })
+    this.delayAlbumLoading(attempt)
     if (dayDate && this.likeOwner && this.likeOwner === this.currentLikeOwner() && this.data.skip > 0) {
       const position: RecapPhotoPosition = {
         owner: this.likeOwner, monthKey: dayDate.slice(0, 7), photoKey: photo.key, skip: this.data.skip,
@@ -6654,7 +6879,7 @@ Page({
     const pendingUrl = fromCloud && !cachedUrl
       ? resolveCloudUrls([original]).then(urls => urls[original] || '', () => '')
       : null
-    const photos = this.data.feedAlbumPhotos
+    const photos = this.feedAlbumPhotos
     const neighbors = new Set<string>()
     for (const neighbor of [photos[index - 1], photos[index + 1]]) {
       if (neighbor?.original.startsWith('cloud://') && neighbor.original !== original && !peekCachedUrl(neighbor.original)) {
@@ -6665,6 +6890,7 @@ Page({
     if (!pendingUrl) return
     const url = await pendingUrl
     if (!scope.getCurrent() || this.unloaded || this.data.albumViewer?.attempt !== attempt) return
+    if (!url) this.clearAlbumLoading()
     this.setData({ 'albumViewer.url': url, 'albumViewer.state': url ? 'loading' : 'failed' })
   },
 
@@ -6678,7 +6904,9 @@ Page({
   },
 
   onAlbumPhotoLoad(e: WechatMiniprogram.BaseEvent) {
-    if (this.albumImageForEvent(e)) this.setData({ 'albumViewer.state': 'ready' })
+    if (!this.albumImageForEvent(e)) return
+    this.clearAlbumLoading()
+    this.setData({ 'albumViewer.state': 'ready', 'albumViewer.showLoading': false })
   },
 
   onPreviewAlbumPhoto(e: WechatMiniprogram.BaseEvent) {
@@ -6715,13 +6943,14 @@ Page({
     if (viewer.photo.original.startsWith('cloud://') && peekCachedUrl(viewer.photo.original) === viewer.url) {
       invalidateCachedUrl(viewer.photo.original)
     }
-    this.setData({ albumViewer: { ...viewer, url: '', state: 'failed' } })
+    this.clearAlbumLoading()
+    this.setData({ albumViewer: { ...viewer, url: '', state: 'failed', showLoading: false } })
   },
 
   onRetryAlbumPhoto(e: WechatMiniprogram.BaseEvent) {
     const viewer = this.data.albumViewer
     if (!viewer || viewer.state !== 'failed' || !this.isAlbumViewerAction(e)) return
-    const index = this.data.feedAlbumPhotos.findIndex(photo => photo.key === viewer.photo.key)
+    const index = this.albumIndex.get(viewer.photo.key) ?? -1
     if (index >= 0) return this.showAlbumPhoto(index)
   },
 
@@ -6734,10 +6963,10 @@ Page({
     const viewer = this.data.albumViewer
     if (!viewer || this.data.loading || this.data.loadingMore) return
     const next = () => {
-      const index = this.data.feedAlbumPhotos.findIndex(photo => photo.key === viewer.photo.key)
+      const index = this.albumIndex.get(viewer.photo.key) ?? -1
       if (index < 0) return -1
-      for (let i = index + step; i >= 0 && i < this.data.feedAlbumPhotos.length; i += step) {
-        const { id } = this.data.feedAlbumPhotos[i]
+      for (let i = index + step; i >= 0 && i < this.feedAlbumPhotos.length; i += step) {
+        const { id } = this.feedAlbumPhotos[i]
         if ((!skipSource || id !== viewer.photo.id) && !this.data.deletedMoments[id] && !this.data.pendingPlaceScenes[id]) return i
       }
       return -1
@@ -6781,7 +7010,7 @@ Page({
   onOpenAlbumOriginal(e: WechatMiniprogram.BaseEvent) {
     const viewer = this.data.albumViewer
     if (!viewer || !this.isAlbumViewerAction(e) ||
-        !this.data.feedAlbumPhotos.some(photo => photo.key === viewer.photo.key) || this.data.deletedMoments[viewer.photo.id] ||
+        !this.albumIndex.has(viewer.photo.key) || this.data.deletedMoments[viewer.photo.id] ||
         this.data.pendingPlaceScenes[viewer.photo.id]) return
     const filters = this.feedFilters()
     this.rememberAlbumReturn(viewer, filters)
@@ -7104,7 +7333,7 @@ Page({
     const pending = this.data.pendingPlaceScenes[id]
     const moment = this.rawMoments.find(item => item.id === id)
     if (pending === true || pending === 'deleted' || !moment) return
-    if (moment.capsuleLocked) {
+    if (moment.capsuleLocked && capsuleCountdown(moment, todayKey()) !== 0) {
       lightHaptic()
       const date = moment.unlockDate?.replace(/-/g, '.')
       wx.showToast({ title: date ? `这封信将在 ${date} 拆封` : '这封信还未到拆封日', icon: 'none' })
@@ -7474,6 +7703,7 @@ Page({
 
   decorateTimelineRows(rows: TimelineRow[], items: Moment[], keyword: string, offset = 0): LikeTimelineRow[] {
     let position = offset
+    const day = todayKey()
     const momentsById = new Map(items.map(item => [item.id, item]))
     const pattern = keyword ? new RegExp(keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') : undefined
     return rows.map(row => {
@@ -7502,8 +7732,7 @@ Page({
         ...row,
         ...(decorated ? { scene: { ...scene, capsuleLocked, capsuleUnlocked, voiceOnly,
           ...(mood ? { moodLabel: mood.label, moodIcon: mood.icon } : {}),
-          ...(capsuleLocked && moment ? { momentDate: momentDateOf(moment).replace(/-/g, '.'),
-            capsuleDaysLeft: moment.capsuleDaysLeft ?? 0, unlockDate: moment.unlockDate?.replace(/-/g, '.') ?? '' } : {}),
+          ...(capsuleLocked && moment ? { capsuleDaysLeft: capsuleCountdown(moment, day), unlockDate: moment.unlockDate?.replace(/-/g, '.') ?? '' } : {}),
           ...(voiceOnly ? { voiceExcerpt: Array.from(caption).slice(0, 88).join('') + (Array.from(caption).length > 88 ? '…' : '') } : {}),
         } } : {}),
         ...(filmstripCount !== undefined ? { filmstripCount } : {}),
@@ -7524,11 +7753,14 @@ Page({
   onCinemaImageLoad(e: WechatMiniprogram.ImageLoad) {
     const { id, src } = e.currentTarget.dataset
     const { width, height } = e.detail
-    if (!(width > 0 && height > width && height <= width * 2)) return
+    if (!src || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return
     const index = this.data.rows.findIndex(row => row.type === 'moment' && row.scene.id === id && row.scene.coverUrl === src)
-    if (index < 0 || this.data.rows[index].cinemaFit?.src === src) return
-    // Ordinary portraits fit inside the frame. Very tall scans keep the full width and crop at the foot.
-    this.setData({ [`rows[${index}].cinemaFit`]: { src, width: Math.floor(680 * width / height) } })
+    if (index < 0 || this.data.rows[index].cinemaReadySrc === src || this.data.rows[index].cinemaFailedSrc === src) return
+    const patch: WechatMiniprogram.IAnyObject = { [`rows[${index}].cinemaReadySrc`]: src }
+    if (height > width && height <= width * 2) {
+      patch[`rows[${index}].cinemaFit`] = { src, width: Math.floor(680 * width / height) }
+    }
+    this.setData(patch)
   },
 
   onCinemaImageError(e: WechatMiniprogram.BaseEvent) {

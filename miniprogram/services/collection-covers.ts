@@ -1,6 +1,6 @@
 import { callOurs, followMomentChanges } from './cloud-api'
 import { captureCoupleWriteSession, getSession } from './session'
-import { resolveCloudUrls, seedCachedUrls } from '../utils/cloud-url-cache'
+import { invalidateCachedUrl, peekCachedUrl, resolveCloudUrls, seedCachedUrls } from '../utils/cloud-url-cache'
 
 type Source = { id: string; excerpt: string; src: string; original?: string; fileID?: string }
 export type CollectionCover = { excerpt: string; src: string; original: string; stored: boolean; readonly fileID?: string }
@@ -11,6 +11,14 @@ let scope = ''
 let activeCapture: ReturnType<typeof captureCoupleWriteSession> | null = null
 let pending = new Map<string, PendingCover>()
 let inFlight = new Map<string, PendingCover>()
+
+// An old image error must not evict a newer receipt or interrupt other readers.
+export function discardFailedCover(id: string, version: number, failed: CollectionCover): void {
+  const key = `${id}:${version}`
+  if (cache.get(key)?.value !== failed) return
+  cache.delete(key)
+  if (failed.fileID && peekCachedUrl(failed.fileID) === failed.src) invalidateCachedUrl(failed.fileID)
+}
 
 export function invalidateCollectionCover(momentId?: string): void {
   for (const [key, entry] of cache) {

@@ -674,7 +674,7 @@ export async function addMoment(
     onProgress?.(reportedProgress, hint)
   }
   const hasUpload = countLocalUploads(input) > 0
-  if (hasUpload) tick(2, '准备上传…')
+  if (hasUpload && !confirmOnly) tick(2, '准备上传…')
 
   const session = requireSession()
   const cid = session.coupleId!
@@ -696,7 +696,7 @@ export async function addMoment(
       confirmOnly ? { canRetry: canConfirm } : undefined)
     if (!canConfirm()) throw new Error('空间或账号已变化，请重新打开草稿')
     ensureUploadActive()
-    tick(3, '检查发布条件…')
+    if (!confirmOnly) tick(3, '检查发布条件…')
     if (previous !== null) {
       if (!previous?.id) throw new Error('保存结果未确认，请重试')
       sent = true
@@ -718,7 +718,7 @@ export async function addMoment(
     }
     if (confirmOnly) {
       onCreateState?.('notFound')
-      throw new Error('暂未查到发布结果，已保留草稿，请稍后重试')
+      throw new Error('暂未查到发布结果，已保留草稿，可重新提交这份回忆')
     }
     if (blockedCreateReason) {
       onCreateState?.('correctable')

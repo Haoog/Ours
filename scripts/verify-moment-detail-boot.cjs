@@ -15,8 +15,8 @@ const { loadCloud, post } = require('./verify-map-boundaries.cjs')
 const files = [
   'app.ts', 'services/cloud-api.ts', 'services/store.ts', 'services/media-upload.ts', 'services/session.ts', 'services/page-boot.ts',
   'services/moments-list-state.ts', 'services/date.ts', 'services/compose-draft.ts', 'utils/moment-time.ts', 'utils/truncate-text.ts',
-  'services/format.ts', 'pages/compose/compose.ts', 'pages/compose/compose-store.ts', 'pages/moment-detail/moment-detail.ts', 'pages/moments/moments.ts',
-  'utils/cloud-url-cache.ts', 'utils/tags.ts',
+  'services/format.ts', 'pages/compose/compose.ts', 'pages/compose/compose-store.ts', 'pages/compose/compose-draft-writer.ts', 'pages/moment-detail/moment-detail.ts', 'pages/moments/moments.ts',
+  'utils/cloud-url-cache.ts', 'utils/tags.ts', 'pages/moment-detail/detail-store.ts',
 ]
 const sources = new Map(files.map(file => [file, ts.transpileModule(
   fs.readFileSync(path.join(__dirname, '../miniprogram', file), 'utf8'),
@@ -76,7 +76,7 @@ function mount({
     getStorageSync: key => storage.get(key),
     setStorageSync: (key, value) => storage.set(key, value),
     removeStorageSync: key => storage.delete(key),
-    reLaunch: ({ url }) => redirects.push(url),
+    reLaunch: ({ url, success }) => { redirects.push(url); success?.() },
     showShareMenu: ({ menus }) => shareMenus.push(['show', ...menus]),
     hideShareMenu: ({ menus }) => shareMenus.push(['hide', ...menus]),
     showModal: modal => {
@@ -167,6 +167,10 @@ function mount({
     '../../services/cloud-api': cloudApi, '../../services/session': session, '../../services/store': store,
     '../../services/media-upload': mediaUpload, '../../services/upload-cleanup': {}, '../../utils/async-pool': {},
   }, { Error })
+  const detailStore = invokeCloud && load('pages/moment-detail/detail-store.ts', {
+    '../../services/cloud-api': cloudApi, '../../services/session': session, '../../services/store': store,
+    '../../utils/cloud-url-cache': mediaCache,
+  }, { Error })
   let detailDefinition
   load('pages/moment-detail/moment-detail.ts', {
     '../../app': appModule,
@@ -176,7 +180,6 @@ function mount({
     '../../services/theme': { getThemeStyle: () => '', syncTheme() {} },
     '../../services/store': {
       getIdentity, getCouple,
-      getMomentDetail: aggregate ? store.getMomentDetail : undefined,
       peekCachedUrl: store?.peekCachedUrl,
       getAnniversaryScope: () => JSON.stringify([getIdentity().openid, getCouple()?.id]),
       getMoment(id, options) {
@@ -184,19 +187,22 @@ function mount({
         return store ? store.getMoment(id, options) : getMoment(id)
       },
       listMomentsPage: store?.listMomentsPage,
+      getMomentLikes: aggregate ? store.getMomentLikes : async () => ({ count: 1, likedByB: true }),
+    },
+    './detail-store': {
+      getMomentDetail: aggregate ? detailStore.getMomentDetail : undefined,
       commentDraftKey: id => {
         const { openid, coupleId } = session.requireSession()
         return JSON.stringify([openid, coupleId, id])
       },
-      listCommentsPage: aggregate ? store.listCommentsPage : async id => ({ items: await listComments(id), nextCursor: null }),
-      getMomentLikes: aggregate ? store.getMomentLikes : async () => ({ count: 1, likedByB: true }),
+      listCommentsPage: aggregate ? detailStore.listCommentsPage : async id => ({ items: await listComments(id), nextCursor: null }),
       getMomentNeighbors(id, tag, hint, options) {
         neighborReads.push([id, tag])
-        return getNeighbors ? getNeighbors(id, tag) : store.getMomentNeighbors(id, tag, hint, options)
+        return getNeighbors ? getNeighbors(id, tag) : detailStore.getMomentNeighbors(id, tag, hint, options)
       },
       deleteMoment(id, options) {
         deletes.push(id)
-        return deleteMoment ? deleteMoment(id) : store?.deleteMoment(id, options)
+        return deleteMoment ? deleteMoment(id) : detailStore?.deleteMoment(id, options)
       },
     },
     '../../services/format': load('services/format.ts', {}, { Date: clock }),
@@ -245,7 +251,7 @@ function mount({
         scenesFromMoments: items => items.map(({ id, content }) => ({ id, content })),
       },
       '../../utils/moment-time': timing, '../../services/date': dates,
-      '../../components/footprint-map/place-labels': load('components/footprint-map/place-labels.ts', {}),
+      '../../utils/place-labels': load('utils/place-labels.ts', {}),
     }, { Page(definition) { timeline = definition }, Error, setTimeout: timelineTimer, clearTimeout() {} })
     timeline.setData = (patch, onRender) => {
       for (const [key, value] of Object.entries(patch)) {
@@ -258,6 +264,9 @@ function mount({
     return timeline
   }
   const composeDraft = load('services/compose-draft.ts', { './session': session, './date': dates })
+  const composeDraftWriter = load('pages/compose/compose-draft-writer.ts', {
+    '../../services/date': dates, '../../services/compose-draft': composeDraft,
+  })
   function mountCompose({ getMoment = store?.getMoment, updateMoment = composeStore?.updateMoment, addMoment,
     navigateBack, chooseLocation, tags = [], useRealDraft = false }) {
     let compose
@@ -277,6 +286,12 @@ function mount({
       '../../services/compose-draft': useRealDraft ? composeDraft : {
         newPublishId: () => 'synthetic-edit', readComposeDraft: () => null,
         waitForComposeDraftSave: async () => {}, saveComposeDraft: async () => {}, clearComposeDraft() {},
+      },
+      './compose-draft-writer': useRealDraft ? composeDraftWriter : {
+        newPublishId: () => 'synthetic-edit', saveComposeDraft: async () => {}, clearComposeDraft() {},
+        hasLegacyComposeDraft: () => false, hasUnavailableComposeDraftMedia: () => false,
+        recoverComposeDraftPhoto: (_id, src) => src, protectComposePublishRequest() {},
+        captureLateComposeVoice() {}, importLegacyComposeDraft: async () => null, queueUnchangedComposeDraftRemoval() {},
       },
       '../../services/date': dates,
       '../../utils/moment-time': timing,

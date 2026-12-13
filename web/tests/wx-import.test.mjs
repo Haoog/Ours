@@ -127,6 +127,50 @@ function withMedia() {
   return records;
 }
 
+await test('space cover is an optional ZIP entry and never becomes a memory attachment', async () => {
+  const records = emptyRecords();
+  const derivative = 'cloud://example.bucket/covers/local-test/page.jpg';
+  const original = Buffer.from([0xff, 0xd8, 0xff, 1, 0xff, 0xd9]);
+  const page = Buffer.from([0xff, 0xd8, 0xff, 2, 0xff, 0xd9]);
+  records.moments.push({ _id: 'm1', coupleId: 'local-test', kind: 'post', createdAt: 1700000000000,
+    images: [photoID], mediaItems: 1, mediaBytes: original.length });
+  records.space.cover = { fileID: derivative, source: 'moment', sourceMomentId: 'm1', sourceImageFileID: photoID };
+  const manifest = [entry(photoID, 0, original), entry(derivative, 1, page)];
+  const generated = await realVolumes(records, manifest, [manifest], new Map([[photoID, original], [derivative, page]]));
+  const complete = await parseWxBackup(blobs(generated));
+  assert.equal(complete.checks.allKnownMediaReferencesPresent, true);
+  assert.deepEqual(Buffer.from(await complete.mediaByFileID.get(derivative).arrayBuffer()), page);
+  const media = [{ path: manifest[0].path, content: original }];
+  for (const zip of [volume({ records, manifest, media, missing: [manifest[1]] }), volume({ records, manifest, media }),
+    volume({ records, manifest: manifest.slice(0, 1), media })]) {
+    const parsed = await parseWxBackup(blobs([zip]));
+    assert.equal(parsed.checks.allKnownMediaReferencesPresent, false);
+    assert.match(parsed.warnings.join(' '), /跳过空间扉页封面/);
+    for (const data of [complete, parsed]) {
+      const { ready, skipped, omitted } = await prepareWxMemories(data);
+      assert.equal(omitted.spaceCover, 1);
+      assert.equal(skipped.length, 0);
+      assert.equal(ready.length, 1);
+      assert.equal(ready[0].memory.media.length, 1);
+      assert.deepEqual(Buffer.from(await ready[0].memory.media[0].blob.arrayBuffer()), original);
+    }
+  }
+  await rejects([volume({ records, manifest, missing: [manifest[0]] })], 'PARTS');
+  await rejects([volume({ records, manifest })], 'MEDIA');
+  records.moments[0].images = [derivative];
+  await rejects([volume({ records, manifest: [entry(derivative, 0, page)] })], 'MEDIA');
+  records.moments[0].images = [photoID];
+  const mismatchedCover = emptyRecords();
+  mismatchedCover.moments.push({ _id: 'm1', coupleId: 'local-test', images: [photoID] });
+  mismatchedCover.space.cover = { fileID: 'cloud://example.bucket/covers/other-space/page.jpg', source: 'album' };
+  await rejects([volume({ records: mismatchedCover, manifest: manifest.slice(0, 1), media })], 'MEDIA', /来源空间不一致/);
+  records.space.cover = null;
+  await rejects([volume({ records, manifest, media })], 'MEDIA');
+  const legacy = await parseWxBackup(blobs([volume({ records, manifest: manifest.slice(0, 1), media })]));
+  assert.equal((await prepareWxMemories(legacy)).omitted.spaceCover, undefined);
+  assert.doesNotMatch(legacy.warnings.join(' '), /空间扉页/);
+});
+
 await test('legacy list previews are optional and never become a second web photo', async () => {
   const records = emptyRecords();
   const previewID = 'cloud://example/memory/previews/photo.jpg';
@@ -259,11 +303,38 @@ await test('known media references are complete, unambiguous and offline', async
   await rejects([volume({ records: malformed })], 'MEDIA', /无法识别/);
   for (const incomplete of [
     { images: [null] }, { images: [''] }, { videos: [null] }, { voices: [{}] },
-    { livePhotos: [{}] }, { livePhotos: [{ cover: photoID }] },
   ]) {
     const incompleteRecords = emptyRecords(); incompleteRecords.moments.push(incomplete);
     await rejects([volume({ records: incompleteRecords })], 'MEDIA', /缺少文件引用/);
   }
+  // B11: livePhotos tracks are optional; missing live track degrades without failing normal backups,
+  // while standard images remain strictly required.
+  const livePhotoBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]);
+  const liveVideoID = 'cloud://example/memory/live-missing.mp4';
+  const liveRecords = emptyRecords();
+  liveRecords.moments.push({
+    _id: 'live-degrade', coupleId: 'local-test', kind: 'post', createdAt: 1700000000000,
+    images: [photoID], livePhotos: [{ cover: photoID, video: liveVideoID }],
+  });
+  const liveManifest = [entry(photoID, 0, livePhotoBytes), entry(liveVideoID, 1, 'mp4-bytes')];
+  const liveDegradedZip = volume({
+    records: liveRecords, manifest: liveManifest,
+    media: [{ path: liveManifest[0].path, content: livePhotoBytes }],
+    missing: [liveManifest[1]],
+  });
+  const liveParsed = await parseWxBackup(blobs([liveDegradedZip]));
+  assert.equal(liveParsed.checks.allKnownMediaReferencesPresent, false);
+  const livePrepared = await prepareWxMemories(liveParsed);
+  assert.equal(livePrepared.ready.length, 1);
+  assert.equal(livePrepared.omitted.livePhotoTracks, 1);
+  // If the standard photo is also missing, ZIP import must still reject.
+  await rejects([volume({
+    records: liveRecords, manifest: liveManifest,
+    missing: [liveManifest[0], liveManifest[1]],
+  })], 'PARTS', /有 1 个媒体缺失/);
+  const invalidLiveRecords = emptyRecords();
+  invalidLiveRecords.moments.push({ livePhotos: [{ cover: 123 }] });
+  await rejects([volume({ records: invalidLiveRecords })], 'MEDIA', /无法识别/);
   const external = emptyRecords(); external.moments.push({ images: ['https://example.invalid/photo.jpg'] });
   await rejects([volume({ records: external })], 'MEDIA', /未打包/);
   const plainText = emptyRecords(); plainText.notes.push({ content: photoID });

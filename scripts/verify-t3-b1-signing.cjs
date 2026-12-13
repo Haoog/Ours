@@ -251,11 +251,11 @@ test('#66 capacity, throttling and invalidation survive a fresh app process', as
   assert.equal(cache.peekCachedUrl(ids[0]), signed(ids[0]))
   assert.equal(await cache.resolveCloudUrl(newcomer), signed(newcomer))
   assert.equal(cache.peekCachedUrl(ids[1]), '')
-  assert.equal(cache.writes, 2, 'persisted eviction removes the old key before the next flush')
+  assert.equal(cache.writes, 1, 'persisted eviction defers disk write until the next debounced flush')
   cache.invalidateCachedUrl(ids[2])
   assert.equal(await cache.resolveCloudUrl(expiresSoon), signed(expiresSoon))
   await cache.advance(5000)
-  assert.equal(cache.writes, 4)
+  assert.equal(cache.writes, 3)
   const persisted = JSON.parse(cache.storage.get(storageKey)).entries
   assert.ok(Object.keys(persisted).length <= 256)
   assert.equal(persisted[expiresSoon], undefined)

@@ -36,7 +36,7 @@ const css = readFileSync(path.join(root, 'pages/moments/moments.wxss'), 'utf8')
 
 const localModules = new Set([
   'services/date', 'services/format', 'utils/async-pool', 'utils/moment-time', 'utils/moments-timeline', 'utils/tags',
-  'utils/haptics', 'utils/truncate-text', 'components/footprint-map/place-labels',
+  'utils/haptics', 'utils/truncate-text', 'utils/place-labels',
 ])
 function loadTs(file, globals = {}, stubs = {}) {
   const source = readFileSync(path.join(root, `${file}.ts`), 'utf8')
@@ -116,6 +116,7 @@ function loadPage(name, wx = {}, store = {}, overrides = {}, clock = {}) {
   }, {
     '../../app': {},
     '../../services/store': store,
+    './detail-store': store,
     '../../services/cloud-api': { getHomeWriteRevision: () => 0 },
     '../../services/page-boot': {},
     '../../services/session': { getSession: () => null },
@@ -145,6 +146,24 @@ function renderCinemaFallback(item, previewUrl) {
   assert.equal(poster.tag, 'wx-image')
   assert.equal(poster.attr.src, previewUrl)
   assert.equal(poster.attr.binderror, 'onCinemaImageError')
+  const dataset = { id: poster.attr['data-id'], src: poster.attr['data-src'] }
+  const load = (width, height, src = dataset.src) => page[poster.attr.bindload]({
+    currentTarget: { dataset: { ...dataset, src } }, detail: { width, height },
+  })
+  const row = page.data.rows.find(row => row.scene?.id === dataset.id)
+  load(0, 10)
+  load(50, 80, 'stale')
+  assert.equal(row.cinemaReadySrc, undefined)
+  for (const [width, height, fit] of [[200, 100], [100, 100], [100, 201], [100, 200, 340], [100, 125, 544]]) {
+    delete row.cinemaReadySrc
+    delete row.cinemaFit
+    load(width, height)
+    assert.equal(row.cinemaReadySrc, previewUrl)
+    assert.equal(row.cinemaFit?.width, fit)
+    const [image] = byClass(renderPage({ rows: page.data.rows }), 'scene__cinema-img--adaptive')
+    assert.match(image.attr.class, /is-ready/)
+    assert.equal(Boolean(image.attr.style), Boolean(fit))
+  }
   page[poster.attr.binderror]({ currentTarget: { dataset: { id: poster.attr['data-id'], src: poster.attr['data-src'] } } })
   const [fallback] = byClass(renderPage({ rows: page.data.rows }), 'scene__cinema-img')
   assert.equal(fallback.tag, 'wx-thumbnail-image')

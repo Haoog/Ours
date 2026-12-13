@@ -23,10 +23,18 @@ function availableMoment(row, coupleId) {
 
 function wishesService({ db, requireMember, optionalDoc, assertSpaceWriteMember, assertTextSafe,
   assertReadSucceeded, assertValidDateKey, todayKey, isLockedCapsule, pickCoverFileID, cloudFileInPath, resolveFileUrls }) {
-  async function listWishes(openid, { coupleId }) {
+  async function listWishes(openid, { coupleId, openOnly = false }) {
     const { couple } = await requireMember(openid, coupleId, ['wishes'])
     const items = couple.wishes || []
     const done = items.filter(item => item.fulfilled)
+    const open = items.filter(item => !item.fulfilled)
+    if (openOnly === true) {
+      return {
+        items: open,
+        version: couple.wishVersion || 0,
+        counts: { total: items.length, open: open.length, done: done.length },
+      }
+    }
     const ids = [...new Set(done.map(item => item.momentId).filter(Boolean))]
     const today = todayKey()
     const sources = new Map()
@@ -114,7 +122,7 @@ function wishesService({ db, requireMember, optionalDoc, assertSpaceWriteMember,
           if (current.fulfilled === fulfilled && (!fulfilled ||
               ((momentId === undefined || current.momentId === momentId) &&
                (fulfilledDate === undefined || current.fulfilledDate === fulfilledDate)))) {
-            return { item: current, version: currentVersion }
+            return { item: current, version: currentVersion, applied: false }
           }
         }
         if (version !== currentVersion) throw new Error('心愿清单版本冲突，请刷新后再试')
@@ -142,6 +150,7 @@ function wishesService({ db, requireMember, optionalDoc, assertSpaceWriteMember,
       const nextVersion = currentVersion + 1
       const result = await spaces.doc(coupleId).update({ data: { wishes: db.command.set(items), wishVersion: nextVersion } })
       assertReadSucceeded(result, 'couples')
+      if (action === 'fulfillWish') return { item, version: nextVersion, applied: true }
       return item ? { item, version: nextVersion } : { ok: true, version: nextVersion }
     })
   }

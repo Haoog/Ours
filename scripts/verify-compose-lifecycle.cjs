@@ -33,7 +33,9 @@ function scenario({ offline = false, saved, edit = false, cloud, disk, measure =
     onStart(callback) { controls.recordStarted = callback },
     onStop(callback) { controls.recordStopped = callback },
     onInterruptionBegin(callback) { controls.recordInterrupted = callback },
-    onError() {}, start() { controls.recordStarts++ }, stop() { controls.recordStops = (controls.recordStops || 0) + 1 },
+    onInterruptionEnd(callback) { controls.recordInterruptionEnded = callback },
+    onError(callback) { controls.recordFailed = callback },
+    start() { controls.recordStarts++ }, stop() { controls.recordStops = (controls.recordStops || 0) + 1 },
   }
   const api = {
     getSession: () => session,
@@ -185,7 +187,7 @@ function scenario({ offline = false, saved, edit = false, cloud, disk, measure =
     const page = {
       ...source,
       data: structuredClone(source.data),
-      setData(values) {
+      setData(values, done) {
         writes.push({ unloaded: this.unloaded })
         if (metrics) {
           const bytes = Buffer.byteLength(JSON.stringify(values), 'utf8')
@@ -200,6 +202,7 @@ function scenario({ offline = false, saved, edit = false, cloud, disk, measure =
           }
         }
         Object.assign(this.data, values)
+        done?.()
       },
     }
     mockComposeExitSheets(page, wx, nativePromise)
@@ -425,7 +428,7 @@ for (const entry of ['publish', 'edit']) {
     }
     assert.match(visible(), /合成写入回执失败/)
     assert.equal(h.readDraft(editing ? 'edit-id' : undefined).content, '写入失败后保留的草稿')
-    assert.equal(text(node('onSubmit')).trim(), editing ? '保存' : '重试确认')
+    assert.equal(text(node('onSubmit')).trim(), editing ? '保存' : '查询保存结果')
     const retry = tap(node('onSubmit'))
     await flush()
     const second = attempts[1]
@@ -452,6 +455,7 @@ for (const entry of ['publish', 'edit']) {
 test('round 103 publish keeps receipt lookup and validation distinct from upload progress', async () => {
   const [, render] = renderDateScenario()
   const lookups = []
+  let validations = 0
   const validation = defer()
   const unexpected = []
   const ok = data => ({ result: { ok: true, data } })
@@ -464,7 +468,7 @@ test('round 103 publish keeps receipt lookup and validation distinct from upload
       lookups.push({ requestId: payload.requestId, ...lookup })
       return lookup.promise
     }
-    if (action === 'validateMoment') return validation.promise
+    if (action === 'validateMoment') { validations++; return validation.promise }
     if (action === 'runMediaCleanup') return ok(null)
     unexpected.push(action)
     return fail('unexpected synthetic request')
@@ -475,7 +479,7 @@ test('round 103 publish keeps receipt lookup and validation distinct from upload
   const visible = () => text(render(page.data))
   await h.load('services/session.ts').bootstrapSession()
   await h.open()
-  assert.equal(text(node('onSubmit')).trim(), '重试确认')
+  assert.equal(text(node('onSubmit')).trim(), '查询保存结果')
 
   const failing = tap('onSubmit')
   await flush()
@@ -485,7 +489,7 @@ test('round 103 publish keeps receipt lookup and validation distinct from upload
   await failing
   assert.match(visible(), /合成回执查询失败/)
   assert.equal(h.readDraft().pendingResult, true)
-  assert.equal(text(node('onSubmit')).trim(), '重试确认')
+  assert.equal(text(node('onSubmit')).trim(), '查询保存结果')
 
   const cancelling = tap('onSubmit')
   await flush()
@@ -499,24 +503,34 @@ test('round 103 publish keeps receipt lookup and validation distinct from upload
   const absent = tap('onSubmit')
   await flush()
   lookups[2].resolve(ok(null))
+  await absent
+  assert.equal(validations, 0)
+  assert.deepEqual(unexpected, [])
+  assert.equal(h.readDraft().pendingResult, true)
+  assert.equal(text(node('onRetryOriginalPublish')).trim(), '重新提交这份回忆')
+  const retry = tap('onRetryOriginalPublish')
+  await flush()
+  lookups[3].resolve(ok(null))
   await flush()
   try {
+    assert.equal(validations, 1)
     assert.match(visible(), /正在检查保存条件/)
     assert.doesNotMatch(visible(), /\d+%/)
     assert.ok(node('onCancelUpload'))
   } finally {
     validation.resolve(fail('合成保存条件检查失败'))
-    await absent
+    await retry
   }
-  assert.equal(text(node('onSubmit')).trim(), '重试确认')
+  assert.equal(text(node('onSubmit')).trim(), '查询保存结果')
   const found = tap('onSubmit')
   await flush()
-  lookups[3].resolve(ok({ id: 'synthetic-published', content: draft.content, tag: draft.tagSelected,
+  lookups[4].resolve(ok({ id: 'synthetic-published', content: draft.content, tag: draft.tagSelected,
     momentDate: draft.momentDate, location: null, images: [] }))
   await found
   assert.match(visible(), /已保存/)
   assert.equal(h.readDraft(), null)
-  assert.deepEqual(lookups.map(({ requestId }) => requestId), Array(4).fill(draft.requestId))
+  assert.deepEqual(lookups.map(({ requestId }) => requestId), Array(5).fill(draft.requestId))
+  assert.equal(validations, 1)
   assert.deepEqual(unexpected, [])
 })
 
@@ -569,7 +583,7 @@ for (const beforeCopy of [true, false]) {
 }
 
 function syntheticDateSpace(startDate) {
-  const couple = { _id: 'space-258', startDate, usageVersion: 3, usage: { momentCount: 0, mediaItems: 0, storageBytes: 0 },
+  const couple = { _id: 'space-258', startDate, usageVersion: 4, usage: { momentCount: 0, mediaItems: 0, storageBytes: 0 },
     memberA: { openid: 'synthetic-a', nickname: '甲' }, memberB: { openid: 'synthetic-b', nickname: '乙' } }
   const records = new Map()
   const couples = new Map([[couple._id, couple]])
@@ -637,6 +651,17 @@ function syntheticDateSpace(startDate) {
   } }
 }
 
+test('首页便签簿固定输入框保留受控文字和键盘间距', () => {
+  const [renderHome] = renderDateScenario()
+  const home = scenario().loadPage('home')
+  home.setData({ ready: true, bound: true, deskOpen: true, deskInput: '试写便签' })
+  const field = byBinding(renderHome, home, 'onDeskInput')
+  assert.equal(field.tag, 'wx-textarea')
+  assert.equal(field.attr.fixed, true)
+  assert.equal(field.attr.value, '试写便签')
+  assert.equal(field.attr.cursorSpacing, '36')
+})
+
 for (const failedForeground of [false, true]) {
   test(`#258 partner saves a later start date while home composer is hidden (${failedForeground ? 'failed refresh' : 'slow refresh'})`, async () => {
     const [renderHome, renderCompose, renderProfile] = renderDateScenario()
@@ -645,10 +670,10 @@ for (const failedForeground of [false, true]) {
     const a = server.client('A'), b = server.client('B')
     await a.session.bootstrapSession()
     const home = a.loadPage('home')
-    home.setData({ ready: true })
+    home.setData({ ready: true, recentLoaded: true, hasRecent: false })
     const record = byBinding(renderHome, home, 'onTapCompose')
-    assert.match(text(record), /记一条回忆/)
-    home[record.attr.bindtap]()
+    assert.equal(record.attr.actionText, '记第一条回忆')
+    dispatchCompose(home, record, 'bind:action')
     assert.deepEqual(a.navigations, ['/pages/compose/compose'])
     await a.open()
     const page = a.page
@@ -1909,7 +1934,9 @@ test('abandoning conflict review preserves the edit until an explicit save or ex
       await h.page[submitAction]()
       assert.deepEqual(writes[1].changes, { tag: 'travel' })
       assert.equal(writes[1].baseline.versions.content, 'v2')
-      assert.equal(h.toasts.at(-1), '已保存')
+      assert.equal(h.page.data.saved, true)
+      assert.match(text(render(h.page.data)), /回忆已保存/)
+      assert.equal(h.toasts.includes('已保存'), false)
       assert.equal(h.readDraft('edit-id'), null)
       h.controls.failBack = true
       await h.timers.find(timer => timer.delay === 500).callback()
@@ -2517,9 +2544,9 @@ test('第169轮 media copy finishing after A → B → A cannot update either dr
   const otherRequest = other.readDraft().requestId
   const otherImage = `/data/ours-draft-${otherRequest}/retained.jpg`
   disk.files.add(otherImage)
-  const otherDrafts = other.load('services/compose-draft.ts')
+  const otherDrafts = other.load('pages/compose/compose-draft-writer.ts')
   await otherDrafts.saveComposeDraft({ ...other.readDraft(), images: [otherImage] })
-  const drafts = h.load('services/compose-draft.ts')
+  const drafts = h.load('pages/compose/compose-draft-writer.ts')
   assert.equal(drafts.clearComposeDraft(original.requestId), true)
   const restarted = accountDraftScenario(disk, 'other-member')
   await restarted.open()
@@ -2563,7 +2590,7 @@ test('第169轮 a saved publish receipt cannot be applied after A → B → A', 
   await h.open()
   input(h.page, '待发布的合成正文')
   const saved = await h.page.saveDraft()
-  const drafts = h.load('services/compose-draft.ts')
+  const drafts = h.load('pages/compose/compose-draft-writer.ts')
   drafts.protectComposePublishRequest(saved, { pendingResult: true })
   h.network.openid = 'other-member'
   await h.session.bootstrapSession()
@@ -3187,8 +3214,8 @@ for (const fallbackFails of [false, true]) {
     const [renderHome, renderCompose] = renderDateScenario()
     const h = scenario()
     const home = h.loadPage('home')
-    home.setData({ ready: true })
-    dispatchCompose(home, byBinding(renderHome, home, 'onTapCompose'), 'bindtap')
+    home.setData({ ready: true, recentLoaded: true, hasRecent: false })
+    dispatchCompose(home, byBinding(renderHome, home, 'onTapCompose'), 'bind:action')
     assert.deepEqual(h.navigations, ['/pages/compose/compose'])
     await h.open()
     const node = binding => byBinding(renderCompose, h.page, binding)
@@ -6156,7 +6183,7 @@ test('第363轮 同一图文草稿从末尾续写转入保存时释放正文焦�
   receipt.reject(new Error('合成发布结果待确认'))
   await saving
 
-  assert.equal(text(node('onSubmit')).trim(), '重试确认')
+  assert.equal(text(node('onSubmit')).trim(), '查询保存结果')
   assert.equal(node('onResumeDraftContent'), undefined)
   assert.equal(node('onContentInput').attr.disabled, true)
   const footer = nodes(render(page.data)).find(el => el.attr?.class?.split(/\s+/).includes('compose-footer'))
@@ -6214,7 +6241,7 @@ test('第170轮 发布待确认显示待查日期，查询期间不得改写', a
   const node = binding => byBinding(renderSavedCompose, page, binding)
   const picker = node('onPickMomentDate')
   assert.equal(picker.attr.disabled, true)
-  assert.equal(text(node('onSubmit')).trim(), '重试确认')
+  assert.equal(text(node('onSubmit')).trim(), '查询保存结果')
   const confirming = dispatchCompose(page, node('onSubmit'), 'bindtap')
   let shown = ''
   try {
@@ -6338,7 +6365,7 @@ for (const failure of ['storage', 'attachment']) {
     const visible = () => text(renderCompose(page.data))
     const retry = () => node('onRetryDraftSave')
     const home = h.loadPage('home')
-    home.setData({ ready: true })
+    home.setData({ ready: true, canContinueDraft: true })
     const openCompose = () => dispatchCompose(home, byBinding(renderHome, home, 'onTapCompose'), 'bindtap')
     openCompose()
     assert.deepEqual(h.navigations, ['/pages/compose/compose'])
@@ -7626,8 +7653,11 @@ test('T3:B1 homepage opens the original lost publish receipt and confirms withou
   assert.match(reader.page.data.uploadFailure, /暂未查到/)
   assert.equal(reader.readDraft('', undefined, draftId).pendingResult, true)
   assert.deepEqual([...reader.readDraft('', undefined, draftId).pendingMediaReceipts], receipt)
+  assert.deepEqual(server.requests.slice(before).filter(({ action }) => ['addMoment', 'validateMoment'].includes(action)), [])
   delete reader.network.afterCall
-  await confirm()
+  const retry = byBinding(renderCompose, reader.page, 'onRetryOriginalPublish')
+  assert.equal(text(retry).trim(), '重新提交这份回忆')
+  await dispatchCompose(reader.page, retry, 'bindtap')
   assert.equal(reader.page.data.savedPublishId, publishedId)
   assert.equal(reader.readDraft('', undefined, draftId), null)
   assert.deepEqual([...server.records.keys()], [publishedId])
@@ -7860,10 +7890,74 @@ test('S14-C native recorder interruption stops the timer and waveform before the
   assert.equal(controls.recordStops, 1)
   assert.deepEqual(h.toasts, ['录音已被系统中断'])
   page.recordStartedAt -= 10000
+  controls.recordInterruptionEnded()
+  controls.recordInterruptionEnded()
+  controls.recordInterrupted()
+  controls.recordInterruptionEnded()
+  assert.equal(controls.recordStops, 2)
+  assert.equal(page.ownsRecording, true)
+  assert.equal(page.data.recordPending, true)
   controls.recordStopped({ tempFilePath: path, duration: 0 })
   assert.equal(page.data.recording, false)
   assert.equal(page.data.recordPending, false)
   assert.equal(page.data.voice.duration, 2)
+})
+
+test('中断后退出仍等原录音终态，迟到文件只存入原草稿', async () => {
+  const h = scenario()
+  await h.open()
+  const { page, controls } = h
+  input(page, '原稿')
+  await page.onToggleRecord()
+  controls.recordStarted()
+  controls.recordInterrupted()
+  page.onHide()
+  page.onUnload()
+  await page.draftSaveQueue
+  controls.recordInterruptionEnded()
+  assert.equal(controls.recordStops, 2)
+  controls.verifyDraftOwner = true
+  const next = h.createPage()
+  const opening = next.onLoad({ newDraft: '1' })
+  next.onShow()
+  await opening
+  assert.equal(next.data.editError, '')
+  assert.notEqual(next.draftId, page.draftId)
+  await next.onToggleRecord()
+  assert.equal(controls.recordStarts, 1)
+  assert.equal(h.toasts.at(-1), '上一段录音正在结束，请稍后重试')
+  const path = 'wxfile://late-interrupted.mp3'
+  h.files.add(path)
+  controls.recordStopped({ tempFilePath: path, duration: 2300 })
+  await flush()
+  assert.equal(h.readDraft().requestId, page.requestId)
+  assert.equal(h.readDraft().voice.duration, 2)
+  assert.ok(!next.data.voice && !next.data.voiceCandidate)
+  assert.ok(h.writes.every(write => !write.unloaded))
+  next.onUnload()
+})
+
+test('录音终态后迟到的中断结束不停止下一段，普通停止也不重试', async () => {
+  for (const terminal of ['stop', 'error']) {
+    const h = scenario()
+    await h.open()
+    const { page, controls } = h
+    await page.onToggleRecord()
+    controls.recordStarted()
+    controls.recordInterrupted()
+    if (terminal === 'stop') controls.recordStopped({ duration: 0 })
+    else controls.recordFailed({ errMsg: 'interrupted' })
+    controls.recordInterruptionEnded()
+    await page.onToggleRecord()
+    controls.recordStarted()
+    controls.recordInterruptionEnded()
+    assert.equal(controls.recordStarts, 2)
+    assert.equal(controls.recordStops, 1)
+    await page.onToggleRecord()
+    controls.recordInterruptionEnded()
+    assert.equal(controls.recordStops, 2)
+    controls.recordStopped({ duration: 0 })
+  }
 })
 
 test('S14-C ignores repeated preview taps and delayed play while pause is pending', async () => {
@@ -7923,4 +8017,150 @@ test('S14-C sends upload progress only when the percent or hint changes', async 
     upload.reject(new Error('synthetic upload failure'))
     await saving
   }
+})
+
+test('P6 多草稿轻量摘要索引消除 50 份线性读盘并在索引缺失时安全重建', async () => {
+  const storage = new Map()
+  const files = new Set()
+  const session = { status: 'ready', coupleId: 'space', openid: 'member', role: 'A' }
+  let draftReads = 0
+  let infoScans = 0
+  const wx = {
+    env: { USER_DATA_PATH: '/data' },
+    getStorageInfoSync() { infoScans++; return { keys: [...storage.keys()] } },
+    getStorageSync(key) {
+      if (key.startsWith('OURS_DRAFT_V2_')) draftReads++
+      return structuredClone(storage.get(key))
+    },
+    setStorageSync(key, value) { storage.set(key, structuredClone(value)) },
+    removeStorageSync(key) { storage.delete(key) },
+    getFileSystemManager: () => ({
+      accessSync() {}, mkdirSync() {}, copyFile(o) { o.success() }, readdirSync: () => [], rmdirSync() {}, unlinkSync() {},
+    }),
+  }
+  const modules = new Map()
+  const api = {
+    getSession: () => session,
+    getVerifiedReadySession: () => session,
+    requireSession: () => session,
+    captureCoupleWriteSession: () => ({ getCurrent: () => session }),
+  }
+  function loadDraftMod(file) {
+    if (file === 'services/session.ts') return api
+    if (file === 'services/date.ts') return { todayKey: () => '2026-12-12' }
+    if (modules.has(file)) return modules.get(file)
+    const { outputText } = ts.transpileModule(fs.readFileSync(path.join(root, file), 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    })
+    const exports = {}
+    modules.set(file, exports)
+    vm.runInContext(`(function(exports, require) {\n${outputText}\n})`, vm.createContext({ wx, Error, console, Map, Set, Date }))(
+      exports, id => loadDraftMod(path.posix.join(path.posix.dirname(file), `${id}.ts`)),
+    )
+    return exports
+  }
+  const reader = loadDraftMod('services/compose-draft.ts')
+  const writer = loadDraftMod('pages/compose/compose-draft-writer.ts')
+  const indexKey = 'OURS_DRAFT_INDEX_V1_space_A_member'
+  for (let i = 0; i < 50; i++) {
+    const num = String(i).padStart(2, '0')
+    storage.set(`OURS_DRAFT_V2_space_A_new:account:member:draft:d${num}`, {
+      ownerOpenid: 'member', requestId: `req-${num}`, content: `第 ${num} 份草稿内容`,
+      tagSelected: 'daily', momentDate: `2026-11-${String((i % 28) + 1).padStart(2, '0')}`,
+      location: '公园', locationFull: { name: '公园', address: '东门', latitude: 1, longitude: 2 },
+      images: [], video: '', videoCover: '', livePhotos: [], voice: null,
+    })
+  }
+  // 1) 索引缺失时回退全量枚举并重建索引
+  const firstList = reader.listAdditionalComposeDrafts(true)
+  assert.equal(firstList.length, 50)
+  assert.equal(infoScans, 1)
+  assert.equal(draftReads, 50)
+  assert.equal(storage.get(indexKey)?.entries?.length, 50)
+
+  // 2) 后续读取走单键摘要索引，0 次全量读盘和 0 次 getStorageInfoSync
+  draftReads = 0
+  infoScans = 0
+  reader.invalidateDraftCache()
+  const fastList = reader.listAdditionalComposeDrafts(true)
+  assert.equal(fastList.length, 50)
+  assert.equal(infoScans, 0)
+  assert.equal(draftReads, 0)
+  assert.equal(fastList[0].draft.locationFull.name, '公园')
+
+  // 3) 写入新草稿与清理草稿保持索引实时同步
+  const saved = await writer.saveComposeDraft({
+    requestId: 'req-51', content: '新增的第 51 份草稿', tagSelected: 'daily', momentDate: '2026-12-12',
+    location: '', locationFull: null, images: [], video: '', videoCover: '', livePhotos: [], voice: null,
+  }, '', false, false, { draftId: 'd51' })
+  writer.protectComposePublishRequest(saved, { pendingResult: true })
+  assert.equal(reader.listAdditionalComposeDrafts(true)[0].draft.pendingResult, true)
+  assert.equal(reader.listAdditionalComposeDrafts(true)[0].draftId, 'd51')
+  assert.equal(writer.clearComposeDraft('req-51', '', undefined, 'd51'), true)
+  assert.equal(reader.listAdditionalComposeDrafts(true).length, 50)
+
+  // 4) 索引损坏时安全回退全量枚举并重建合法索引
+  storage.set(indexKey, { v: 1, entries: [{ draftId: 'bad', requestId: 'r', date: '2026-12-12', preview: '',
+    updatedAt: 1, confirmRequest: '', location: 'bad-location',
+    attachment: { images: -1, livePhotos: 0, video: false, voice: false, missingMedia: false } }] })
+  reader.invalidateDraftCache()
+  infoScans = 0
+  draftReads = 0
+  const repaired = reader.listAdditionalComposeDrafts(true)
+  assert.equal(repaired.length, 50)
+  assert.equal(infoScans, 1)
+  assert.equal(draftReads, 50)
+  assert.equal(storage.get(indexKey)?.entries?.length, 50)
+})
+
+test('U11 app.ts redirectToSetup 保留合法 homeVoice 与 homeSameDay 并过滤非法参数', () => {
+  let appDef
+  let currentPages = []
+  const session = { status: 'needsInviteCode', openid: 'u', coupleId: null, role: 'A' }
+  const wxStub = {
+    reLaunch({ success }) { success?.() },
+    getAccountInfoSync: () => ({}),
+    onNetworkStatusChange() {},
+  }
+  const appCode = ts.transpileModule(fs.readFileSync(path.join(root, 'app.ts'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText
+  const mocks = {
+    './config/env': { CLOUD_ENV_ID: 'test' },
+    './services/session': {
+      bootstrapSession: async () => session,
+      captureSessionAccount: () => () => true,
+      getSession: () => session,
+      getVerifiedReadySession: () => null,
+      StaleSessionError: class extends Error {},
+    },
+    './services/compose-draft': { invalidateComposeDraftCheckCache() {} },
+    './services/theme': { applyThemeChrome() {} },
+    './services/upload-cleanup': { retryUploadCleanup() {}, scheduleColdUploadCleanup() {} },
+  }
+  vm.runInContext(`(function(exports, require) {\n${appCode}\n})`, vm.createContext({
+    wx: wxStub, Error, console, Promise,
+    App: def => { appDef = def },
+    getCurrentPages: () => currentPages,
+  }))({}, id => mocks[id])
+
+  currentPages = [{ route: 'pages/moment-detail/moment-detail', momentId: 'm1', options: {
+    id: 'm1', tag: 'travel', homeVoice: '1', homeSameDay: '2026-10-01',
+  } }]
+  appDef.redirectToSetup()
+  assert.equal(appDef.takeDetailReturn()(), '/pages/moment-detail/moment-detail?id=m1&tag=travel&homeVoice=1&homeSameDay=2026-10-01')
+
+  // 非法参数不得进入恢复链接
+  currentPages = [{ route: 'pages/moment-detail/moment-detail', momentId: 'm2', options: {
+    id: 'm2', homeVoice: '2', homeSameDay: '2026-02-30',
+  } }]
+  appDef.redirectToSetup()
+  assert.equal(appDef.takeDetailReturn()(), '/pages/moment-detail/moment-detail?id=m2')
+
+  // 已切到邻条回忆时，不把原入口的 homeVoice / homeSameDay 泄漏给邻条
+  currentPages = [{ route: 'pages/moment-detail/moment-detail', momentId: 'm3', options: {
+    id: 'm1', homeVoice: '1', homeSameDay: '2026-10-01',
+  } }]
+  appDef.redirectToSetup()
+  assert.equal(appDef.takeDetailReturn()(), '/pages/moment-detail/moment-detail?id=m3')
 })

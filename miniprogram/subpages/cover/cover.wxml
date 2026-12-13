@@ -1,0 +1,164 @@
+<template name="pair">
+  <view class="pair {{compact ? 'pair--small' : ''}}">
+    <block wx:for="{{people}}" wx:key="slot">
+      <view wx:if="{{index && !compact}}" aria-hidden="{{true}}" class="link"><view />♥<view /></view>
+      <view class="person {{index ? 'partner' : ''}}">
+        <view class="portrait">
+          <image wx:if="{{item.src}}" src="{{item.src}}" mode="aspectFill" webp="{{true}}" data-index="{{index}}"
+            data-src="{{item.src}}" binderror="onAvatarError" aria-label="{{item.name}}的头像" />
+          <text wx:else>{{item.initial}}</text>
+        </view>
+        <text wx:if="{{!compact}}" class="name">{{item.name}}</text>
+      </view>
+    </block>
+  </view>
+</template>
+
+<view class="cover-page page grain" style="{{themeStyle}}">
+  <nav-bar divider="{{false}}">
+    <view class="nav-content">
+      <button class="control back" hover-class="u-press" bindtap="onBack" aria-label="返回" disabled="{{navigating || (!!busy && !canCancel)}}">
+        <ui-icon name="chevron-left" color="text" size="36" />
+      </button>
+      <text class="nav-title serif">我们的扉页</text>
+    </view>
+  </nav-bar>
+  <canvas type="2d" id="cover-canvas" class="workbench" aria-hidden="{{true}}" />
+  <view wx:if="{{!ready || state === 'done'}}" class="waiting" aria-role="status">
+    <text>{{loading ? '正在翻开扉页…' : state === 'done' ? '扉页已更新' : error}}</text>
+    <button wx:if="{{state === 'done'}}" class="control secondary" hover-class="u-press" bindtap="onBack">返回</button>
+    <button wx:elif="{{!loading}}" class="control secondary" hover-class="u-press" bindtap="refresh">重新连接</button>
+  </view>
+  <block wx:else>
+    <view wx:if="{{screen === 'overview' || latest}}" class="section">
+      <view class="heading"><text class="serif title">{{latest ? '现在的扉页' : '翻开我们的相册'}}</text><view class="rule" /></view>
+      <view class="print">
+        <view class="plate">
+          <block wx:if="{{hasCover}}">
+            <image wx:if="{{coverSrc}}" class="photo" style="{{coverStyle}}" mode="scaleToFill" src="{{coverSrc}}"
+              data-src="{{coverSrc}}" binderror="onImageError" aria-label="当前扉页" />
+            <button wx:elif="{{coverFailed}}" class="control link-button" hover-class="u-press" bindtap="onRetryCover">照片未加载，点此重试</button>
+            <text wx:else class="note" aria-role="status">正在取出照片…</text>
+          </block>
+          <view wx:else class="blank">
+            <view class="blank-rule"><view />♡<view /></view>
+            <text class="serif">{{people[0].name}} 与 {{people[1].name}}</text>
+            <text class="note">在一起 {{days}} 天</text>
+          </view>
+        </view>
+      </view>
+      <button wx:if="{{ticket && screen === 'overview' && state === 'idle'}}" class="control ticket {{firstTicket ? 'ticket--first' : ''}}"
+        hover-class="u-press" disabled="{{navigating || !!busy}}" aria-label="扉页背后的那一天，{{ticket}}，打开原回忆" bindtap="onTicket">
+        <text class="ticket-caption">{{ticket}}</text><text aria-hidden="{{true}}">›</text>
+      </button>
+      <view wx:if="{{state === 'idle'}}" class="actions">
+        <button class="control primary" hover-class="u-press" disabled="{{!!busy || navigating}}" bindtap="onPhotos">从我们的回忆中选</button>
+        <button class="control secondary" hover-class="u-press" disabled="{{!!busy || navigating}}" bindtap="onPhone">从手机相册中选</button>
+        <view wx:if="{{hasCover}}" class="row options">
+          <button class="control link-button" hover-class="u-press" disabled="{{!!busy || navigating || !coverSrc}}" bindtap="onAdjust">调整当前构图</button>
+          <button class="control link-button muted" hover-class="u-press" disabled="{{!!busy || navigating}}" bindtap="onClear">恢复纯净纸面</button>
+        </view>
+        <text wx:else class="note centered">照片会出现在首页和我们页，两个人都看得到。</text>
+      </view>
+    </view>
+
+    <view wx:elif="{{screen === 'photos'}}" class="section">
+      <view class="heading"><text class="serif title">从回忆中选一张</text><view class="rule" /></view>
+      <button wx:if="{{!busy && prevWindow}}" class="control link-button" hover-class="u-press" bindtap="onPrevWindow">回到较新回忆</button>
+      <view wx:if="{{tiles.length}}" class="grid">
+        <button wx:for="{{tiles}}" wx:key="key" class="control tile" hover-class="u-press" disabled="{{!!busy || !!item.failed}}"
+          aria-label="{{item.date}} 第 {{index + 1}} 张照片{{item.failed ? '，未加载' : !item.src ? '，点击加载原图' : ''}}" data-key="{{item.key}}" bindtap="onTile">
+          <image wx:if="{{item.src}}" src="{{item.src}}" mode="aspectFill" webp="{{true}}" lazy-load="{{true}}" data-key="{{item.key}}" data-src="{{item.src}}" binderror="onTileError" />
+          <view wx:elif="{{!item.failed}}" class="tile-placeholder">
+            <ui-icon name="photo" color="muted" size="40" aria-hidden="{{true}}" />
+            <text class="tile-date">{{item.date || '旧回忆'}}</text>
+          </view>
+          <view wx:else class="tile-placeholder tile-placeholder--failed">
+            <text class="tile-date">未加载</text>
+          </view>
+        </button>
+      </view>
+      <view wx:elif="{{!busy && !error && !more && !missed}}" class="waiting">
+        <text class="serif">还没有可以放上扉页的照片</text><text class="note">先从手机相册挑一张也好。</text>
+        <button class="control secondary" hover-class="u-press" bindtap="onPhone">从手机相册中选</button>
+      </view>
+      <button wx:if="{{!busy && (more || error)}}" class="control link-button" hover-class="u-press" bindtap="onMore">{{error ? '重试这一页' : '翻到更早的回忆'}}</button>
+      <button wx:if="{{!busy && missed}}" class="control link-button" hover-class="u-press" bindtap="onPhotos">部分照片未加载，重新翻阅</button>
+    </view>
+
+    <block wx:else>
+      <view class="preview" style="{{darkStyle}}">
+        <view class="row preview-label">
+          <text class="serif">首页刊头</text>
+          <button class="control dark-toggle" hover-class="u-press" bindtap="onDark" disabled="{{!!busy}}" aria-pressed="{{!!darkStyle}}">{{darkStyle ? '返回当前主题' : '预览暗房效果'}}</button>
+        </view>
+        <view class="masthead {{target === 'profile' ? 'inactive' : ''}}">
+          <view class="front" data-slot="home">
+            <image class="photo" style="{{homeStyle}}" src="{{src}}" mode="scaleToFill" data-src="{{src}}" data-draft="{{true}}" binderror="onImageError" />
+            <view class="feather" />
+            <view wx:if="{{homeInteractive && state === 'idle' && !imageFailed}}" class="gesture-layer" data-slot="home"
+              bindtouchstart="onDragStart" catchtouchmove="onDrag" bindtouchend="onDragEnd" bindtouchcancel="onDragEnd" aria-label="拖动或双指缩放调整首页构图" />
+          </view>
+          <view class="day-copy">
+            <view class="together"><template is="pair" data="{{people, compact: true}}" /><text>在一起</text></view>
+            <view class="days"><text class="display-num">{{days}}</text><text class="day-unit">天</text><ui-icon name="chevron-down" color="muted" size="21" aria-hidden="{{true}}" /></view>
+          </view>
+        </view>
+        <view class="row preview-label"><text class="serif">我们页双人名片</text><view class="rule" /></view>
+        <view class="card card-soft {{target === 'home' ? 'inactive' : ''}}">
+          <view class="frontispiece" data-slot="profile">
+            <image class="photo" style="{{profileStyle}}" src="{{src}}" mode="scaleToFill" data-src="{{src}}" data-draft="{{true}}" binderror="onImageError" />
+            <view class="feather" />
+            <view wx:if="{{profileInteractive && state === 'idle' && !imageFailed}}" class="gesture-layer" data-slot="profile"
+              bindtouchstart="onDragStart" catchtouchmove="onDrag" bindtouchend="onDragEnd" bindtouchcancel="onDragEnd" aria-label="拖动或双指缩放调整我们页构图" />
+          </view>
+          <template is="pair" data="{{people, compact: false}}" />
+        </view>
+      </view>
+      <view wx:if="{{imageFailed}}" class="section">
+        <text class="note centered">这张照片暂时无法预览</text>
+        <button wx:if="{{editingFrame}}" class="control secondary" bindtap="onRetryCover">重试预览</button>
+        <button wx:else class="control secondary" bindtap="onOverview">重新选择</button>
+      </view>
+      <view wx:elif="{{state === 'idle'}}" class="section tools">
+        <view class="row segments" aria-role="group" aria-label="选择要调整的画幅">
+          <button wx:for="{{targets}}" wx:key="id" class="control segment {{target === item.id ? 'selected' : ''}}"
+            hover-class="u-press" disabled="{{!!busy}}" data-target="{{item.id}}" aria-pressed="{{target === item.id}}" bindtap="onTarget">{{item.label}}</button>
+        </view>
+        <view class="row settings">
+          <button class="control link-button" hover-class="u-press" disabled="{{!!busy}}" bindtap="onFit">{{fit === 'contain' ? '填满画幅' : '完整显示'}}</button>
+          <button class="control link-button muted" hover-class="u-press" disabled="{{!!busy}}" bindtap="onReset">重置构图</button>
+        </view>
+        <view wx:if="{{fit === 'fill'}}" class="row scale">
+          <text>缩放</text>
+          <slider class="zoom" min="100" max="250" step="1" block-size="20" activeColor="{{accent}}" block-color="{{accent}}"
+            value="{{zoom}}" disabled="{{!!busy}}" bindchanging="onZoom" bindchange="onZoom" aria-label="调整照片缩放" />
+          <text class="mono-num">{{zoom}}%</text>
+        </view>
+        <text class="note centered">{{fit === 'contain' ? '正在完整显示，填满画幅后可拖动照片。' : '单指拖动构图，双指捏合可缩放画面。'}}</text>
+        <text wx:if="{{soft}}" class="note centered warning" aria-role="status">当前放大较多，画面可能略显柔和</text>
+        <view class="save">
+          <text class="note centered">首页和我们页都会换上这张照片，TA 也能看到。</text>
+          <button class="control primary" hover-class="u-press" disabled="{{!!busy}}" bindtap="onSave">{{editingFrame ? '保存构图' : '设为我们的扉页'}}</button>
+        </view>
+      </view>
+    </block>
+
+    <view wx:if="{{state === 'conflict'}}" class="section result" aria-role="status">
+      <text class="serif">TA 刚刚换了扉页，先看看新的吧</text>
+      <button wx:if="{{screen === 'edit'}}" class="control secondary" hover-class="u-press" disabled="{{!!busy}}" bindtap="onLatest">{{latest ? '回到我的构图' : '看看新的'}}</button>
+      <text wx:if="{{!canOverwrite && editingFrame}}" class="note">照片已换过，请在新照片上重新调整。</text>
+      <button wx:if="{{canOverwrite}}" class="control primary" hover-class="u-press" disabled="{{!!busy}}" bindtap="onResume">{{screen !== 'edit' ? '仍恢复纸面' : editingFrame ? '仍用我的构图' : '仍用我这张覆盖'}}</button>
+      <button class="control link-button" hover-class="u-press" disabled="{{!!busy}}" bindtap="onOverview">保留最新扉页</button>
+    </view>
+    <view wx:elif="{{state === 'uncertain' || state === 'retry'}}" class="section result" aria-role="status">
+      <text>{{state === 'uncertain' ? '暂时没收到保存结果，先看看扉页是否已经更新。' : '暂时还没看到这次更新，可以安全重试。'}}</text>
+      <button wx:if="{{state === 'uncertain'}}" class="control primary" hover-class="u-press" bindtap="refresh">确认保存结果</button>
+      <button wx:else class="control primary" hover-class="u-press" disabled="{{!!busy}}" bindtap="onResume">重试保存</button>
+    </view>
+    <text wx:if="{{error}}" class="section note centered warning" aria-role="status">{{error}}</text>
+    <view wx:if="{{busy}}" class="progress" aria-role="status">
+      <text>{{busy}}</text><button wx:if="{{canCancel}}" class="control link-button" bindtap="onCancel">取消</button>
+    </view>
+  </block>
+</view>

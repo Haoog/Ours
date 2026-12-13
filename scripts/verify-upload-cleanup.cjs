@@ -403,6 +403,43 @@ test('已验证会话按空间节流云端回收，挂起和失败均不重复�
   resetTimers()
 })
 
+test('扉页只回收当前空间已放弃的文件，部分确认后退避，非法路径隔离', async () => {
+  resetTimers()
+  storage.clear()
+  calls = []
+  session = { status: 'ready', ...owner }
+  verified = false
+  const q = load()
+  const root = 'cloud://one.bucket/covers/one/'
+  const saved = root + 'saved.jpg', discard = root + 'discard.jpg', later = root + 'retry.jpg'
+  const avatar = 'cloud://one.bucket/avatars/one/avatar.jpg'
+  const moment = 'cloud://one.bucket/moments/one/moment.jpg'
+  const invalid = [root, root + '../escape', root + '/empty', 'cloud://one.bucket/covers/two/wrong.jpg']
+  storage.set('OURS_UPLOAD_CLEANUP_V1', invalid.map(fileID => ({ ...owner, fileID })))
+  for (const id of [saved, discard, discard, later, avatar, moment]) q.holdUpload(owner, id)
+  assert.deepEqual(entries().map(e => e.fileID), [saved, discard, later, avatar, moment])
+  assert.deepEqual(storage.get('OURS_UPLOAD_CLEANUP_QUARANTINE_V1').map(e => e.fileID), invalid)
+  await q.scheduleCleanup()
+  assert.equal(calls.length, 0)
+  q.releaseUpload(owner, saved, true)
+  q.releaseUpload(owner, discard, false)
+  q.releaseUpload(owner, later, false)
+  handler = async () => ({ queued: 1, acceptedFileIDs: [discard] })
+  await q.scheduleCleanup()
+  assert.deepEqual(calls, [{ coupleId: owner.coupleId, fileIDs: [discard, later] }])
+  assert.deepEqual(entries().map(e => e.fileID), [later, avatar, moment])
+  handler = async () => ({ queued: 1 })
+  await advance(29999)
+  assert.equal(calls.length, 1)
+  await advance(1)
+  assert.deepEqual(calls.at(-1).fileIDs, [later])
+  assert.deepEqual(entries().map(e => e.fileID), [avatar, moment])
+  q.releaseUploads(owner, [avatar, moment], new Set([avatar, moment]))
+  assert.deepEqual(entries(), [])
+  resetTimers()
+  storage.clear()
+})
+
 for (const registered of [true, false]) {
   test(`本地回收写入失败，云端登记${registered ? '成功时提示本地存储异常' : '失败时提醒记录仅保存在本次运行'}`, async () => {
     const recoveryKey = 'OURS_UPLOAD_CLEANUP_V1'

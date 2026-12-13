@@ -415,6 +415,10 @@ async function verifyRecoveredAvatar(scenario) {
   assert.equal(page.data.submitting, false)
   assert.equal(page.data.activated, false)
   assert.equal(submitButton().attr.disabled, true)
+  const code = nodes(getCompiledViews().$gwx(setupTemplate)(page.data)).find(node => node.attr?.bindinput === 'onCodeInput')
+  assert.equal(code.attr.disabled, true)
+  page.dispatch('onCodeInput', { detail: { value: 'LATE' } })
+  assert.equal(page.data.accessCode, 'OURS-VALID')
   await page.dispatch(submitButton().attr.bindtap)
   if (scenario !== 'unchanged') chooseSetupAvatar(page, newPath)
   assert.equal(Boolean(run.server()), !retry)
@@ -813,6 +817,35 @@ function selectAvatar(run) {
 }
 
 const cases = {
+  async 'notes-and-rants-recover-latest-without-index'() {
+    const rows = Array.from({ length: 123 }, (_, i) => ({ _id: String(1000 + i), createdAt: i, toRole: 'A' }))
+    const db = {
+      command: { gt: id => id },
+      collection(name) {
+        if (name === 'couples') return { doc: () => ({ get: async () => ({ data: original }) }) }
+        assert.ok(['notes', 'rants'].includes(name))
+        return { where({ coupleId, _id = '' }) {
+          assert.equal(coupleId, original.id)
+          return { orderBy(field, direction) {
+            if (field === 'createdAt') throw new Error('missing index')
+            assert.deepEqual([field, direction], ['_id', 'asc'])
+            return { limit: n => ({ get: async () => ({ data: rows.filter(row => row._id > _id).slice(0, n) }) }) }
+          } }
+        } }
+      },
+    }
+    const cloud = { init() {}, database: () => db, getWXContext: () => ({ OPENID: 'a' }) }
+    const api = {}
+    vm.runInNewContext(fs.readFileSync(path.join(root, '../cloudfunctions/ours/index.js'), 'utf8'), {
+      exports: api, require: id => id === 'wx-server-sdk' ? cloud : require(id), console, setTimeout, clearTimeout,
+    })
+    for (const [action, count] of [['listNotes', 100], ['listRants', 7]]) {
+      const result = await api.main({ action, payload: { coupleId: original.id, limit: 7 } })
+      assert.equal(result.ok, true, result.error)
+      assert.deepEqual(Array.from(result.data, row => row.id), rows.slice(-count).reverse().map(row => row._id))
+      if (action === 'listNotes') assert.equal(result.data[0].isUnread, true)
+    }
+  },
   async 'cold-boot-reuses-offline-failure-until-forced-or-expired'() {
     for (const force of [true, false]) {
       let online = false
@@ -1355,6 +1388,83 @@ const cases = {
     assert.equal(page.data.youAvatarSrc, '/display/new-avatar')
   },
 
+  async 'bind-preview-same-names-and-account-switch'() {
+    const run = runtime({ ...original, memberB: { openid: 'b', nickname: original.memberA.nickname } })
+    const page = run.page('bind')
+    page.onLoad()
+    assert.equal(page.data.membersReady, true)
+    assert.deepEqual([page.data.youName, page.data.themName], ['原昵称', '原昵称'])
+    assert.equal(page.data.inviteAvailable, false)
+    page.onHide()
+    const session = run.session().getSession()
+    Object.assign(session, { openid: 'b', role: 'B' })
+    const showing = page.onShow()
+    assert.equal(page.data.membersReady, false)
+    assert.equal(page.data.startDate, '')
+    assert.equal(page.data.inviteAvailable, false)
+    await showing
+    page.onUnload()
+  },
+
+  async 'bind-first-frame-trust-and-expiry'() {
+    for (const patch of [{}, { role: 'B' }, { openid: 'other' }, { coupleId: 'other' }]) {
+      const run = runtime()
+      Object.assign(run.session().getSession(), patch)
+      const page = run.page('bind')
+      page.onLoad()
+      const shown = page.onShow()
+      assert.deepEqual([page.data.youName, page.data.startDate], Object.keys(patch).length ? ['你', ''] : ['原昵称', original.startDate])
+      assert.equal(page.data.inviteAvailable, false)
+      assert.equal(page.data.shareRevision, 0)
+      await shown
+      page.onUnload()
+    }
+    const run = runtime()
+    run.state.now = Date.now()
+    const week = 7 * 86400000
+    run.state.createInvite = () => ({ status: 'created', expiresAt: run.state.now + week })
+    const page = run.page('bind')
+    await page.onShow()
+    page.dispatch('onGenerateInvite')
+    await run.native.modal.at(-1).success({ confirm: true })
+    await page.dispatch('onPrepareInvite')
+    assert.ok(page.data.shareRevision)
+    const render = getCompiledViews().$gwx(bindTemplate)
+    const notes = () => nodes(render(page.data)).flatMap(node => node.children.filter(child => typeof child === 'string')).join('')
+    run.state.now += 30000
+    run.runPageTimer(30000)
+    assert.equal(page.data.shareRevision, 0)
+    assert.equal(page.data.inviteReady, true)
+    assert.match(notes(), /发送前需要重新校验，原邀请仍有效/)
+    assert.doesNotMatch(notes(), /已过期|已失效/)
+    run.state.now += week - 30000
+    run.runPageTimer(week - 30000)
+    assert.equal(page.data.inviteReady, false)
+    assert.match(notes(), /邀请链接已失效，请重新生成/)
+    assert.doesNotMatch(notes(), /原邀请仍有效/)
+    assert.equal(run.requests.filter(row => row.action === 'createPartnerInviteOnce').length, 1)
+    page.onUnload()
+  },
+
+  async 'setup-local-and-global-error-placement'() {
+    const page = runtime(null).page('setup')
+    await page.onLoad()
+    const render = getCompiledViews().$gwx(setupTemplate)
+    for (const field of ['code', 'nickname', 'date', 'submit']) {
+      const tree = nodes(render({ ...page.data, submissionError: { field, message: '测试错误' } }))
+      const errors = tree.filter(node => node.attr?.class === 'field__error')
+      const alerts = tree.filter(node => node.attr?.class?.includes('setup-tip--alert'))
+      assert.equal(errors.length, Number(field !== 'submit'))
+      const globalErrors = tree.filter(node => node.attr?.class === 'setup-submit-error')
+      assert.equal(alerts.length, 0)
+      assert.equal(globalErrors.length, Number(field === 'submit'))
+      assert.equal((errors[0] || globalErrors[0]).children.join(''), '测试错误')
+    }
+    const status = nodes(render({ ...page.data, activated: true, statusMessage: '头像保存失败' }))
+    assert.equal(status.filter(node => node.attr?.class?.includes('setup-tip--alert')).length, 1)
+    page.onUnload()
+  },
+
   async 'bind-first-share'() {
     const run = runtime()
     const page = run.page('bind')
@@ -1475,6 +1585,130 @@ const cases = {
       })
       assert.equal(home.data.sessionError, false)
     }
+  },
+
+  async 'setup-subpackage-and-home-preload'() {
+    const { pages, subpackages, preloadRule } = JSON.parse(fs.readFileSync(path.join(root, 'app.json'), 'utf8'))
+    assert.deepEqual(pages, ['pages/home/home', 'pages/moments/moments', 'pages/profile/profile'])
+    assert.deepEqual(subpackages.filter(pkg => pkg.root === 'pages/setup'), [{ root: 'pages/setup', name: 'setup', pages: ['setup'] }])
+    assert.deepEqual(preloadRule['pages/home/home'].packages, ['moment-detail', 'compose'])
+    for (const { packages } of Object.values(preloadRule)) assert.ok(!packages.includes('setup'))
+  },
+
+  async 'moments-and-detail-retry-setup-subpackage'() {
+    for (const name of ['moments', 'moment-detail']) {
+      for (const failure of ['fail', 'complete', 'throw']) {
+        const run = runtime(null)
+        const attempts = []
+        const query = { id: 'old~?&', tag: 'travel', filters: JSON.stringify({ keyword: '风 & 海' }) }
+        run.state.reLaunch = options => {
+          attempts.push(options)
+          if (failure === 'throw' && attempts.length === 1) throw Error('offline')
+        }
+        const detail = name === 'moment-detail'
+        const app = run.launch({ path: `pages/${name}/${name}`, query: detail ? query : {} })
+        const page = run.page(name, detail ? query : {})
+        const showing = detail ? page.onLoad(query) : page.loadPage()
+        await turn()
+        assert.equal(attempts.length, 1, name + failure)
+        if (failure !== 'throw') {
+          const shared = app.redirectToSetup()
+          assert.equal(attempts.length, 1)
+          attempts[0][failure]({ errMsg: 'reLaunch:fail load subpackage' })
+          assert.equal(await shared, 'failed')
+        }
+        await showing
+        assert.equal(detail ? page.bootState : page.data.bootState, detail ? 'pending' : 'offline')
+        assert.equal(page.data.loading, false)
+        assert.ok(page.data.loadError)
+        if (detail) page.options = { id: query.id }
+        const dataset = detail ? { loadErrorRevision: page.data.loadErrorRevision } : { retryRevision: page.data.feedRetryRevision }
+        const retry = () => page.dispatch('onRetry', { currentTarget: { dataset } })
+        const retried = Promise.all([retry(), retry()])
+        await turn()
+        assert.equal(attempts.length, 2)
+        attempts[0].fail()
+        attempts[0].complete({ errMsg: 'reLaunch:fail stale' })
+        const active = app.redirectToSetup()
+        attempts[1].success()
+        assert.equal(await active, 'success')
+        await retried
+        assert.deepEqual(run.native.relaunch, Array(2).fill('/pages/setup/setup'))
+        assert.equal(detail ? page.bootState : page.data.bootState, 'redirecting')
+        page.onUnload()
+        if (!detail) continue
+        const setup = run.page('setup')
+        await setup.onLoad()
+        setup.dispatch('onCodeInput', { detail: { value: 'OURS-VALID' } })
+        await setup.dispatch('onSubmit')
+        run.native.timer.shift()()
+        const destination = new URL(run.native.relaunch.at(-1), 'https://fixture.invalid')
+        assert.equal(destination.pathname, '/pages/moment-detail/moment-detail')
+        assert.deepEqual(Object.fromEntries(destination.searchParams), query)
+        assert.equal(run.requests.filter(row => row.action === 'redeemAccessCode').length, 1)
+        setup.onUnload()
+      }
+    }
+  },
+
+  async 'cold-boot-and-page-share-synchronous-setup-result'() {
+    for (const name of ['home', 'moments']) {
+      for (const success of [false, true]) {
+        const run = runtime(null)
+        run.state.reLaunch = options => success ? options.success() : options.fail()
+        const app = run.launch({ path: `pages/${name}/${name}` })
+        const page = run.page(name)
+        if (name === 'home') await Promise.all([page.onLoad({}), page.onShow()])
+        else await page.loadPage()
+        await app.waitEntryNavigation()
+        assert.deepEqual(run.native.relaunch, ['/pages/setup/setup'], name + ' success=' + success)
+        if (name === 'home') assert.equal(page.data.sessionError, !success)
+        else assert.equal(page.data.bootState, success ? 'redirecting' : 'offline')
+        page.onUnload()
+      }
+    }
+  },
+
+  async 'concurrent-pages-share-one-setup-attempt'() {
+    const run = runtime(null)
+    const attempts = []
+    run.state.reLaunch = options => { attempts.push(options) }
+    const app = run.launch({})
+    const list = run.page('moments')
+    const checking = list.loadPage()
+    const query = { id: 'shared' }
+    const detail = run.page('moment-detail', query)
+    const opening = detail.onLoad(query)
+    await turn()
+    assert.equal(attempts.length, 1)
+    assert.equal(app.redirectToSetup(), app.redirectToSetup())
+    attempts[0].fail()
+    await Promise.all([checking, opening])
+    assert.equal(list.data.bootState, 'offline')
+    assert.equal(detail.bootState, 'pending')
+    assert.equal(list.checkingSession || list.data.loading || detail.data.loading, false)
+    assert.ok(list.data.loadError && detail.data.loadError)
+    assert.equal(attempts.length, 1)
+    detail.onUnload()
+    list.onUnload()
+  },
+
+  async 'stale-setup-failure-does-not-touch-new-page'() {
+    const run = runtime(null)
+    let attempt
+    run.state.reLaunch = options => { attempt = options }
+    const app = run.launch({})
+    const page = run.page('moments')
+    const showing = page.loadPage()
+    await turn()
+    const pending = app.redirectToSetup()
+    page.onUnload()
+    const home = run.page('home')
+    attempt.fail()
+    assert.equal(await pending, 'stale')
+    await showing
+    assert.equal(home.data.sessionError, false)
+    home.onUnload()
   },
 
   async 'home-retries-failed-setup-relaunch'() {
@@ -2140,8 +2374,9 @@ const cases = {
     assert.equal(redemptions[1].payload.startDate, '2026-03-04')
 
     const wxml = fs.readFileSync(path.join(root, 'pages/setup/setup.wxml'), 'utf8')
+    assert.match(wxml.match(/<input[^>]*bindinput="onCodeInput"[^>]*>/)?.[0] ?? '',
+      /disabled="\{\{submitting \|\| activated \|\| activationChecking\}\}"/)
     const controls = [
-      /<input[^>]*bindinput="onCodeInput"[^>]*>/,
       /<button[^>]*bind:chooseavatar="onChooseAvatar"[^>]*>/,
       /<input[^>]*bindinput="onNicknameInput"[^>]*>/,
       /<picker[^>]*bindchange="onPickDate"[^>]*>/,

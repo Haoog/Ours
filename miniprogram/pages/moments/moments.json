@@ -11,15 +11,18 @@
     "nav-bar": "/components/nav-bar/nav-bar",
     "empty-state": "/components/empty-state/empty-state",
     "collection-cover": "/components/collection-cover/collection-cover",
-    "footprint-map": "/components/footprint-map/footprint-map",
+    "embedded-map": "/subpages/map/components/embedded-map/embedded-map",
     "thumbnail-image": "/components/thumbnail-image/thumbnail-image",
     "ui-icon": "/components/ui-icon/ui-icon",
     "bottom-sheet": "/components/bottom-sheet/bottom-sheet",
     "memory-reel": "/subpages/curated/components/memory-reel/memory-reel",
-    "postcard-sheet": "/subpages/curated/components/postcard-sheet/postcard-sheet"
+    "postcard-sheet": "/subpages/curated/components/postcard-sheet/postcard-sheet",
+    "year-imprint": "/subpages/zine/components/year-imprint/year-imprint"
   },
   "componentPlaceholder": {
+    "embedded-map": "view",
     "memory-reel": "view",
-    "postcard-sheet": "view"
+    "postcard-sheet": "view",
+    "year-imprint": "view"
   }
 }

@@ -1,4 +1,4 @@
-import { captureCoupleWriteSession, getSession } from '../services/session'
+import { captureCoupleWriteSession, getSession, registerCoverUrlInvalidator } from '../services/session'
 const CACHE_TTL_MS = 90 * 60 * 1000
 const CACHE_CAPACITY = 256
 const BATCH_SIZE = 50
@@ -91,12 +91,14 @@ function writeCache(scope: RequestScope) {
   }
 }
 
-function evictOldest(scope: RequestScope) {
+function evictOldest(scope: RequestScope): boolean {
+  let evictedPersisted = false
   while (scope.urls.size > CACHE_CAPACITY) {
     const oldest = scope.urls.keys().next().value!
     scope.urls.delete(oldest)
-    if (scope.persisted.has(oldest)) scope.pruneStorage = true
+    if (scope.persisted.has(oldest)) evictedPersisted = true
   }
+  return evictedPersisted
 }
 
 function loadCacheFromStorage(scope: RequestScope) {
@@ -115,8 +117,7 @@ function loadCacheFromStorage(scope: RequestScope) {
         scope.urls.set(key, entry)
       } else scope.pruneStorage = true
     }
-    evictOldest(scope)
-    if (scope.pruneStorage) writeCache(scope)
+    if (evictOldest(scope) || scope.pruneStorage) writeCache(scope)
   } catch {}
 }
 
@@ -369,3 +370,5 @@ export function peekCachedUrl(fileID: string): string {
   if (!fileID.startsWith('cloud://')) return fileID
   return cacheGet(currentScope(), fileID) || ''
 }
+
+registerCoverUrlInvalidator?.(invalidateCachedUrl)

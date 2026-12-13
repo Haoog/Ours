@@ -1,6 +1,6 @@
 import type { MomentMood } from '../services/types'
 
-export const MOOD_OPTIONS: ReadonlyArray<{ key: Exclude<MomentMood, ''>; label: string; icon: string }> = [
+const MOOD_OPTIONS: ReadonlyArray<{ key: Exclude<MomentMood, ''>; label: string; icon: string }> = [
   { key: 'sunny', label: '晴', icon: 'sun' },
   { key: 'rainy', label: '小雨', icon: 'cloud-rain' },
   { key: 'snowy', label: '落雪', icon: 'snowflake' },
@@ -17,8 +17,4 @@ export function moodLabel(mood?: string): string {
 
 export function moodIcon(mood?: string): string {
   return MOOD_OPTIONS.find(option => option.key === mood)?.icon ?? ''
-}
-
-export function isValidMood(mood?: string): mood is MomentMood {
-  return mood === '' || MOOD_OPTIONS.some(option => option.key === mood)
 }

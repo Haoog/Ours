@@ -955,5 +955,25 @@ test('#100 云侧签名首批挂起仍处理后续文件并只返回各批自己
   assert.equal(result[ids[0]], undefined)
 })
 
+test('P6 256 项容量淘汰走 5 秒防抖合并写，坏链主动失效与切账号仍及时生效', async () => {
+  const ids = Array.from({ length: 256 }, (_, index) => `cloud://mock/p6-${index}`)
+  const newcomer = 'cloud://mock/p6-newcomer'
+  const cache = mount({ sdk: batch => ({ fileList: batch.map(id => found(id, url(id))) }) })
+  await cache.resolveCloudUrls(ids)
+  assert.equal(cache.storageWrites.length, 0)
+  cache.advance(5000)
+  assert.equal(cache.storageWrites.length, 1)
+  assert.equal(await cache.resolveCloudUrl(newcomer), url(newcomer))
+  assert.equal(cache.peekCachedUrl(ids[0]), '', '内存中已按 LRU 淘汰最久未用项')
+  assert.equal(cache.storageWrites.length, 1, '容量 LRU 淘汰不再绕过防抖立刻同步 JSON.stringify 落盘')
+  cache.advance(5000)
+  assert.equal(cache.storageWrites.length, 2, '5 秒防抖到期后合并写入淘汰结果')
+  cache.invalidateCachedUrl(ids[1])
+  assert.equal(cache.peekCachedUrl(ids[1]), '')
+  assert.equal(cache.storageWrites.length, 3, '坏链主动失效仍立即清理持久缓存')
+  cache.setSession({ ...ready, openid: 'user-b' })
+  assert.equal(cache.peekCachedUrl(newcomer), '', '切换账号后立即隔离缓存')
+})
+
 // The standard cache check also runs the T3:B1 signing regressions.
 require('./verify-t3-b1-signing.cjs')

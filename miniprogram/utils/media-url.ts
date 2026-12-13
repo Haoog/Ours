@@ -11,22 +11,6 @@ export async function toDisplayUrl(fileIDOrPath: string, options?: { batchCloudR
   return url
 }
 
-export async function resolveMomentImages(images: string[]): Promise<string[]> {
-  const urls = await resolveCloudUrls(images)
-  return images.map(id => urls[id] || '').filter(Boolean)
-}
-
-export async function resolveMomentLivePhotos(
-  livePhotos: { cover: string; video: string; duration: number }[],
-): Promise<{ cover: string; video: string; duration: number }[]> {
-  const covers = await resolveCloudUrls(livePhotos.map(item => item.cover))
-  return livePhotos.map(lp => ({
-      cover: covers[lp.cover] || '',
-      video: lp.video,
-      duration: lp.duration,
-    }))
-}
-
 const THUMBNAIL_CONCURRENCY = 3
 const THUMBNAIL_CACHE_SIZE = 96
 const THUMBNAIL_CLEANUP_PENDING_KEY = 'OURS_THUMBNAIL_CLEANUP_PENDING'

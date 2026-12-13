@@ -28,6 +28,8 @@
   opacity: 0.90;
 }
 
+.nav-bar--no-divider { border-bottom: 0; }
+
 .nav-bar--borderless {
   border-bottom: 0;
   -webkit-backdrop-filter: none;

@@ -87,12 +87,13 @@
           <text class="city-boarding-pass__kicker">OURS BOARDING PASS · TRAVEL LOG</text>
           <text class="city-boarding-pass__city serif" aria-role="heading" aria-label="{{activeCity.name}}">{{activeCity.name}}</text>
           <view class="city-boarding-pass__details">
-            <text wx:if="{{activeCity.firstVisitMonth}}">首访于 {{activeCity.firstVisitMonth}}</text>
+            <text wx:if="{{monthKey}}">本月到访</text>
+            <text wx:elif="{{activeCity.firstVisitMonth}}">首访于 {{activeCity.firstVisitMonth}}</text>
             <text>{{activeCity.stationCount}} 个站点 · {{activeCity.memoryCount}} 篇回忆</text>
           </view>
           <view wx:if="{{activeCity.stationCount > 1}}" class="journey-steps">
           <button bindtap="stepStation" data-step="-1" data-city="{{activeCity.name}}" data-place-action-revision="{{placeActionRevision}}" data-map-overview-revision="{{mapOverviewRevision}}">上一站</button>
-          <text>{{mapOverview ? '按首访日期' : selectedPlace.name}}</text>
+          <text>{{mapOverview ? (monthKey ? '按本月到访日期' : '按首访日期') : selectedPlace.name}}</text>
           <button bindtap="stepStation" data-step="1" data-city="{{activeCity.name}}" data-place-action-revision="{{placeActionRevision}}" data-map-overview-revision="{{mapOverviewRevision}}">下一站</button>
         </view>
           <view class="city-boarding-pass__stub">
@@ -101,8 +102,8 @@
               data-search-revision="{{placeSearchRevision}}" bindtap="onClearPlaceSearch">清除筛选</button>
           </view>
         </view>
-        <text wx:if="{{placeSearchAddressOnly}}" class="place-search__status" aria-role="status">{{placeSearchResults.length ? placeSearchResults.length + ' 站地址含「' + placeSearchQuery + '」' : '暂未在站点地址中看到「' + placeSearchQuery + '」'}}。部分站的地址可能未写城市，可试试搜站名。</text>
-        <text wx:else class="place-search__status" aria-role="status">{{placeSearchResults.length ? '找到 ' + placeSearchResults.length + ' 站' : '没找到地点，试试地名、地址、最近到访日期（如 2024.12.2）或最近故事里的词'}}</text>
+        <text wx:if="{{placeSearchAddressOnly}}" class="place-search__status" aria-role="status">{{placeSearchTotal ? placeSearchTotal + ' 站地址含「' + placeSearchQuery + '」' : '暂未在站点地址中看到「' + placeSearchQuery + '」'}}。部分站的地址可能未写城市，可试试搜站名。</text>
+        <text wx:else class="place-search__status" aria-role="status">{{placeSearchTotal ? '找到 ' + placeSearchTotal + ' 站' : '没找到地点，试试地名、地址、最近到访日期（如 2024.12.2）或最近故事里的词'}}</text>
         <button wx:if="{{!placeSearchAddressOnly}}" class="place-search__shortcut" hover-class="u-press"
           data-search-revision="{{placeSearchRevision}}" bindtap="onSearchFootprintText">查找{{monthKey ? '本月' : ''}}回忆全文 →</button>
         <view wx:for="{{placeSearchResults}}" wx:key="id" class="place-search__row">
@@ -139,12 +140,14 @@
               data-place-action-revision="{{placeActionRevision}}" bindtap="onOpenPlaceSearchRevisit">看到访</button>
           </view>
         </view>
+        <button wx:if="{{placeSearchHasMore}}" class="place-search__shortcut" hover-class="u-press"
+          data-search-revision="{{placeSearchRevision}}" bindtap="onShowMorePlaceSearchResults">显示更多地点</button>
       </view>
     </view>
 
-    <scroll-view wx:if="{{places.length !== 1 || placeSearchOpen || (placeSearchQuery && placeSearchCollapsedRevision !== placeSearchRevision)}}" class="place-chips" scroll-x enhanced show-scrollbar="{{false}}" scroll-into-view="{{selectedChipId}}">
+    <scroll-view wx:if="{{places.length !== 1 || placeSearchOpen || (placeSearchQuery && placeSearchCollapsedRevision !== placeSearchRevision)}}" class="place-chips" scroll-x enhanced show-scrollbar="{{false}}" scroll-into-view="{{selectedChipId}}" bindscrolltolower="onLoadMorePlaceChips">
       <view
-        wx:for="{{placeChipSort === 'count' ? rankedPlaceChips : places}}"
+        wx:for="{{placeChips || places}}"
         wx:key="id"
         id="place-chip-{{index}}"
         class="place-chip {{selectedPlaceId === item.id ? 'is-on' : ''}}"
@@ -162,11 +165,13 @@
         <text wx:if="{{item.latestDateLabel && item.latestMomentDate !== '0000-00-00'}}" class="place-chip__address place-chip__date">{{item.latestDateLabel}}</text>
         <text class="place-chip__count">{{item.momentCount}}</text>
       </view>
+      <button wx:if="{{placeChipsHasMore}}" class="place-chip place-chip--more" hover-class="u-press"
+        data-month-revision="{{monthRevision}}" bindtap="onLoadMorePlaceChips">更多站点 ›</button>
     </scroll-view>
 
     <view wx:if="{{!mapOverview && selectedPlace && places.length > 1 && !activeCity}}" class="journey-steps">
           <button bindtap="stepStation" data-step="-1" data-place-action-revision="{{placeActionRevision}}" data-map-overview-revision="{{mapOverviewRevision}}">上一站</button>
-          <text>{{mapOverview ? '按首访日期' : selectedPlace.name}}</text>
+          <text>{{mapOverview ? (monthKey ? '按本月到访日期' : '按首访日期') : selectedPlace.name}}</text>
           <button bindtap="stepStation" data-step="1" data-place-action-revision="{{placeActionRevision}}" data-map-overview-revision="{{mapOverviewRevision}}">下一站</button>
         </view>
     <view wx:if="{{selectedPlace}}" id="footprint-place-story" class="story-card {{revisitOpen ? 'story-card--revisit' : ''}}" aria-label="{{selectedPlace.latestMomentId && !revisitOpen ? '打开' + selectedPlace.name + (selectedPlace.chipAddress ? '，' + selectedPlace.chipAddress : '') + '的最近回忆' : ''}}" data-map-overview-revision="{{mapOverviewRevision}}" hover-class="{{revisitOpen || restoringPlace || storyState !== 'idle' ? 'none' : 'u-press'}}" data-place-action-revision="{{placeActionRevision}}"
@@ -204,7 +209,12 @@
         <template is="selected-place-address" data="{{place: selectedPlace, restoringPlace, placeActionRevision, mapOverviewRevision}}" />
         <button wx:if="{{!restoringPlace && selectedPlace.latestCover && !coverFailed && !deletedMoments[selectedPlace.latestMomentId] && !movedMoments[selectedPlace.latestMomentId]}}"
           class="station-reel" hover-class="u-press" disabled="{{reelLoading}}" catchtap="onOpenStationReel"
-          data-place-action-revision="{{placeActionRevision}}">{{reelLoading ? '正在准备照片…' : '▶ 放映此地回忆'}}</button>
+          data-place-action-revision="{{placeActionRevision}}"><ui-icon wx:if="{{!reelLoading}}" name="play" size="26" color="accent" aria-hidden="true" />{{reelLoading ? '正在准备照片…' : '放映此地回忆'}}</button>
+        <view wx:if="{{reelNotice && !reelSlides.length}}" class="station-volume" aria-role="status">
+          <text>{{reelNotice}}</text>
+          <button wx:if="{{reelLoadMoreFailed}}" class="station-reel" disabled="{{reelLoading}}" catchtap="onRetryMoreReel">{{reelLoading ? '正在重新显影…' : '重试这一页'}}</button>
+          <button wx:elif="{{reelHasMore}}" class="station-reel" disabled="{{reelLoading}}" catchtap="onLoadMoreReel">{{reelRestart ? (reelLoading ? '正在重新显影…' : '重新放映') : (reelLoading ? '正在翻到下一卷…' : '继续往前翻')}}</button>
+        </view>
         <text wx:if="{{!revisitOpen}}" class="story-card__count">{{selectedPlace.momentCount}} 条回忆</text>
         <text wx:if="{{!revisitOpen}}" class="story-card__content">{{selectedPlace.latestContent ? selectedPlace.latestContent : (selectedPlace.latestHasVideo ? '一段视频，等你回看。' : '这一站，也被你们好好记住了。')}}</text>
         <view wx:if="{{!revisitOpen}}" class="story-card__foot">
@@ -384,10 +394,10 @@
       <button class="passport-save" hover-class="u-press" bindtap="onSavePassport">存为护照明信片</button>
       <view class="passport-grid">
         <button wx:for="{{passportCities}}" wx:key="name" class="passport-stamp passport-stamp--{{item.stamp}}" hover-class="u-press"
-          aria-label="{{item.name + '，' + item.count + ' 篇故事' + (item.firstDate ? '，首访 ' + item.firstDate : '') + '，查看足迹'}}"
+          aria-label="{{item.name + '，' + item.count + ' 篇故事' + (monthKey ? '，本月到访' : (item.firstDate ? '，首访 ' + item.firstDate : '')) + '，查看足迹'}}"
           data-city="{{item.name}}" bindtap="onPassportCity">
           <text class="passport-stamp__name serif">{{item.name}}</text>
-          <text class="passport-stamp__detail">{{item.firstDate || '首访年月未记录'}}</text>
+          <text wx:if="{{monthKey || item.firstDate}}" class="passport-stamp__detail">{{monthKey ? '本月到访' : '首访 ' + item.firstDate}}</text>
           <text class="passport-stamp__detail">{{item.count}} 篇故事</text>
         </button>
       </view>
@@ -398,11 +408,14 @@
     style="position:fixed;z-index:8;bottom:calc(28rpx + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:auto;min-height:44px;line-height:44px;padding:0 30rpx;border-radius:44px;white-space:nowrap;font-size:26rpx;background:var(--c-paper);color:var(--c-accent-deep);box-shadow:var(--c-shadow)">继续放映 · {{bookmark.index + 1}} / {{bookmark.total}}</button>
   <memory-reel id="story-reel" mount-attempt="{{sheetAttempt}}" bind:sheetready="onReelReady"
     initial-index="{{reelStart.index || 0}}" initial-pace="{{reelStart.pace || 'slow'}}" initial-ambient="{{reelStart.ambient || 'off'}}" wx:if="{{reelSlides.length}}" visible="{{true}}" title="{{selectedPlace.name}}" slides="{{reelSlides}}"
+    has-more="{{reelHasMore}}" load-more-failed="{{reelLoadMoreFailed}}" volume-label="{{reelVolumeLabel}}"
+    loading-more="{{reelLoading}}" restart-required="{{reelRestart}}"
+    bind:loadmore="onLoadMoreReel" bind:retrymore="onRetryMoreReel"
     bind:close="onCloseStationReel" bind:open="onReelMoment" bind:postcard="onReelPostcard" />
   <postcard-sheet mount-attempt="{{sheetAttempt}}" bind:sheetready="onCuratedSheetReady" wx:if="{{passportPostcardOpen}}" visible="{{true}}" mode="passport" title="存为护照明信片"
-    passport-cities="{{passportCities}}" passport-summary="{{passportSummary}}" you-name="{{passportYouName}}" them-name="{{passportThemName}}"
+    passport-period="{{passportPeriod}}" passport-cities="{{passportCities}}" passport-summary="{{passportSummary}}" you-name="{{passportYouName}}" them-name="{{passportThemName}}"
     bind:close="onCloseTravelPostcard" bind:previewstart="onPostcardPreviewStart" bind:previewcancel="onPostcardPreviewCancel" />
-  <postcard-sheet mount-attempt="{{sheetAttempt}}" bind:sheetready="onCuratedSheetReady" wx:if="{{postcardFrame}}" visible="{{true}}" mode="moment" edition-label="足迹 · {{selectedPlace.name}}" image-url="{{postcardFrame.fileID || postcardFrame.src}}" caption="{{postcardFrame.excerpt}}"
+  <postcard-sheet mount-attempt="{{sheetAttempt}}" bind:sheetready="onCuratedSheetReady" wx:if="{{postcardFrame}}" visible="{{true}}" mode="moment" edition-label="足迹 · {{selectedPlace.name}}" image-url="{{postcardFrame.printSource || postcardFrame.fileID || postcardFrame.src}}" expect-photo="{{true}}" caption="{{postcardFrame.excerpt}}"
     date-label="{{postcardFrame.dateLabel}}" location="{{postcardFrame.location}}" mood-label="{{postcardFrame.moodLabel}}"
     bind:close="onCloseTravelPostcard" bind:previewstart="onPostcardPreviewStart" bind:previewcancel="onPostcardPreviewCancel" />
 </view>

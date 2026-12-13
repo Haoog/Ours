@@ -128,8 +128,10 @@ function mountDetail({ moments, navigateBack, getAnniversaryScope, eventChannel,
     detail.onUnload()
     await navigateBack()
   }
+  modules['./detail-store'] = modules['../../services/store']
   vm.runInNewContext(detailSource, {
-    Error, exports: {}, require: id => id === '../../utils/curated-sheet' ? loadCuratedSheet({}) : modules[id] ?? {},
+    Error, exports: {}, setTimeout: () => 1, clearTimeout() {},
+    require: id => id === '../../utils/curated-sheet' ? loadCuratedSheet({}) : modules[id] ?? {},
     Page: definition => { detail = definition },
     wx: {
       getStorageSync() {},
@@ -1422,8 +1424,21 @@ async function verifyBackdatedRecapToAnniversary(round459 = false) {
     },
     'services/compose-draft': {
       newPublishId: () => 'recap-write', listAdditionalComposeDrafts: () => [],
+      observeComposeDraftSession: () => () => {},
       waitForComposeDraftSave: async () => {}, readComposeDraft() {}, clearComposeDraft() {},
       saveComposeDraft: async draft => ({ draft: structuredClone(draft), isCurrent: () => true }),
+    },
+    'pages/compose/compose-draft-writer': {
+      newPublishId: () => 'recap-write',
+      clearComposeDraft() {},
+      saveComposeDraft: async draft => ({ draft: structuredClone(draft), isCurrent: () => true }),
+      hasLegacyComposeDraft: () => false,
+      hasUnavailableComposeDraftMedia: () => false,
+      importLegacyComposeDraft: () => null,
+      captureLateComposeVoice: () => {},
+      protectComposePublishRequest: () => () => {},
+      queueUnchangedComposeDraftRemoval: () => {},
+      recoverComposeDraftPhoto: (_id, source) => source,
     },
   }
   const wx = {
@@ -1500,17 +1515,19 @@ async function verifyBackdatedRecapToAnniversary(round459 = false) {
       const row = moments.find(row => row._id === id)
       return row ? { ...row, id, authorRole: 'A', images: [] } : null
     },
-    async getMomentDetail(id, { includeNeighbors } = {}) {
-      const store = modules['services/store']
-      const moment = await store.getMoment(id)
-      if (!moment) return { moment }
-      return { moment, comments: await store.listCommentsPage(), likes: await store.getMomentLikes(),
-        ...(includeNeighbors && { neighbors: { index: 1, total: 1 } }) }
-    },
-    listCommentsPage: async () => ({ items: [], nextCursor: null }),
     getMomentLikes: async () => ({ count: 0 }),
   })
   const sharedStore = modules['services/store']
+  const detailStore = modules['pages/moment-detail/detail-store'] = {
+    ...run('pages/moment-detail/detail-store'),
+    listCommentsPage: async () => ({ items: [], nextCursor: null }),
+    async getMomentDetail(id, { includeNeighbors } = {}) {
+      const moment = await sharedStore.getMoment(id)
+      if (!moment) return { moment }
+      return { moment, comments: await detailStore.listCommentsPage(), likes: await sharedStore.getMomentLikes(),
+        ...(includeNeighbors && { neighbors: { index: 1, total: 1 } }) }
+    },
+  }
   modules['subpages/anniversaries/anniversary-store'] = {
     listAnniversaries: sharedStore.listAnniversaries, cacheAnniversaryList: sharedStore.cacheAnniversaryList,
     readAnniversaryListCache: sharedStore.readAnniversaryListCache,
@@ -1625,7 +1642,8 @@ async function verifyBackdatedRecapToAnniversary(round459 = false) {
   assert.equal(byClass(save, 'is-disabled'), undefined)
   await tap(form.page, save)
   assert.deepEqual(writes.map(({ content, momentDate }) => [content, momentDate]), [[title, date]])
-  assert.deepEqual(toasts, ['已保存'])
+  assert.equal(text(byClass(form.tree(), 'compose-saved__title')), '回忆已保存')
+  assert.deepEqual(toasts, [], '成功回执不叠加提示')
   assert.equal(stack.at(-1), form.page)
   const returnToRecap = form.control('onReturnAfterSave')
   assert.equal(text(returnToRecap), '返回月回顾')
@@ -4579,10 +4597,10 @@ function verifyUpcomingWeekSummary() {
     { id: 'undated', title: '日期待定' },
   ]
   const expected = [
-    ['2026-12-30', '从今天起 7 天内有 3 个纪念日'],
-    ['2026-12-31', '从今天起 7 天内有 3 个纪念日'],
-    ['2027-01-07', '从今天起 7 天内有 0 个纪念日'],
-    ['2026-12-30', ''],
+    ['2026-12-30', '从今天起 7 天内有 3 个纪念日', 0, 3],
+    ['2026-12-31', '从今天起 7 天内有 3 个纪念日', 0, 3],
+    ['2027-01-07', '', 1, 0],
+    ['2026-12-30', '', 0, 0],
   ]
   const actual = expected.map(([day], index) => {
     page.renderList(index === 3 ? entries.slice(-2) : entries, day)
@@ -4594,10 +4612,10 @@ function verifyUpcomingWeekSummary() {
       .filter(label => label === '今天' || label === '就是今天 ✦' || /^(?:还有 \d+ 天|\d+ 天后)$/.test(label))
     const firstOutsideWeek = upcoming.findIndex(label => Number(label.match(/\d+/)?.[0]) >= 7)
     const cardsToCheck = summary ? 0 : firstOutsideWeek < 0 ? upcoming.length : firstOutsideWeek + 1
-    return [day, summary ? text(summary) : '', cardsToCheck]
+    return [day, summary ? text(summary) : '', cardsToCheck, page.data.upcomingWeekCount]
   })
-  console.log(`第239轮 纪念日未来一周：${JSON.stringify(actual)}（日期、首卡前汇总、识别近期数量需查看的卡片数）`)
-  assert.deepEqual(actual, expected.map(([day, summary]) => [day, summary, 0]))
+  console.log(`第239轮 纪念日未来一周：${JSON.stringify(actual)}（日期、首卡前汇总、识别近期数量需查看的卡片数、近期数量）`)
+  assert.deepEqual(actual, expected)
 
   page.renderList([entries[1]], '2026-12-31')
   const hero = nodes(render(page.data)).find(isCard)

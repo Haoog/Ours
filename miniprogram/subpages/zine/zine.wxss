@@ -1,6 +1,9 @@
 page { height: 100%; overflow: hidden; background: transparent; }
 
+.zine.zine--viewer-b { --z-a: var(--c-them); --z-b: var(--c-you); }
 .zine {
+  --z-a: var(--c-you);
+  --z-b: var(--c-them);
   --z-serif: 'Songti SC', STSong, 'Noto Serif CJK SC', Georgia, serif;
   --z-rule: rgba(var(--c-accent-rgb), .28);
   --z-paper: var(--c-bg);
@@ -64,7 +67,15 @@ page { height: 100%; overflow: hidden; background: transparent; }
 .cover__frontispiece text:nth-child(2) { font-size: 44rpx; }
 .cover__capsule { z-index: 1; width: 100%; box-sizing: border-box; padding: 38rpx 28rpx; border: 1px solid var(--z-rule); background: var(--c-surface); }
 .cover__capsule-message { margin-top: 12rpx; color: var(--c-text); font: 600 37rpx/1.5 var(--z-serif); }
-.zine button.cover__save { z-index: 1; }
+.zine__publish { z-index: 1; display: flex; gap: 16rpx; width: 100%; max-width: 560rpx; flex: none; }
+.zine .zine__publish button.zine-button { flex: 1; width: auto; padding: 0 10rpx; white-space: nowrap; }
+.zine button.zine__proof { border: 1px solid var(--z-rule); border-radius: 3rpx; color: var(--c-accent-deep); font-size: 27rpx; }
+.zine.zine--darkroom button.zine-button--primary {
+  background: linear-gradient(140deg, #633f32, #432c25);
+  border: 1px solid #a97759;
+  color: #fff0dd;
+  border-radius: 4rpx;
+}
 .cover__names { margin-bottom: 4rpx; font: 600 37rpx/1.2 var(--z-serif); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .zine button.cover__next { position: relative; z-index: 1; width: auto; padding: 0 20rpx; gap: 15rpx; color: var(--c-accent-deep); font-size: 22rpx; font-weight: 500; letter-spacing: .12em; }
 .cover__chevron { width: 10rpx; height: 10rpx; border-top: 1px solid; border-left: 1px solid; transform: translateY(3rpx) rotate(45deg); }
@@ -82,13 +93,15 @@ page { height: 100%; overflow: hidden; background: transparent; }
 .voices { padding-top: 20rpx; border-top: 1px solid var(--z-rule); }
 .voices__key, .voices__values { display: flex; justify-content: space-between; gap: 18rpx; }
 .voices__person { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 600 31rpx/1.4 var(--z-serif); }
-.voices__person--a { color: var(--c-you); }
-.voices__person--b { color: var(--c-them); }
+.voices__person--a { color: var(--z-a); }
+.voices__person--b { color: var(--z-b); }
 .voices__row { margin-top: 17rpx; }
 .voices__label { margin-bottom: 8rpx; color: var(--c-muted); font-size: 22rpx; }
-.voices__track { height: 13rpx; overflow: hidden; background: var(--c-surface-soft); }
-.voices__track--filled { background: var(--c-them); }
-.voices__track view { height: 100%; background: var(--c-you); }
+.voices__track { display: flex; height: 13rpx; overflow: hidden; background: var(--c-surface-soft); }
+.voices__a { background: var(--z-a); }
+.voices__b { background: var(--z-b); }
+.voices__track--shared view { min-width: 1px; }
+.voices__gap { flex: 0 0 4rpx; background: var(--z-paper); }
 .voices__values { margin-top: 8rpx; color: var(--c-muted); font: 31rpx/1.15 var(--z-serif); }
 .night { display: flex; flex-direction: column; align-items: flex-start; gap: 6rpx; padding: 23rpx 26rpx; border: 1px solid var(--z-rule); background: linear-gradient(120deg, var(--c-accent-soft), transparent), var(--c-surface); }
 .night__hour, .night__title { color: var(--c-accent-deep); font-size: 22rpx; letter-spacing: .13em; }
@@ -173,7 +186,14 @@ page { height: 100%; overflow: hidden; background: transparent; }
   .folio--save { gap: 13rpx; }
   .longmark { height: 33vh; width: 18.5625vh; }
 }
+.zine--swap .longmark { width: var(--z-swap-width); height: var(--z-swap-height); }
+.zine--swap.zine--tight .folio--save { gap: 4px; padding-block: 0; }
+.zine--swap.zine--tight .folio--save .folio__title { margin-top: 2px; font-size: 23px; }
+.zine--swap.zine--tight .colophon__dates { padding-top: 3px; }
+.longmark__photo--replaced { animation: longmark-replace 150ms ease-out; }
+@keyframes longmark-replace { from { opacity: .52; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
+  .longmark__photo--replaced { animation: none; }
   .zine__progress view { transition: none; }
   .zine-skeleton__title, .zine-skeleton__image, .zine-skeleton__line { animation: none; }
 }

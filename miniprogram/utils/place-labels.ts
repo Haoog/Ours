@@ -1,4 +1,4 @@
-import type { MapPlace } from '../../services/types'
+import type { MapPlace } from '../services/types'
 
 export function labelMapPlaces<T extends MapPlace>(rawPlaces: T[]): (T & { chipAddress: string })[] {
   const places = rawPlaces.map(place => {

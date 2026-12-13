@@ -60,6 +60,10 @@ function mount() {
     return Object.entries(where).every(([key, rule]) => {
       const value = val(row, key)
       if (rule?.name === 'gt') return value > rule.value
+      if (rule?.name === 'gte' || rule?.name === 'lte') {
+        return (!rule.gte || (value !== undefined && value >= rule.gte)) &&
+          (!rule.lte || (value !== undefined && value <= rule.lte))
+      }
       if (rule?.name === 'exists') return (value !== undefined) === rule.value
       if (rule?.name === 'in') return [value].flat().some(item => rule.value.includes(item))
       return value === rule
@@ -95,9 +99,22 @@ function mount() {
     if (expr.name === 'or') return values.some(Boolean)
     return Object.fromEntries(Object.entries(expr).map(([key, value]) => [key, evaluate(value, row)]))
   }
+  const rangeOp = (name, value) => {
+    const cond = op(name, value)
+    if (name === 'gte') cond.gte = value
+    if (name === 'lte') cond.lte = value
+    cond.and = other => ({
+      name: 'gte',
+      gte: cond.gte ?? other.gte,
+      lte: cond.lte ?? other.lte,
+    })
+    return cond
+  }
   const db = {
     command: {
       ...Object.fromEntries(['and', 'or', 'gt', 'exists', 'in', 'set', 'remove'].map(name => [name, value => op(name, value)])),
+      gte: value => rangeOp('gte', value),
+      lte: value => rangeOp('lte', value),
       aggregate: Object.fromEntries(['sum', 'push', 'max', 'cond', 'eq', 'gt', 'in', 'ifNull', 'literal', 'or']
         .map(name => [name, value => op(name, value)])),
     },
@@ -612,7 +629,7 @@ test('管理端列表和详情与业务端重建同口径，保留读不到的�
   await run.reject('addPick', { category: 'food', photoFileId: photo('over-limit') }, /媒体数量额度/)
   await run.call('addMoment', { content: '文字动态', requestId: 'migrate-pick-usage' })
   assert.deepEqual(run.couple.usage, { ...before.space.usage, momentCount: 2 })
-  assert.equal(run.couple.usageVersion, 3)
+  assert.equal(run.couple.usageVersion, 4)
   const currentAdmin = mountAdmin(run.couple)
   assert.deepEqual((await currentAdmin.detail()).space.usage, run.couple.usage)
   assert.deepEqual((await currentAdmin.list())[0].usage, run.couple.usage)
@@ -620,7 +637,7 @@ test('管理端列表和详情与业务端重建同口径，保留读不到的�
   assert.deepEqual(currentAdmin.scans, [])
 })
 
-test('管理端缺动态集合时按实际文件计一次，版本 3 详情直接用账面', async () => {
+test('管理端缺动态集合时按实际文件计一次，版本 3 重算，版本 4 直接用有效账面', async () => {
   const picture = photo('charged')
   const couple = { _id: 'space', usageVersion: 2, usage: { momentCount: 0, mediaItems: 1, storageBytes: 17 },
     picks: [{ id: 'picture', photoFileId: picture }, { id: 'text' }], loverNotes: [{ id: 'note', value: '私人内容' }] }
@@ -633,9 +650,18 @@ test('管理端缺动态集合时按实际文件计一次，版本 3 详情直�
   assert.deepEqual((await admin.list())[0].usage, detail.space.usage)
   assert.doesNotMatch(JSON.stringify(detail), /私人内容|charged\.jpg/)
   couple.usageVersion = 3
+  couple.usage = { momentCount: 7, mediaItems: 8, storageBytes: 999 }
+  admin.scans.length = 0
+  assert.deepEqual(await admin.detail(), detail)
+  assert.ok(admin.scans.includes('moments'))
+  assert.ok(admin.scans.includes('rants'))
+  assert.deepEqual((await admin.list())[0].usage, detail.space.usage)
+  couple.usageVersion = 4
+  couple.usage = { ...detail.space.usage }
   admin.scans.length = 0
   admin.probes.length = 0
   assert.deepEqual(await admin.detail(), detail)
+  assert.deepEqual((await admin.list())[0].usage, detail.space.usage)
   assert.deepEqual(admin.scans, [])
   assert.deepEqual(admin.probes, [])
   couple.usage = { momentCount: 0, mediaItems: NaN, storageBytes: 17 }
@@ -832,6 +858,25 @@ test('年度深夜统计兼容 Date、旧毫秒、空态与同名成员', async 
   const { authorSplit } = await run.call('getAnnualZine')
   assert.deepEqual(authorSplit, { aCount: 3, bCount: 2, aChars: 0, bChars: 0,
     lateNightChampion: { role: 'B', name: '甲', count: 2 } })
+})
+
+test('P8: 年度特刊选定年份时仅拉轻量日期建年份列表，详情查询限定选中年份且保留锁定保护', async () => {
+  const run = mount()
+  const lockedFile = photo('locked-shared', 'images')
+  run.moment('y2024', { momentDate: '2024-05-01', content: '2024旧正文', images: [photo('y2024', 'images')] })
+  run.moment('y2025-locked', { momentDate: '2025-05-01', unlockDate: '2027-01-01', images: [lockedFile] })
+  run.moment('y2026-main', { momentDate: '2026-06-01', content: '2026正文', images: [lockedFile, photo('y2026-ok', 'images')] })
+  const res = await run.call('getAnnualZine', { year: 2026 })
+  assert.deepEqual(res.availableYears, [2026, 2025, 2024])
+  assert.equal(res.summary.momentCount, 1)
+  assert.equal(res.highlightMoments[0].coverFileId, photo('y2026-ok', 'images'))
+  const momentQueries = run.queries.filter(q => q.name === 'moments')
+  const fullContentQueries = momentQueries.filter(q => q.fields?.content === true)
+  assert.equal(fullContentQueries.length, 1)
+  assert.equal(fullContentQueries[0].filter.momentDate.gte, '2026-01-01')
+  assert.equal(fullContentQueries[0].filter.momentDate.lte, '2026-12-31')
+  const yearScan = momentQueries.find(q => q.fields?.momentDate === true && !q.fields?.content)
+  assert.ok(yearScan)
 })
 
 test('两种评论写入校验印章并透传四个读取入口，旧文本兼容', async () => {

@@ -1,6 +1,6 @@
 export type ThemeId = 'lavender' | 'peach' | 'mint' | 'sky' | 'darkroom'
 
-export interface ThemeOption {
+interface ThemeOption {
   id: ThemeId
   label: string
   hint: string
@@ -301,7 +301,7 @@ export function getDaylightGlow(now = Date.now()): string {
   if (!themeLoaded) readStoredTheme()
   const id = resolveThemeId(now)
   if (id === 'darkroom') {
-    return 'radial-gradient(ellipse at 76% 24%, rgba(244, 179, 116, 0.03), transparent 70%)'
+    return 'radial-gradient(ellipse at 76% 24%, rgba(244, 179, 116, 0.055), transparent 70%)'
   }
   const tone = { lavender: '240, 167, 118', peach: '207, 147, 192', mint: '136, 190, 138', sky: '121, 188, 239' }[id]
   const hour = beijingHour(now)
@@ -327,6 +327,9 @@ export function getThemeStyle(id: ThemeId = getThemeId()): string {
     '--c-accent-rgb': rgb(theme.vars['--c-accent']),
     '--c-deep-rgb': rgb(theme.vars['--c-accent-deep']),
     '--c-text-rgb': rgb(theme.vars['--c-text']),
+    '--c-bg-rgb': rgb(theme.vars['--c-bg']),
+    '--c-surface-rgb': rgb(theme.vars['--c-surface']),
+    '--c-cover-dim': isDarkTheme(id) ? '0.12' : '0',
   })
     .map(([name, value]) => `${name}:${value}`)
     .join(';')

@@ -37,12 +37,32 @@ async function main() {
       captureCoupleWriteSession: () => ({ getCurrent: () => session }),
     },
     '../../services/compose-draft': {
+      observeComposeDraftSession: () => () => {},
+      listAdditionalComposeDrafts: () => [],
+      waitForComposeDraftSave: async () => {},
+      readComposeDraft: () => null,
       async saveComposeDraft(draft) {
         if (failSave) throw new Error('磁盘已满')
         saved.push(draft)
         return { draft, missingMedia: false, temporaryMedia: false, isCurrent: () => true }
       },
       clearComposeDraft() {},
+    },
+    './compose-draft-writer': {
+      newPublishId: () => 'test',
+      async saveComposeDraft(draft) {
+        if (failSave) throw new Error('磁盘已满')
+        saved.push(draft)
+        return { draft, missingMedia: false, temporaryMedia: false, isCurrent: () => true }
+      },
+      clearComposeDraft() {},
+      hasLegacyComposeDraft: () => false,
+      hasUnavailableComposeDraftMedia: () => false,
+      importLegacyComposeDraft: () => null,
+      captureLateComposeVoice() {},
+      protectComposePublishRequest: () => () => {},
+      queueUnchangedComposeDraftRemoval: () => {},
+      recoverComposeDraftPhoto: (_id, source) => source,
     },
     '../../services/date': { todayKey: () => '2026-01-01' },
     '../../services/theme': { getThemeStyle: () => '' },
@@ -164,19 +184,34 @@ async function main() {
     setStorageSync: (key, value) => storage.set(key, value),
     removeStorageSync: key => storage.delete(key),
   })
+  const draftSession = {
+    requireSession: () => current,
+    getSession: () => current,
+    coupleId: () => current.coupleId,
+    getVerifiedReadySession: () => current.status === 'ready' ? current : null,
+    captureCoupleWriteSession: () => {
+      const { coupleId, role, openid } = current
+      return { coupleId, role, getCurrent: () => current.status === 'ready' && current.coupleId === coupleId &&
+        current.role === role && current.openid === openid ? current : null }
+    },
+  }
   compile('miniprogram/services/compose-draft.ts', {
     exports: draftService,
-    require: id => id === './session' ? {
-      requireSession: () => current,
-      getVerifiedReadySession: () => current.status === 'ready' ? current : null,
-      captureCoupleWriteSession: () => {
-        const { coupleId, role, openid } = current
-        return { getCurrent: () => current.coupleId === coupleId && current.role === role && current.openid === openid ? current : null }
-      },
-    } : { todayKey: () => '2026-01-01' },
+    require: id => id === './session' ? draftSession : { todayKey: () => '2026-01-01' },
     wx,
     Promise, Date, Math, Map, Error,
   })
+  const draftWriter = {}
+  compile('miniprogram/pages/compose/compose-draft-writer.ts', {
+    exports: draftWriter,
+    require: id => ({
+      '../../services/date': { todayKey: () => '2026-01-01' },
+      '../../services/compose-draft': draftService,
+    })[id],
+    wx,
+    Promise, Date, Math, Map, Set, Error,
+  })
+  Object.assign(draftService, draftWriter)
   for (const changed of [{ coupleId: 'B', role: 'B', openid: 'bob' }, { coupleId: 'A', role: 'A', openid: 'other' }, { coupleId: 'A', role: 'B', openid: 'alice' }]) {
     current = { status: 'ready', coupleId: 'A', role: 'A', openid: 'alice' }
     const pending = draftService.saveComposeDraft({ requestId: Math.random().toString(), images: ['/photo.jpg'], video: '', videoCover: '', livePhotos: [], voice: null })
@@ -214,7 +249,7 @@ async function main() {
   const storeModules = {
     './cloud-api': cloudApi,
     '../utils/async-pool': pool,
-    './session': { coupleId: () => session.coupleId, requireSession: () => session, getSession: () => session },
+    './session': draftSession,
   }
   const mediaUpload = {}
   compile('miniprogram/services/media-upload.ts', { exports: mediaUpload, wx })
@@ -230,6 +265,7 @@ async function main() {
   })
   Object.assign(modules['./compose-store'], store)
   Object.assign(modules['../../services/compose-draft'], draftService)
+  Object.assign(modules['./compose-draft-writer'], draftWriter)
   const storedDraft = () => draftService.readComposeDraft()
   const created = () => calls.filter(call => call.action === 'addMoment')
   const createSuccess = payload => ({ result: { ok: true, data: { id: 'saved', ...payload } } })

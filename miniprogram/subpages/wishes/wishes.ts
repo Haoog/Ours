@@ -1,4 +1,5 @@
 import { getAppInstance } from '../../app'
+import { clearPickedTicketIfMatch, readPickedTicketSnapshot, syncTodayPickedTicket } from '../../utils/picked-ticket'
 import { todayKey } from '../../services/date'
 import { prepareWishFulfillDraft } from '../../services/moments-list-state'
 import { captureCoupleWriteSession, getVerifiedReadySession, syncSession } from '../../services/session'
@@ -15,6 +16,15 @@ const categories: { id: WishCategory; label: string }[] = [
 const states = [{ id: 'all', label: '全部' }, { id: 'open', label: '未赴约' }, { id: 'done', label: '已赴约' }]
 type WishFields = { title: string; category: WishCategory; note: string }
 type WishCard = WishItem & { categoryLabel: string; stampDate: string }
+function fulfillmentSnapshot({ id, fulfilledAt, fulfilledByRole, fulfilledDate, momentId }: WishItem) {
+  return Object.freeze({ id, fulfilledAt, fulfilledByRole, fulfilledDate, momentId })
+}
+type Fulfillment = ReturnType<typeof fulfillmentSnapshot>
+function sameFulfillment(item: WishItem | undefined, snapshot: Fulfillment) {
+  return !!item?.fulfilled && item.id === snapshot.id && item.fulfilledAt === snapshot.fulfilledAt &&
+    item.fulfilledByRole === snapshot.fulfilledByRole && item.fulfilledDate === snapshot.fulfilledDate && item.momentId === snapshot.momentId
+}
+
 const blankFields: WishFields = { title: '', category: 'travel', note: '' }
 const emptyList: WishListResponse = { items: [], version: 0, counts: { total: 0, done: 0, open: 0 } }
 
@@ -24,7 +34,7 @@ Page({
     categoryFilters: [{ id: 'all', label: '全部' }, ...categories],
     category: 'all', state: 'all', cards: [] as WishCard[], counts: emptyList.counts,
     loading: true, ready: false, bound: false, error: '', busy: false,
-    editing: false, editBaseId: '', form: blankFields, menuId: '',
+    canSave: false, editing: false, editBaseId: '', form: blankFields, menuId: '',
     menuWish: null as WishItem | null, stampId: '', recentId: '', restored: false,
   },
   model: emptyList,
@@ -35,6 +45,8 @@ Page({
   navigating: null as symbol | null,
   visible: false,
   drafts: new Map<string, { form: WishFields; base?: WishItem; id: string }>(),
+  failedCovers: new Map<string, string>(),
+  recent: undefined as Fulfillment | undefined,
   stampIndex: -1,
   recentTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   stampTimer: undefined as ReturnType<typeof setTimeout> | undefined,
@@ -47,10 +59,7 @@ Page({
   onHide() {
     this.visible = false
     this.navigating = null
-    clearTimeout(this.stampTimer)
-    this.stampTimer = undefined
-    clearTimeout(this.recentTimer)
-    this.setData({ stampId: '', recentId: '' })
+    this.clearRecent()
     this.updateCards()
   },
   onBack() {
@@ -59,8 +68,7 @@ Page({
   onUnload() {
     this.visible = false
     this.navigating = null
-    clearTimeout(this.stampTimer)
-    clearTimeout(this.recentTimer)
+    this.clearRecent()
     this.drafts.clear()
     this.readRevision++
     this.owner = null
@@ -69,19 +77,43 @@ Page({
     this.model = model
     this.updateCards()
   },
+  clearRecent() {
+    clearTimeout(this.stampTimer)
+    clearTimeout(this.recentTimer)
+    this.stampTimer = this.recentTimer = undefined
+    this.recent = undefined
+    if (this.data.stampId || this.data.recentId) this.setData({ stampId: '', recentId: '' })
+  },
   updateCards() {
+    if (this.recent && !sameFulfillment(this.findWish(this.recent.id), this.recent)) this.clearRecent()
     const { state, category } = this.data
     const cards = (this.model as WishListResponse).items.filter(item => (category === 'all' || item.category === category) &&
       (state === 'all' || item.id === this.data.stampId || item.fulfilled === (state === 'done'))).map(item => ({
         ...item,
+        coverUrl: this.failedCovers.get(item.id) === item.coverUrl ? '' : item.coverUrl || '',
         categoryLabel: categories.find(({ id }) => id === item.category)?.label || '',
         stampDate: (item.fulfilledDate || (item.fulfilledAt ? todayKey(new Date(item.fulfilledAt)) : '')).replace(/-/g, '.'),
       }))
     const index = cards.findIndex(card => card.id === this.data.stampId)
     if (state === 'open' && index >= 0 && this.stampIndex >= 0) cards.splice(this.stampIndex, 0, ...cards.splice(index, 1))
-    const recent = this.findWish(this.data.recentId)
-    if (this.data.recentId && (!recent?.fulfilled || recent.momentId)) this.setData({ recentId: '' })
     this.setData({ cards, counts: this.model.counts, menuWish: this.findWish(this.data.menuId) ?? null })
+  },
+  onCoverError(event: WechatMiniprogram.BaseEvent) {
+    const { id, src } = event.currentTarget.dataset
+    if (!src || this.findWish(id)?.coverUrl !== src) return
+    this.failedCovers.set(id, src)
+    this.updateCards()
+  },
+  invitePartner() {
+    if (!this.visible || this.data.loading || !this.data.ready || this.data.bound) return
+    const session = getVerifiedReadySession()
+    if (session?.status !== 'ready' || !session.openid || !session.coupleId || !session.couple || session.couple.memberB) return this.refresh()
+    this.navigate('/pages/bind/bind')
+  },
+  emptyAction() {
+    if (!this.data.counts.total) return this.newWish()
+    this.setData({ category: 'all', state: 'all' })
+    this.updateCards()
   },
   async refresh() {
     const revision = ++this.readRevision
@@ -90,34 +122,31 @@ Page({
       await getAppInstance().waitBoot()
       const session = getVerifiedReadySession() ?? await syncSession()
       if (revision !== this.readRevision) return
-      const bound = session.status === 'ready' && !!session.couple?.memberB
+      const connected = session.status === 'ready' && !!session.openid && !!session.coupleId && !!session.couple
+      const bound = connected && !!session.couple?.memberB
       if (!bound || !this.owner?.getCurrent()) {
         this.owner = null
         this.drafts.clear()
-        this.setData({ recentId: '', stampId: '' })
+        this.failedCovers.clear()
+        this.clearRecent()
         this.editBase = undefined
         this.applyList(emptyList)
-        this.setData({ bound: false, ready: false, editing: false, menuId: '' })
+        this.setData({ bound: false, ready: false, busy: false, editing: false, menuId: '' })
       }
       if (!bound) {
-        this.setData({ ready: true })
+        this.setData({ ready: connected, error: connected ? '' : '连接尚未就绪，请恢复连接' })
         return
       }
       const owner = this.owner ?? captureCoupleWriteSession()
       this.owner = owner
+      const snapshot = readPickedTicketSnapshot(owner.coupleId)
       const model = await listWishes({ fresh: true })
       if (revision !== this.readRevision || !owner.getCurrent()) return
       this.applyList(model)
-      try {
-        const key = 'ours_picked_ticket_v1'
-        const all = wx.getStorageSync(key)
-        const ticket = all?.[owner.coupleId]
-        if (ticket?.mode === 'wishes' && !model.items.some(item => item.id === ticket.id && !item.fulfilled)) {
-          const remaining = { ...all }
-          delete remaining[owner.coupleId]
-          wx.setStorageSync(key, remaining)
-        }
-      } catch { /* Ticket storage is optional. */ }
+      if (model.supported !== false && snapshot?.mode === 'wishes' &&
+          !model.items.some(item => item.id === snapshot.id && !item.fulfilled)) {
+        clearPickedTicketIfMatch(owner.coupleId, snapshot)
+      }
       this.setData({ ready: true, bound: true })
     } catch {
       if (revision === this.readRevision) {
@@ -145,7 +174,7 @@ Page({
     const key = item?.id || ''
     const draft = this.drafts.get(key)
     this.drafts.delete(key)
-    this.setData({ restored: !!draft })
+    this.setData({ restored: !!draft, canSave: !!(draft?.form.title ?? item?.title ?? '').trim() })
     if (draft) {
       this.editBase = draft.base
       this.newWishId = draft.id
@@ -171,7 +200,7 @@ Page({
     this.closeEditor()
   },
   closeEditor() { if (!this.data.busy) this.setData({ editing: false }) },
-  titleInput(event: WechatMiniprogram.Input) { this.setData({ 'form.title': event.detail.value }) },
+  titleInput(event: WechatMiniprogram.Input) { this.setData({ 'form.title': event.detail.value, canSave: !!event.detail.value.trim() }) },
   noteInput(event: WechatMiniprogram.Input) { this.setData({ 'form.note': event.detail.value }) },
   chooseCategory(event: WechatMiniprogram.BaseEvent) {
     this.setData({ 'form.category': event.currentTarget.dataset.id })
@@ -189,19 +218,26 @@ Page({
     const base = this.editBase
     const wishId = this.newWishId
     if (!base) return this.write(() => addWish({ ...fields, wishId }))
+    const coupleId = this.owner?.coupleId || ''
+    const day = todayKey()
+    const ticket = readPickedTicketSnapshot(coupleId)
+    const pickedAt = ticket?.mode === 'wishes' && ticket.day === day && ticket.id === base.id ? ticket.pickedAt : undefined
     const patch: Partial<WishFields> = {}
     if (fields.title !== base.title) patch.title = fields.title
     if (fields.category !== base.category) patch.category = fields.category
     if (fields.note !== (base.note || '')) patch.note = fields.note
     if (!Object.keys(patch).length) return this.closeEditor()
-    return this.write((version: number, current?: WishItem) => {
+    return this.write(async (version: number, current?: WishItem) => {
       if (!current ||
           (patch.title !== undefined && current.title !== base.title && current.title !== fields.title) ||
           (patch.category !== undefined && current.category !== base.category && current.category !== fields.category) ||
           (patch.note !== undefined && (current.note || '') !== (base.note || '') && (current.note || '') !== fields.note)) {
         throw new Error('这条心愿已变动，请重新打开后编辑')
       }
-      return updateWish({ ...patch, wishId: base.id, version })
+      const { item } = await updateWish({ ...patch, wishId: base.id, version })
+      if (pickedAt !== undefined && this.owner?.getCurrent()?.coupleId === coupleId && !item.fulfilled) {
+        syncTodayPickedTicket(coupleId, todayKey(), { day, mode: 'wishes', id: item.id, pickedAt, title: item.title, note: item.note || '' })
+      }
     }, base.id)
   },
   markFulfilled(event?: WechatMiniprogram.BaseEvent) {
@@ -211,16 +247,15 @@ Page({
     return this.write(async (version: number, current?: WishItem) => {
       if (current && !current.fulfilled) saved = await fulfillWish({ wishId: id, version })
     }, id, () => {
-      if (!saved?.item.fulfilled) return
+      if (!saved?.item.fulfilled || saved.item.id !== id || saved.applied !== true ||
+          saved.version !== this.model.version + 1) return
       const { item, version } = saved
       const { items, counts }: WishListResponse = this.model
-      if (this.visible) {
-        clearTimeout(this.stampTimer)
+      if (this.visible && !item.momentId) {
+        this.clearRecent()
+        this.recent = fulfillmentSnapshot(item)
         this.stampIndex = this.data.cards.findIndex(card => card.id === id)
-        clearTimeout(this.recentTimer)
         this.setData({ stampId: id, recentId: id })
-        this.recentTimer = setTimeout(() => this.setData({ recentId: '' }), 6000)
-        ;(this.recentTimer as { unref?: () => void })?.unref?.()
         tapMedium()
         this.stampTimer = setTimeout(() => {
           this.stampTimer = undefined
@@ -233,17 +268,28 @@ Page({
     })
   },
   undoRecent() {
-    const id = this.data.recentId
-    if (!id) return
-    return this.write((version: number, current?: WishItem) => {
-      if (!current?.fulfilled || current.momentId) throw new Error('这条心愿已变动，请重新查看')
-      return fulfillWish({ wishId: id, fulfilled: false, version })
-    }, id)
+    const snapshot = this.recent
+    if (!snapshot || snapshot.id !== this.data.recentId || !sameFulfillment(this.findWish(snapshot.id), snapshot)) {
+      this.clearRecent()
+      return this.updateCards()
+    }
+    return this.restoreFulfillment(snapshot)
   },
   restoreWish() {
-    const id = this.data.menuId
-    if (id) return this.write((version: number, current?: WishItem) => current?.fulfilled
-      ? fulfillWish({ wishId: id, fulfilled: false, version }) : undefined, id)
+    const item = this.findWish(this.data.menuId)
+    if (item?.fulfilled) return this.restoreFulfillment(fulfillmentSnapshot(item))
+  },
+  restoreFulfillment(snapshot: Fulfillment) {
+    const { id, momentId } = snapshot
+    return this.write((version: number, current?: WishItem) => {
+      if (!sameFulfillment(current, snapshot)) {
+        if (this.data.recentId === id) this.clearRecent()
+        this.setData({ menuId: '' })
+        throw new Error(current?.momentId && current.momentId !== momentId
+          ? 'TA 刚刚补记了这次赴约，已为你更新' : '这条心愿已变动，请重新查看')
+      }
+      return fulfillWish({ wishId: id, fulfilled: false, version })
+    }, id)
   },
   confirmDelete() {
     const id = this.data.menuId
@@ -283,7 +329,12 @@ Page({
     } catch (error) {
       if (isCurrent()) wx.showToast({ title: error instanceof Error ? error.message : '暂时无法保存，请重试', icon: 'none' })
     } finally {
-      if (owner === this.owner || !this.owner) this.setData({ busy: false })
+      if (owner === this.owner) this.setData({ busy: false }, () => {
+        if (!onSaved || !isCurrent() || !this.visible || this.data.busy || this.data.loading || this.data.recentId !== id) return
+        clearTimeout(this.recentTimer)
+        this.recentTimer = setTimeout(() => this.clearRecent(), 6000)
+        ;(this.recentTimer as { unref?: () => void })?.unref?.()
+      })
     }
   },
   openPicks() {

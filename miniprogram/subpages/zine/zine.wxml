@@ -1,4 +1,4 @@
-<view class="zine {{compactLayout ? 'zine--compact' : ''}}" style="{{themeStyle}};padding-bottom:{{safeBottom}}px;--z-folio-height:{{folioHeight + (art.capsuleOnly ? 44 : 0)}}px;">
+<view class="zine {{darkroom ? 'zine--darkroom' : ''}} {{art.viewerB ? 'zine--viewer-b' : ''}} {{compactLayout ? 'zine--compact' : ''}} {{swapWidth && art.highlights.length >= 5 ? 'zine--swap' : ''}} {{tightSave ? 'zine--tight' : ''}}" style="{{themeStyle}};--z-swap-width:{{swapWidth}}px;--z-swap-height:{{swapWidth * 1600 / 900}}px;padding-bottom:{{safeBottom}}px;--z-folio-height:{{folioHeight + (art.capsuleOnly ? 44 : 0)}}px;">
   <view class="zine__header" style="padding-top:{{headerTop}}px;padding-right:{{headerRight}}px;">
     <button class="zine-button zine__back" bindtap="onBack" aria-label="返回">
       <ui-icon name="chevron-left" size="34" color="text" aria-hidden="true" />
@@ -14,10 +14,10 @@
     <block wx:for="{{folios}}" wx:for-item="folio" wx:for-index="folioIndex" wx:key="*this">
       <swiper-item wx:if="{{folioIndex < pageCount}}">
         <scroll-view wx:if="{{compactLayout}}" class="zine__folio-scroll" scroll-y="{{true}}">
-          <template is="{{folio}}" data="{{art: art, saving: saving}}" />
+          <template is="{{folio}}" data="{{art: art, saving: saving, proofing: proofing}}" />
         </scroll-view>
         <view wx:else class="zine-page">
-          <template is="{{folio}}" data="{{art: art, saving: saving}}" />
+          <template is="{{folio}}" data="{{art: art, saving: saving, proofing: proofing}}" />
         </view>
       </swiper-item>
     </block>
@@ -67,7 +67,7 @@
     </view>
     <view class="cover__byline"><view class="cover__names">{{art.names}}</view><view class="folio__quiet">{{art.together}}</view></view>
     <button wx:if="{{!art.capsuleOnly}}" class="zine-button cover__next" bindtap="onCoverNext" aria-label="翻到年度数字印记">翻到数字印记 <view class="cover__chevron" aria-hidden="true"></view></button>
-    <button wx:else class="zine-button zine-button--primary cover__save" bindtap="onSave" loading="{{saving}}" disabled="{{saving}}">{{saving ? '正在印制长签…' : '保存年度长签至相册'}}</button>
+    <block wx:else><template is="publish" data="{{saving: saving, proofing: proofing}}" /></block>
   </view>
 </template>
 
@@ -91,11 +91,15 @@
       <view class="voices__key"><view class="voices__person voices__person--a">{{art.aName}}</view><view class="voices__person voices__person--b">{{art.bName}}</view></view>
       <view class="voices__row" wx:for="{{art.splits}}" wx:key="label">
         <view class="voices__label">{{item.label}}</view>
-        <view class="voices__track {{item.total ? 'voices__track--filled' : ''}}" aria-hidden="true"><view style="width:{{item.aRatio}}%;"></view></view>
+        <view class="voices__track {{item.shared ? 'voices__track--shared' : ''}}" aria-hidden="true">
+          <view wx:if="{{item.total}}" class="voices__a" style="flex-grow:{{item.aRatio}};"></view>
+          <view wx:if="{{item.shared}}" class="voices__gap"></view>
+          <view wx:if="{{item.total}}" class="voices__b" style="flex-grow:{{100 - item.aRatio}};"></view>
+        </view>
         <view class="voices__values"><text>{{item.a}} {{item.unit}}</text><text>{{item.b}} {{item.unit}}</text></view>
       </view>
     </view>
-    <view class="night"><view class="night__hour">22:00 — 05:00</view><view class="night__title">深夜记录王</view><view class="night__name">{{art.lateTitle}}</view><view class="folio__quiet">{{art.lateDetail}}</view><view wx:if="{{art.lateNote}}" class="night__note">{{art.lateNote}}</view></view>
+    <view class="night"><view class="night__hour">22:00 — 05:00</view><view class="night__title">深夜记录王</view><view class="night__name {{art.lateRole === 'A' ? 'voices__person--a' : art.lateRole === 'B' ? 'voices__person--b' : ''}}">{{art.lateTitle}}</view><view class="folio__quiet">{{art.lateDetail}}</view><view wx:if="{{art.lateNote}}" class="night__note">{{art.lateNote}}</view></view>
   </view>
 </template>
 
@@ -125,10 +129,15 @@
   <view class="folio folio--reading folio--gallery">
     <view class="folio__heading"><view class="folio__kicker">HIGHLIGHTS</view><view class="folio__title">高光画廊</view></view>
     <view wx:if="{{art.highlights.length}}" class="gallery gallery--{{art.highlights.length}}">
-      <button wx:for="{{art.highlights}}" wx:key="id" class="zine-button gallery__frame" data-id="{{item.id}}" bindtap="onHighlight" aria-label="打开回忆 {{item.date}} {{item.caption}}">
-        <view class="gallery__picture"><image wx:if="{{!item.failed}}" src="{{item.src}}" mode="aspectFill" webp="{{true}}" data-index="{{index}}" data-src="{{item.src}}" binderror="onPhotoError" aria-hidden="true"></image><text wx:else>影像待续</text></view>
-        <view class="gallery__caption">{{item.date || '回忆剪影'}}</view>
-      </button>
+      <block wx:for="{{art.highlights}}" wx:key="id">
+        <button wx:if="{{item.failed}}" class="zine-button gallery__frame" data-id="{{item.id}}" data-index="{{index}}" bindtap="onRetryPhoto" disabled="{{saving}}" aria-label="重试照片 {{item.date}}">
+          <view class="gallery__picture">影像待续 · 重试</view>
+        </button>
+        <button wx:else class="zine-button gallery__frame" data-id="{{item.id}}" bindtap="onHighlight" aria-label="打开回忆 {{item.date}} {{item.caption}}">
+          <view class="gallery__picture"><image src="{{item.src}}" mode="aspectFill" webp="{{true}}" data-index="{{index}}" data-src="{{item.src}}" binderror="onPhotoError" aria-hidden="true"></image></view>
+          <view class="gallery__caption">{{item.date || '回忆剪影'}}</view>
+        </button>
+      </block>
     </view>
     <view wx:else class="gallery-blank"><view class="gallery-blank__mark" aria-hidden="true">∞</view><view class="folio__aside">没有装裱进来的照片，<text>也有值得反复读的回忆。</text></view></view>
     <view wx:if="{{art.highlights.length}}" class="folio__quiet gallery__hint">轻触照片，翻回那天的回忆</view>
@@ -144,7 +153,7 @@
     <view class="longmark" aria-label="年度长签缩略预览">
       <canvas id="longmark-preview" type="2d" class="longmark__canvas" aria-hidden="true" />
       <view class="longmark__photos">
-        <view wx:for="{{art.slots}}" wx:key="index" class="longmark__photo" style="{{item.style}}" data-slot="{{index}}"
+        <view wx:for="{{art.slots}}" wx:key="index" class="longmark__photo {{item.replaced ? 'longmark__photo--replaced' : ''}}" style="{{item.style}}" data-slot="{{index}}"
           aria-role="{{art.highlights.length > 4 ? 'button' : 'img'}}" aria-label="第 {{index + 1}} 格 {{art.highlights[item.index].date}}{{art.highlights.length > 4 ? '，点按换图' : ''}}" bindtap="onReplaceHighlight">
           <image wx:if="{{!art.highlights[item.index].failed}}" src="{{art.highlights[item.index].src}}" mode="aspectFill" webp="{{true}}"
             data-index="{{item.index}}" data-src="{{art.highlights[item.index].src}}" bindload="onLongmarkLoad" binderror="onPhotoError" />
@@ -154,6 +163,13 @@
     </view>
     <view wx:if="{{art.highlights.length > 4}}" class="folio__quiet">轻点长签里的照片换一张</view>
     <view wx:else class="colophon__signature">{{art.names}} <text>敬上</text></view>
-    <button class="zine-button zine-button--primary" bindtap="onSave" loading="{{saving}}" disabled="{{saving}}">{{saving ? '正在印制长签…' : '保存年度长签至相册'}}</button>
+    <template is="publish" data="{{saving: saving, proofing: proofing}}" />
+  </view>
+</template>
+
+<template name="publish">
+  <view class="zine__publish">
+    <button class="zine-button zine__proof" bindtap="onPreview" loading="{{proofing}}" disabled="{{saving}}">预览长签</button>
+    <button class="zine-button zine-button--primary" bindtap="onSave" aria-label="保存年度长签至相册" loading="{{saving && !proofing}}" disabled="{{saving}}">保存到相册</button>
   </view>
 </template>

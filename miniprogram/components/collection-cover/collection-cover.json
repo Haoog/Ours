@@ -1,4 +1,7 @@
 {
   "component": true,
-  "usingComponents": { "thumbnail-image": "/components/thumbnail-image/thumbnail-image" }
+  "usingComponents": {
+    "thumbnail-image": "/components/thumbnail-image/thumbnail-image",
+    "ui-icon": "../ui-icon/ui-icon"
+  }
 }

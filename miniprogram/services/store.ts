@@ -3,13 +3,12 @@
 import { callOurs } from './cloud-api'
 import { fileExt, uploadOne } from './media-upload'
 import { holdUpload, releaseUploads, forgetUploadHolds, retryUploadCleanup, fallbackUploadCleanup } from './upload-cleanup'
-import { invalidateCachedUrl, peekCachedUrl, resolveCloudUrl as resolveCachedCloudUrl, seedCachedUrls } from '../utils/cloud-url-cache'
+import { peekCachedUrl, resolveCloudUrl as resolveCachedCloudUrl, seedCachedUrls } from '../utils/cloud-url-cache'
 import { truncateText } from '../utils/truncate-text'
 import {
   coupleId,
   getSession,
   requireSession,
-  bootstrapSession,
   captureCoupleWriteSession,
   redeemAccessCodeAndCache,
   persistSession,
@@ -29,16 +28,11 @@ import {
   CapsuleSummary,
   YearHeatmap,
   MomentComment,
-  type CommentStampId,
   MomentLikes,
   MomentLikeReceipt,
-  MapPlace,
-  MapCityStat,
   MomentsStats,
   MomentCollectionTag,
   MomentCollectionPlace,
-  MomentNeighbors,
-  MomentNeighborPositionHint,
   MomentsBriefStats,
   MomentEditVersions,
 } from './types'
@@ -68,13 +62,13 @@ export function getRelationshipMembers() {
   return { me: couple.memberB!, partner: couple.memberA }
 }
 
-export function getCouple(): Couple | null {
-  return getSession()?.couple ?? null
+export function isCoupleCoverSupported(): boolean {
+  const s = getSession()
+  return s?.status === 'ready' && s.coupleCoverSupported === true
 }
 
-export async function refreshCouple(): Promise<Couple | null> {
-  const s = await bootstrapSession()
-  return s.couple
+export function getCouple(): Couple | null {
+  return getSession()?.couple ?? null
 }
 
 export async function redeemAccessCode(input: {
@@ -85,45 +79,6 @@ export async function redeemAccessCode(input: {
 }): Promise<Couple> {
   const s = await redeemAccessCodeAndCache(input)
   return s.couple!
-}
-
-export interface PartnerInvite {
-  token: string
-  expiresAt: number
-}
-
-export interface PartnerInviteRequest {
-  requestId: string
-  token: string
-  baseline: string
-}
-
-export function getPartnerInviteBaseline(): Promise<{ status: 'ready'; baseline: string } | { status: 'joined' }> {
-  return callOurs('getPartnerInviteBaseline', { coupleId: coupleId() })
-}
-
-export type PartnerInviteResult =
-  | { status: 'created'; expiresAt: number }
-  | { status: 'joined' | 'superseded' | 'expired' | 'rejected' }
-
-export function createPartnerInvite(request: PartnerInviteRequest): Promise<PartnerInviteResult> {
-  return callOurs('createPartnerInviteOnce', {
-    ...request, coupleId: coupleId(), ownerOpenid: requireSession().openid,
-  })
-}
-
-export class PartnerInviteValidationUnavailableError extends Error {}
-
-export async function validatePartnerInvite(token: string): Promise<{ status: 'valid' | 'invalid' | 'joined' }> {
-  try {
-    return await callOurs('validatePartnerInvite', { coupleId: coupleId(), token })
-  } catch (err) {
-    if (err instanceof Error && 'business' in err && err.business === true &&
-        err.message === '未知 action: validatePartnerInvite') {
-      throw new PartnerInviteValidationUnavailableError(err.message)
-    }
-    throw err
-  }
 }
 
 type ProfileVersions = Partial<Record<string, string>>
@@ -265,7 +220,7 @@ const DEFAULT_PAGE_SIZE = 20
 
 type MomentMarker = Pick<Moment, 'kind' | 'systemKind'>
 
-function isAutomaticCheckin(moment: MomentMarker | null): boolean {
+export function isAutomaticCheckin(moment: MomentMarker | null): boolean {
   return moment?.kind === 'system' && moment.systemKind === 'checkin'
 }
 
@@ -295,9 +250,9 @@ export interface MomentsPage<T = Moment> {
   timelineChanged?: boolean
 }
 
-type MomentListFilters = MomentFilters & { mood?: MomentMood; capsuleOnly?: boolean }
+export type MomentListFilters = MomentFilters & { mood?: MomentMood; capsuleOnly?: boolean }
 
-function momentFilterPayload(filters: MomentListFilters = {}): MomentListFilters {
+export function momentFilterPayload(filters: MomentListFilters = {}): MomentListFilters {
   const { tag, mediaFilter, keyword, locationName, locationKey, year, month, momentDate, authorFilter, mood, capsuleOnly } = filters
   return {
     ...Object.fromEntries(Object.entries({
@@ -316,6 +271,7 @@ type MomentsPageOptions = MomentListFilters & {
   recapPreview?: true
   photoAlbum?: true
   timelineListProjection?: true
+  reelProjection?: boolean
   knownTotal?: number
   expectedTimelineVersion?: number
   expectedDate?: string
@@ -364,8 +320,10 @@ export async function listMomentsPage(options?: MomentsPageOptions & Partial<Day
   if (options?.photoAlbum === true && filters.mediaFilter === 'image') payload.photoAlbum = true
   const action = filters.keyword && dayMemoryDate === undefined ? 'searchMoments' : 'listMoments'
   if (action === 'searchMoments') payload.searchListProjection = true
-  else if (options?.timelineListProjection && !payload.photoAlbum && !payload.recapPreview &&
-    !payload.locationPreview && dayMemoryDate === undefined) payload.timelineListProjection = true
+  else if (!payload.photoAlbum && !payload.recapPreview && !payload.locationPreview && dayMemoryDate === undefined) {
+    if (options?.reelProjection === true) payload.reelProjection = true
+    if (options?.timelineListProjection) payload.timelineListProjection = true
+  }
   if (options?.expectedTimelineVersion !== undefined && (options.cursor !== undefined || dayMemoryDate !== undefined)) {
     payload.expectedTimelineVersion = options.expectedTimelineVersion
     if (options.expectedDate !== undefined) payload.expectedDate = options.expectedDate
@@ -524,21 +482,6 @@ export async function listMomentCollections(expectedTimelineVersion?: number, ex
   }, { fresh: true })
 }
 
-export async function getMomentNeighbors(
-  momentId: string,
-  filters?: MomentListFilters | MomentTag,
-  positionHint?: MomentNeighborPositionHint,
-  options?: { fresh?: boolean },
-): Promise<MomentNeighbors> {
-  return callOurs<MomentNeighbors>('getMomentNeighbors', {
-    ...momentFilterPayload(typeof filters === 'string' ? { tag: filters } : filters),
-    coupleId: coupleId(),
-    momentId,
-    versioned: true,
-    ...(positionHint ? { positionHint } : {}),
-  }, options)
-}
-
 export async function getMomentsBriefStats(totalOnly: true): Promise<Pick<MomentsBriefStats, 'total'> & { timelineVersion?: number }>
 export async function getMomentsBriefStats(): Promise<MomentsBriefStats>
 export async function getMomentsBriefStats(totalOnly?: true): Promise<Pick<MomentsBriefStats, 'total'>> {
@@ -611,14 +554,15 @@ export async function listRandomOldMoments(today: string, limit = 3, excludeIds?
 }
 
 export function listHomeRecentMoments(limit = 5) {
-  return readRecentPreviews(limit, 'published')
+  return readRecentPreviews(limit, 'published', true)
 }
 
-async function readRecentPreviews(limit: number, recentPreviewOrder?: 'published') {
+async function readRecentPreviews(limit: number, recentPreviewOrder?: 'published', skipLatestOccurrence = false) {
   const session = captureCoupleWriteSession?.()
   const data = await callOurs<RecentPreviewResponse>('listMoments', {
     coupleId: coupleId(), limit, skip: 0, recentPreview: true,
     ...(recentPreviewOrder ? { recentPreviewOrder } : {}),
+    ...(skipLatestOccurrence ? { skipLatestOccurrence: true } : {}),
   })
   const order = !Array.isArray(data) && data.recentPreviewOrder === 'published' ? 'published' as const : 'occurred' as const
   // Older cloud functions ignore the order request and can return ordinary moment records.
@@ -675,43 +619,6 @@ export async function getMoment(id: string, options?: { fresh?: boolean }): Prom
   return isAutomaticCheckin(moment) ? null : moment
 }
 
-export interface MomentDetailSnapshot {
-  moment: (Moment & { editVersions?: MomentEditVersions }) | null
-  comments?: Awaited<ReturnType<typeof listCommentsPage>> | null
-  likes?: MomentLikes | null
-  neighbors?: MomentNeighbors | null
-  signedMediaUrls?: Record<string, string>
-}
-
-// undefined means the deployed cloud predates the aggregate action.
-export async function getMomentDetail(momentId: string, options?: {
-  fresh?: boolean
-  filters?: MomentFilters | MomentTag
-  positionHint?: MomentNeighborPositionHint
-  commentLimit?: number | false
-  includeLikes?: boolean
-  includeNeighbors?: boolean
-}): Promise<MomentDetailSnapshot | undefined> {
-  const session = captureCoupleWriteSession?.()
-  const { fresh, filters, ...fields } = options ?? {}
-  try {
-    const detail = await callOurs<MomentDetailSnapshot>('getMomentDetail', {
-      coupleId: coupleId(), momentId, ...fields,
-      filters: momentFilterPayload(typeof filters === 'string' ? { tag: filters } : filters),
-    }, { fresh })
-    if (!detail || !('moment' in detail)) throw new Error('回忆详情回包无效')
-    if (isAutomaticCheckin(detail.moment)) return { moment: null }
-    if ((!session || session.getCurrent()) && detail.signedMediaUrls) {
-      seedCachedUrls?.(Object.entries(detail.signedMediaUrls).map(([fileID, url]) => ({ fileID, url })))
-    }
-    return detail
-  } catch (error) {
-    if (error instanceof Error && 'business' in error && error.business === true &&
-        error.message === '未知 action: getMomentDetail') return undefined
-    throw error
-  }
-}
-
 export async function resolveCloudUrl(fileID: string): Promise<string> {
   const url = await resolveCachedCloudUrl(fileID)
   if (!url && fileID.startsWith('cloud://')) throw new Error('媒体加载失败')
@@ -741,13 +648,14 @@ function isUnsupportedAction(error: unknown, action: string): boolean {
   return message === `未知 action: ${action}` || message === '未知操作' || message === `未知操作: ${action}` || message === `未知操作：${action}`
 }
 
-async function readOptionalFeature<T>(
+async function readOptionalFeature<T extends object>(
   action: string, payload: Record<string, unknown>, fallback: T, options?: { fresh?: boolean },
-): Promise<T> {
+): Promise<T & { supported?: boolean }> {
   try {
-    return await callOurs<T>(action, payload, options)
+    const result = await callOurs<T>(action, payload, options)
+    return action === 'listWishes' ? { ...result, supported: true } : result
   } catch (error) {
-    if (isUnsupportedAction(error, action)) return fallback
+    if (isUnsupportedAction(error, action)) return action === 'listWishes' ? { ...fallback, supported: false } : fallback
     throw error
   }
 }
@@ -791,16 +699,27 @@ let wishCountsCache: { scope: string; version: number; counts: WishListResponse[
 
 export function peekWishCounts(): WishListResponse['counts'] | undefined {
   const scope = getAnniversaryScope()
-  return scope && wishCountsCache?.scope === scope ? wishCountsCache.counts : undefined
+  if (!scope || wishCountsCache?.scope !== scope) return undefined
+  const session = getSession()
+  const remoteVersion = session?.wishVersion ?? session?.couple?.wishVersion
+  if (typeof remoteVersion === 'number' && Number.isSafeInteger(remoteVersion) && remoteVersion > wishCountsCache.version) {
+    wishCountsCache = undefined
+    return undefined
+  }
+  return wishCountsCache.counts
 }
 
-export async function listWishes(options?: { fresh?: boolean }): Promise<WishListResponse> {
+export async function listWishes(options?: { fresh?: boolean; openOnly?: boolean }): Promise<WishListResponse & { supported?: boolean }> {
   const scope = captureCoupleWriteSession()
   const writeSeq = wishWriteSeq
+  const openOnly = options?.openOnly === true
   const result = await readOptionalFeature<Omit<WishListResponse, 'items'> & { items: Array<WishItem & { coverFileID?: string }> }>(
-    'listWishes', { coupleId: scope.coupleId }, { items: [], version: 0, counts: { total: 0, open: 0, done: 0 } }, options,
+    'listWishes',
+    { coupleId: scope.coupleId, ...(openOnly ? { openOnly: true } : {}) },
+    { items: [], version: 0, counts: { total: 0, open: 0, done: 0 } },
+    options,
   )
-  if (scope.getCurrent()) {
+  if (result.supported !== false && scope.getCurrent()) {
     const key = getAnniversaryScope()
     if (key && writeSeq === wishWriteSeq && (wishCountsCache?.scope !== key || result.version >= wishCountsCache.version)) {
       wishCountsCache = { scope: key, version: result.version, counts: result.counts }
@@ -810,14 +729,14 @@ export async function listWishes(options?: { fresh?: boolean }): Promise<WishLis
     )
     if (entries.length) seedCachedUrls?.(entries)
   }
-  return result
+  return openOnly ? { ...result, items: result.items.filter(item => !item.fulfilled) } : result
 }
 
 export type WishWriteResult = { item: WishItem; version: number }
 
 export function fulfillWish(input: {
   wishId: string; fulfilled?: boolean; momentId?: string | null; fulfilledDate?: string | null; version: number
-}): Promise<WishWriteResult> {
+}): Promise<WishWriteResult & { applied?: boolean }> {
   return writeWish('fulfillWish', input)
 }
 
@@ -835,82 +754,7 @@ export async function listComments(momentId: string): Promise<MomentComment[]> {
   return callOurs<MomentComment[]>('listComments', { coupleId: coupleId(), momentId })
 }
 
-export interface CommentCursor {
-  createdAt: number
-  id: string
-}
-
-export async function listCommentsPage(momentId: string, cursor: CommentCursor | null, { legacyAppend = false } = {}) {
-  const scope = { coupleId: coupleId(), momentId }
-  try {
-    return await callOurs<{ items: MomentComment[]; nextCursor: CommentCursor | null }>(
-      'listCommentsPage', { ...scope, cursor },
-    )
-  } catch (err) {
-    if ((cursor !== null && !legacyAppend) || !(err instanceof Error) || !('business' in err) || err.business !== true ||
-        err.message !== '未知 action: listCommentsPage') throw err
-
-    const items = await callOurs<MomentComment[]>('listComments', scope)
-    return { items: cursor ? items.filter(comment => comment.createdAt > cursor.createdAt ||
-      (comment.createdAt === cursor.createdAt && comment.id > cursor.id)) : items, nextCursor: null }
-  }
-}
-
-// null 表示旧云明确不支持末页读；网络、权限等失败不回退。
-export async function listLatestComments(momentId: string, cursor: CommentCursor) {
-  try {
-    const page = await callOurs<{ items: MomentComment[]; hasGap: boolean }>(
-      'listLatestComments', { coupleId: coupleId(), momentId, cursor },
-    )
-    if (!Array.isArray(page?.items) || typeof page.hasGap !== 'boolean' || (page.hasGap && !page.items.length)) {
-      throw new Error('最新留言回包无效')
-    }
-    return page
-  } catch (err) {
-    if (err instanceof Error && 'business' in err && err.business === true &&
-        err.message === '未知 action: listLatestComments') return null
-    throw err
-  }
-}
-
-export async function getCommentDeleteStatus(momentId: string, commentId: string) {
-  const scope = { coupleId: coupleId(), momentId, commentId }
-  try {
-    const result = await callOurs<{ status: 'deleted' } | { status: 'present'; comment: MomentComment }>(
-      'getCommentDeleteStatus', scope, { fresh: true },
-    )
-    if (result?.status === 'deleted' || (result?.status === 'present' && result.comment?.id === commentId &&
-        result.comment.momentId === momentId && result.comment.coupleId === scope.coupleId &&
-        typeof result.comment.content === 'string' && Number.isFinite(result.comment.createdAt))) return result
-    throw new Error('留言删除状态回包无效')
-  } catch (err) {
-    if (err instanceof Error && 'business' in err && err.business === true &&
-        err.message === '未知 action: getCommentDeleteStatus') return null
-    throw err
-  }
-}
-
-export function commentDraftKey(momentId: string): string {
-  const { openid, coupleId } = requireSession()
-  return `OURS_COMMENT_DRAFT_V1:${JSON.stringify([openid, coupleId, momentId])}`
-}
-
-export async function addComment(momentId: string, content: string, requestId: string, replyToCommentId?: string,
-  stampId?: CommentStampId,
-): Promise<MomentComment> {
-  const comment = await callOurs<MomentComment>('addCommentOnce', {
-    coupleId: coupleId(), momentId, content, requestId, ...(replyToCommentId ? { replyToCommentId } : {}),
-    ...(stampId ? { stampId } : {}),
-  })
-  if (typeof comment?.id !== 'string' || !comment.id) throw new Error('评论发送结果未确认，请重试')
-  return comment
-}
-
-export async function deleteComment(commentId: string): Promise<void> {
-  await callOurs('deleteComment', { coupleId: coupleId(), commentId })
-}
-
-export type MomentInteraction = Pick<Moment, 'id' | 'likedByMe' | 'likeCount' | 'likesUnknown' | 'commentCount'>
+type MomentInteraction = Pick<Moment, 'id' | 'likedByMe' | 'likeCount' | 'likesUnknown' | 'commentCount'>
 
 export async function getMomentInteractions(ids: string[]): Promise<MomentInteraction[]> {
   const session = requireSession()
@@ -948,160 +792,7 @@ export function mapLocationKey(location: MomentLocation | null | undefined): str
   return `${latitude.toFixed(4)},${longitude.toFixed(4)}`
 }
 
-export function summarizeMapContent(value: string, limit: number): string {
-  return truncateText(value.trim(), limit, '…')
-}
-
-function withMapPlaceStory(place: MapPlace, latest: Moment): MapPlace {
-  const fileID = place.latestMomentCoverFileID ?? (
-    latest.images?.[0] || latest.livePhotos?.[0]?.cover || latest.videoCover ||
-      [latest.coverUrl, latest.previewImages?.[0]].find(cover => cover?.startsWith('cloud://')) || ''
-  )
-  return {
-    ...place,
-    latestMomentId: latest.id,
-    latestMomentDate: place.latestMomentDate || latest.momentDate || '',
-    latestMomentContent: place.latestMomentContent || summarizeMapContent(latest.content || '', 56),
-    latestMomentCover: place.latestMomentCover || latest.coverUrl || latest.previewImages?.[0] || undefined,
-    latestMomentCoverFileID: fileID,
-    latestMomentHasVideo: place.latestMomentHasVideo ?? (latest.videos?.length ?? 0) > 0,
-  }
-}
-
-// 旧云函数可能忽略地点参数，保留原有的有限分页回退。
-async function findMapPlaceStories(
-  placeIds: Set<string>, spaceId: string,
-  { fresh = false, isCurrent = () => true }: { fresh?: boolean; isCurrent?: () => boolean } = {},
-): Promise<Map<string, Moment>> {
-  const latestByLocation = new Map<string, Moment>()
-  let skip = 0
-  for (let page = 0; page < 10 && isCurrent() && getSession()?.coupleId === spaceId; page++) {
-    const result = await listMomentsPage({ limit: 50, skip, fresh })
-    for (const moment of result.items) {
-      const key = mapLocationKey(moment.location)
-      if (moment.kind !== 'system' && placeIds.has(key) && !latestByLocation.has(key)) latestByLocation.set(key, moment)
-    }
-    const scannedCount = result.scannedCount ?? result.items.length
-    if (latestByLocation.size === placeIds.size || !result.hasMore || !scannedCount) break
-    skip += scannedCount
-  }
-  return latestByLocation
-}
-
-/** 按需补齐足迹页选中的旧版地点故事，云封面交由页面单独解析。 */
-export async function getMapPlaceStory(place: MapPlace, isCurrent = () => true): Promise<MapPlace> {
-  if (place.latestMomentId) {
-    const latest = await getMoment(place.latestMomentId)
-    return latest?.id === place.latestMomentId && mapLocationKey(latest.location) === place.id
-      ? withMapPlaceStory(place, latest)
-      : place
-  }
-
-  const spaceId = coupleId()
-  let latest: Moment | undefined
-  try {
-    // 页面按足迹快照和地点复用补查，云调用层不能合并不同快照的读取。
-    const { items } = await listMomentsPage({ limit: 1, locationKey: place.id, fresh: true })
-    latest = items.find(moment => moment.kind !== 'system' && mapLocationKey(moment.location) === place.id)
-  } catch {
-    // 部分旧云函数可能不支持地点筛选。
-  }
-  if (!latest) latest = (await findMapPlaceStories(new Set([place.id]), spaceId, { fresh: true, isCurrent })).get(place.id)
-  return latest ? withMapPlaceStory(place, latest) : place
-}
-
-export function mapPlaceCoverUrl(place: MapPlace): string {
-  const cover = place.latestMomentCover || place.latestMomentCoverFileID || ''
-  return cover.startsWith('cloud://') ? '' : cover
-}
-
-export type MapPlaceCoverRecovery = {
-  place: MapPlace
-  failedUrls: readonly string[]
-  retry: boolean
-  pending?: Promise<string>
-}
-
-export function rememberMapPlaceCoverFailure(place: MapPlace, url: string, previous?: MapPlaceCoverRecovery): MapPlaceCoverRecovery {
-  const earlier = previous && sameMapPlaceCover(place, previous.place) ? previous.failedUrls : []
-  const failedUrls = url ? [url, ...earlier.filter(value => value !== url)] : earlier
-  return { place, failedUrls, retry: false }
-}
-
-export function sameMapPlaceCover(place: MapPlace | null | undefined, previous: MapPlace | null | undefined): boolean {
-  return Boolean(place?.latestMomentId && previous && place.id === previous.id &&
-    place.latestMomentId === previous.latestMomentId &&
-    place.latestMomentCoverFileID === previous.latestMomentCoverFileID &&
-    place.latestMomentCover === previous.latestMomentCover)
-}
-
-export async function getSelectedMapPlaceStory(place: MapPlace, retryCover: boolean): Promise<MapPlace> {
-  if (!place.latestMomentId ||
-    ((!place.latestMomentCover || retryCover) && place.latestMomentCoverFileID == null)) {
-    return getMapPlaceStory(place).catch(() => place)
-  }
-  return place
-}
-
-export const MAP_PROTOCOL = 2
-
-export type MapVisitRecord = { id: string; momentDate: string; content: string }
-
-export async function listMapPlaceVisits(placeId: string, expectedTimelineVersion: number, month?: string) {
-  return callOurs<{ total: number; timelineVersion: number; recent: MapVisitRecord[]; first: MapVisitRecord | null; month?: string }>(
-    'listMapPlaceVisits', { coupleId: coupleId(), placeId, expectedTimelineVersion, ...(month ? { month } : {}) }, { fresh: true },
-  )
-}
-
-export async function assertMapTimelineVersion(expectedTimelineVersion: number, expectedDate?: string): Promise<void> {
-  const data = await callOurs<{ timelineVersion?: number; unchanged?: boolean }>('listMapPlaces', {
-    coupleId: coupleId(), deferCoverUrls: true, versioned: true, validateVersionOnly: true, expectedTimelineVersion,
-    ...(expectedDate !== undefined ? { expectedDate } : {}),
-  }, { fresh: true })
-  if (!data.unchanged || data.timelineVersion !== expectedTimelineVersion) {
-    throw new Error('足迹已有更新，请重试')
-  }
-}
-
-/** An empty result for a known file is a cover failure on either footprint surface. */
-export async function resolveMapPlaceCover(place: MapPlace, failedUrls?: readonly string[]): Promise<string> {
-  const directUrl = mapPlaceCoverUrl(place)
-  const fileID = place.latestMomentCoverFileID
-  if ((failedUrls === undefined && directUrl) || !fileID?.startsWith('cloud://')) return directUrl
-  const cached = failedUrls?.length ? peekCachedUrl(fileID) : undefined
-  if (cached && failedUrls?.includes(cached)) invalidateCachedUrl(fileID)
-  const url = await resolveCachedCloudUrl(fileID)
-  if (url && !failedUrls?.includes(url)) return url
-  if (url && peekCachedUrl(fileID) === url) invalidateCachedUrl(fileID)
-  throw new Error('封面加载失败')
-}
-
-type MapPlacesSnapshot = {
-  cachedDate?: string
-  places: MapPlace[]; cities: MapCityStat[]; unknownCityMomentCount?: number; timelineVersion?: number; mapProtocol?: number; month?: string
-}
-let mapPlacesCache: { scope: string; snapshot: MapPlacesSnapshot } | undefined
-let mapPlacesRead: { scope: string; date: string; result: Promise<MapPlacesSnapshot> } | undefined
-
-export async function listMapPlaces({ deferCoverUrls = false, force = false, independent = false, month = '' } = {}): Promise<MapPlacesSnapshot> {
-  const session = getSession()
-  const spaceId = coupleId()
-  if (!deferCoverUrls) return readMapPlaces(spaceId, false, undefined, month)
-  const scope = JSON.stringify([session?.openid, spaceId, session?.role, month])
-  const date = todayKey()
-  if (!force && !independent && mapPlacesRead?.scope === scope && mapPlacesRead.date === date) return mapPlacesRead.result
-  const previous = !force && mapPlacesCache?.scope === scope ? mapPlacesCache.snapshot : undefined
-  const result = readMapPlaces(spaceId, true, previous, month).then(snapshot => {
-    if (mapPlacesRead?.result === result) mapPlacesCache = { scope, snapshot }
-    return snapshot
-  }).finally(() => {
-    if (mapPlacesRead?.result === result) mapPlacesRead = undefined
-  })
-  mapPlacesRead = { scope, date, result }
-  return result
-}
-
-async function readLegacyMonthLocatedMoments(month: string, spaceId: string): Promise<Moment[]> {
+export async function readLegacyMonthLocatedMoments(month: string, spaceId: string): Promise<Moment[]> {
   const session = captureCoupleWriteSession()
   const [year, monthNumber] = month.split('-').map(Number)
   const memories = new Map<string, Moment>()
@@ -1140,115 +831,4 @@ export async function readLegacyRecapPlaces(month: string) {
     }
   }
   return { mappedPlaceCount: mapped.size, historicalPlaces: [...historical.values()] }
-}
-
-async function readLegacyMonthMap(month: string, spaceId: string): Promise<MapPlacesSnapshot> {
-  const memories = await readLegacyMonthLocatedMoments(month, spaceId)
-  const places = new Map<string, MapPlace>()
-  const cities = new Map<string, number>()
-  let unknownCityMomentCount = 0
-  const ordered = memories.sort((a, b) =>
-    (b.momentDate ?? '').localeCompare(a.momentDate ?? '') || b.createdAt - a.createdAt || b.id.localeCompare(a.id))
-  for (const moment of ordered) {
-    const location = moment.location!
-    const id = mapLocationKey(location)
-    if (!id) continue
-    const place = places.get(id)
-    if (place) place.momentCount++
-    else places.set(id, withMapPlaceStory({
-      id, name: location.name, address: location.address, latitude: Number(location.latitude),
-      longitude: Number(location.longitude), momentCount: 1,
-    }, moment))
-    const address = location.address || ''
-    const city = location.city || location.addressComponent?.city || location.address_component?.city ||
-      address.match(/^(北京市|上海市|天津市|重庆市)|(?:省|自治区)([^省]+?市)/)?.slice(1).find(Boolean)
-    if (city) cities.set(city, (cities.get(city) ?? 0) + 1)
-    else unknownCityMomentCount++
-  }
-  return { month, places: [...places.values()], unknownCityMomentCount,
-    cities: [...cities].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count) }
-}
-
-async function readMapPlaces(
-  spaceId: string, deferCoverUrls: boolean, previous?: MapPlacesSnapshot, month = '',
-): Promise<MapPlacesSnapshot> {
-  const cachedDate = todayKey()
-  // 延迟封面的足迹请求在 store 合并，避免云调用层复用已被替代的请求。
-  const data = await callOurs<MapPlacesSnapshot & { unchanged?: boolean; contentEdits?: { id: string; content: string }[] }>('listMapPlaces', {
-    coupleId: spaceId,
-    ...(month ? { month } : {}),
-    ...(deferCoverUrls ? { deferCoverUrls: true, versioned: true, mapProtocol: MAP_PROTOCOL } : {}),
-    ...(previous?.mapProtocol !== undefined ? { expectedMapProtocol: previous.mapProtocol } : {}),
-    ...(previous?.timelineVersion !== undefined ? { expectedTimelineVersion: previous.timelineVersion } : {}),
-    ...(previous?.timelineVersion !== undefined && previous.cachedDate !== undefined ? { expectedDate: previous.cachedDate } : {}),
-    ...(previous?.mapProtocol === MAP_PROTOCOL && previous.timelineVersion !== undefined ? { acceptContentEdits: true } : {}),
-  }, { fresh: deferCoverUrls, readDate: cachedDate })
-  if (month && data.month !== month) return { ...await readLegacyMonthMap(month, spaceId), cachedDate }
-  if (data.unchanged && previous) {
-    if (data.mapProtocol === previous.mapProtocol) return previous
-    return readMapPlaces(spaceId, deferCoverUrls, undefined, month)
-  }
-  if ('contentEdits' in data) {
-    const edits = data.contentEdits
-    if (!previous || previous.mapProtocol !== MAP_PROTOCOL || data.mapProtocol !== previous.mapProtocol ||
-        previous.timelineVersion === undefined || !Number.isSafeInteger(data.timelineVersion) ||
-        data.timelineVersion! <= previous.timelineVersion || !Array.isArray(edits) ||
-        !edits.every(edit => edit && typeof edit.id === 'string' && typeof edit.content === 'string')) {
-      if (!previous) throw new Error('无法确认足迹版本')
-      return readMapPlaces(spaceId, deferCoverUrls, undefined, month)
-    }
-    const summaries = new Map(edits.map(edit => [edit.id, edit.content]))
-    const places = previous.places.map(place => {
-      const content = summaries.get(place.latestMomentId ?? '')
-      return content === undefined || place.latestMomentContent === content ? place : { ...place, latestMomentContent: content }
-    })
-    return { ...previous, timelineVersion: data.timelineVersion, places }
-  }
-  let places: MapPlace[] = data.places.map(place => {
-    const cover = place.latestMomentCover
-    const alias = place.latestMomentCoverUrl
-    return {
-      ...place,
-      ...(deferCoverUrls && data.mapProtocol === undefined && place.latestMomentContent
-        ? { latestMomentContent: summarizeMapContent(place.latestMomentContent, 56) } : {}),
-      latestMomentCover: cover && !cover.startsWith('cloud://') ? cover : alias || cover,
-      latestMomentCoverFileID: place.latestMomentCoverFileID ||
-        ([cover, alias].find(value => value?.startsWith('cloud://')) ?? place.latestMomentCoverFileID),
-    }
-  })
-  if (deferCoverUrls) return { ...data, places, cachedDate }
-
-  const missingStory = places.filter(place => !place.latestMomentId || (
-    place.latestMomentCover == null && place.latestMomentCoverFileID == null
-  ))
-  if (missingStory.length) {
-    try {
-      const stories = await findMapPlaceStories(new Set(missingStory.map(place => place.id)), spaceId)
-      places = places.map(place => {
-        const latest = stories.get(place.id)
-        return latest && (!place.latestMomentId || place.latestMomentId === latest.id)
-          ? withMapPlaceStory(place, latest)
-          : place
-      })
-    } catch {
-      // 补充失败时仍返回地点统计。
-    }
-  }
-  return {
-    ...data, cachedDate,
-    places: await Promise.all(places.map(async place => {
-      const cover = place.latestMomentCover ?? place.latestMomentCoverFileID
-      if (!cover) return place
-      if (!cover.startsWith('cloud://')) return { ...place, latestMomentCover: cover }
-      const latestMomentCover = await resolveCloudUrl(cover).catch(() => '')
-      return { ...place, latestMomentCover }
-    })),
-  }
-}
-
-export async function deleteMoment(momentId: string, options?: {
-  canRetry?: () => boolean
-  onLateDeleteMomentSuccess?: () => boolean
-}): Promise<void> {
-  await callOurs('deleteMoment', { coupleId: coupleId(), momentId }, options)
 }

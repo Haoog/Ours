@@ -345,8 +345,11 @@ async function profilePage() {
     '../utils/truncate-text': load('miniprogram/utils/truncate-text.ts', {}),
   }, wx)
   const haptics = load('miniprogram/utils/haptics.ts', {}, wx)
+  const urlCache = { peekCachedUrl: () => '' }
   let page
   load('miniprogram/pages/profile/profile.ts', {
+    '../../utils/couple-cover': load('miniprogram/utils/couple-cover.ts', { './cloud-url-cache': urlCache }, wx, '', clock),
+    '../../utils/picked-ticket': load('miniprogram/utils/picked-ticket.ts', {}, wx, '', clock),
     '../../utils/haptics': haptics,
     '../../app': { getAppInstance: () => ({ waitBoot: async () => {} }) },
     '../../services/session': session,
@@ -357,7 +360,7 @@ async function profilePage() {
     '../../services/theme': {
       THEME_OPTIONS: [{ id: 'lavender', label: 'Lavender' }], getThemeId: () => 'lavender', getThemeStyle: () => '', applyThemeChrome() {},
     },
-    '../../utils/avatar': {}, '../../utils/cloud-url-cache': { peekCachedUrl: () => '' },
+    '../../utils/avatar': {}, '../../utils/cloud-url-cache': urlCache,
     '../../utils/media-url': { toDisplayUrl: async url => url },
   }, { ...wx, Page: value => { page = value } }, '', { ...clock, setTimeout() {}, clearTimeout() {} })
   page.setData = patch => Object.assign(page.data, patch)
@@ -719,7 +722,57 @@ async function main() {
     { avatarUrl: `cloud://synthetic/avatars/${original.id}/first.jpg` },
     { avatarUrl: `cloud://synthetic/avatars/${original.id}/second.jpg` })
   await verifyLateNetworkCall('updateStartDate', 'startDate', { startDate: newDate }, { startDate: original.startDate })
+  await verifyWishVersionAndQueryOptions()
   console.log('资料写入回归通过（#5 网络重试、过期调用、旧端兼容、响应乱序和会话隔离）')
+}
+
+async function verifyWishVersionAndQueryOptions() {
+  const calls = []
+  let session = { status: 'ready', openid: 'a', role: 'A', coupleId: 'space', couple: { ...original } }
+  const api = {
+    callOurs: async (action, payload) => {
+      calls.push({ action, payload })
+      if (action === 'bootstrap') return session
+      if (action === 'listWishes') {
+        return {
+          items: [
+            { id: 'w1', title: '未实现', category: 'travel', createdAt: 1, createdByRole: 'A', fulfilled: false },
+            { id: 'w2', title: '已实现', category: 'food', createdAt: 2, createdByRole: 'B', fulfilled: true },
+          ],
+          version: 3,
+          counts: { total: 2, open: 1, done: 1 },
+        }
+      }
+      if (action === 'listMoments') {
+        return { items: [], total: 0, hasMore: false }
+      }
+      return {}
+    },
+  }
+  const wx = { getStorageSync() {}, setStorageSync() {}, removeStorageSync() {} }
+  const sess = load('miniprogram/services/session.ts', { './cloud-api': api }, wx)
+  const st = load('miniprogram/services/store.ts', {
+    './media-upload': load('miniprogram/services/media-upload.ts', {}, wx),
+    './cloud-api': api, './session': sess, './upload-cleanup': {},
+    '../utils/cloud-url-cache': {}, '../utils/async-pool': {}, './date': { todayKey: () => '2026-12-12' },
+    '../utils/truncate-text': load('miniprogram/utils/truncate-text.ts', {}),
+  }, wx)
+
+  await sess.bootstrapSession()
+  const wishes = await st.listWishes({ openOnly: true })
+  assert.equal(calls.at(-1).payload.openOnly, true)
+  assert.deepEqual(wishes.items.map(item => item.id), ['w1'], '旧云忽略 openOnly 时客户端也兜底过滤')
+  assert.deepEqual(st.peekWishCounts(), { total: 2, open: 1, done: 1 })
+
+  session = { ...session, wishVersion: 4 }
+  await sess.bootstrapSession()
+  assert.equal(st.peekWishCounts(), undefined, '远端 wishVersion 领先本地缓存时返回 undefined 促使重拉')
+
+  await st.listHomeRecentMoments(5)
+  assert.equal(calls.at(-1).payload.skipLatestOccurrence, true)
+
+  await st.listMomentsPage({ reelProjection: true, cursor: null })
+  assert.equal(calls.at(-1).payload.reelProjection, true)
 }
 
 let finished = false

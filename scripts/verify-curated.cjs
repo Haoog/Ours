@@ -100,11 +100,13 @@ function fixture() {
     authorRole: i ? 'B' : 'A', content: id, momentDate: `2026-01-0${i + 1}`, images: ['private-image'],
   }]))
   const reads = []
+  const projections = []
   const moderated = []
   const collection = name => ({
     doc: id => ({ read: () => structuredClone((name === 'moments' ? moments : spaces)[id]),
       update: ({ data }) => { assert.equal(name, 'couples'); Object.assign(spaces[id], structuredClone(data)) } }),
-    where: ({ coupleId, _id }) => ({ field: () => ({ limit: limit => ({ get: () => {
+    where: ({ coupleId, _id }) => ({ field: fields => ({ limit: limit => ({ get: () => {
+      projections.push(fields)
       reads.push(limit)
       return { data: Object.values(moments).filter(row => row.coupleId === coupleId && _id.includes(row._id)).slice(0, limit) }
     } }) }) }),
@@ -132,7 +134,7 @@ function fixture() {
   })
   const write = (user, change) => service.write(user, { coupleId: 'home', bookId: 'book', ...change })
   const read = (bookId, user = 'A') => service.read(user, { coupleId: 'home', bookId })
-  return { moments, spaces, reads, moderated, read, write }
+  return { moments, spaces, reads, projections, moderated, read, write }
 }
 
 test('旧空间由任一成员新建，重试保留一本；跨空间和系统记录不可选', async () => {
@@ -300,12 +302,109 @@ test('满 80 条的合辑只查一次并保留顺序，残留的外空间引用�
   assert.deepEqual(book.items.at(-1), { id: 'foreign', unavailable: true })
 })
 
+function reelUtils() {
+  return Object.fromEntries(['moods', 'async-pool'].map(name => {
+    const exports = {}
+    const source = fs.readFileSync(require.resolve(`../miniprogram/utils/${name}.ts`), 'utf8')
+    vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } }).outputText,
+      { exports })
+    return [name, exports]
+  }))
+}
+
+test('80 条单本投影放映零补读，久置或写版本变化只重读一次，拒绝缓存中的已删与重锁回忆', async () => {
+  const f = fixture()
+  const ids = Array.from({ length: 80 }, (_, i) => 'photo' + i)
+  f.spaces.home.curatedBooks = [{ id: 'book', title: '相册', version: 1, ids }]
+  for (const id of ids) f.moments[id] = { ...f.moments.a, _id: id }
+  Object.assign(f.moments.photo0, { mood: 'sunset', location: { name: '桥', address: '河畔', latitude: 32 },
+    voices: [{ fileID: 'voice', duration: 7, extra: 'secret' }, { fileID: 'other', duration: 9 }] })
+  for (const [i, duration] of [undefined, -1, NaN, Infinity, '4'].entries()) f.moments[ids[i + 1]].voices = [{ fileID: 'bad', duration }]
+  const { mediaFields, mediaSummary } = require('../cloudfunctions/ours/curated')
+  assert.deepEqual(mediaSummary(f.moments.photo0), { hasPhoto: true, mediaLabel: '照片 · 语音' })
+  let page, reads = 0, details = 0, revision = 1, fail = false
+  const covers = []
+  const session = { status: 'ready', openid: 'reader', coupleId: 'home', role: 'A' }
+  const modules = {
+    ...reelUtils(), session: { getSession: () => session }, theme: { getThemeStyle: () => '' }, haptics: { lightHaptic() {} },
+    'cloud-api': { getHomeWriteRevision: () => revision },
+    'curated-service': { async readBook(space, id) {
+      reads++
+      assert.equal(space, 'home')
+      if (fail) throw Error('offline')
+      return f.read(id)
+    } },
+    store: { async getMoment() { details++; return {} } },
+    'cloud-url-cache': { resolveCloudUrls: async () => ({ voice: 'https://media.test/voice' }) },
+    'collection-covers': { async readCollectionCover(id, key) {
+      covers.push([id, key])
+      return { src: 'https://media.test/' + id }
+    } },
+  }
+  const source = fs.readFileSync(require.resolve('../miniprogram/subpages/curated/curated.ts'), 'utf8')
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } }).outputText,
+    { exports: {}, require: name => modules[name.split('/').pop()], Page: def => { page = def }, wx: { showToast() {} } })
+  page.setData = patch => Object.assign(page.data, patch)
+  page.space = 'home'
+  page.reader = JSON.stringify(['reader', 'home', 'A'])
+  page.data.book = await page.loadBook('book', page.epoch)
+  for (const field of ['mood', 'voices.duration', 'location.name', 'location.address']) {
+    assert.equal(f.projections[0][field], true)
+    assert.equal(mediaFields[field], undefined)
+  }
+  const items = page.data.book.items
+  assert.deepEqual(items[0].voices, [{ fileID: 'voice', duration: 7 }])
+  assert.deepEqual(items[0].location, { name: '桥', address: '河畔' })
+  assert.ok(items.slice(1, 6).every(item => item.voices[0].duration === 0))
+  assert.ok(items.slice(6).every(item => item.mood === '' && item.voices.length === 0))
+  await page.openReel()
+  assert.deepEqual([page.data.reelSlides.length, reads, details], [80, 1, 0])
+  const first = page.data.reelSlides[0]
+  assert.deepEqual([first.moodLabel, first.voiceDuration, first.location], ['晚霞', 7, '桥'])
+  page.closeMedia()
+  covers.length = 0
+  page.bookSnapshot.at -= 30_000
+  delete f.moments.photo1
+  f.moments.photo0.unlockDate = '2099-01-01'
+  await page.openReel()
+  assert.deepEqual([page.data.reelSlides.length, reads, details], [78, 2, 0])
+  assert.deepEqual(page.data.book.items[0], { id: 'photo0', unavailable: true })
+  assert.deepEqual(covers.map(([id]) => id), ids.slice(2))
+  assert.ok(covers.every(([, key]) => key < 0))
+  page.closeMedia()
+  revision++
+  delete f.moments.photo2
+  f.spaces.home.curatedBooks[0].version++
+  await page.openReel()
+  assert.deepEqual([page.data.reelSlides.length, reads, details, page.data.book.version], [77, 3, 0, 2])
+  page.closeMedia()
+  revision++
+  fail = true
+  covers.length = 0
+  await page.openReel()
+  assert.deepEqual([reads, details, covers.length, page.data.reelSlides.length, page.data.reelLoading], [4, 0, 0, 0, false])
+  fail = false
+  const cancelled = page.openReel()
+  page.closeMedia()
+  await cancelled
+  assert.equal(page.bookSnapshot, null, '取消的单本回执不能给旧书续期')
+  assert.deepEqual([reads, covers.length, page.data.reelSlides.length], [5, 0, 0])
+  page.data.bookmark = { source: 'book', id: 'photo3' }
+  delete f.moments.photo3
+  await page.resumeReel()
+  assert.equal(page.data.bookmark, null)
+  assert.deepEqual([reads, details, covers.length, page.data.reelSlides.length], [6, 0, 0, 0])
+  await page.openReel()
+  assert.deepEqual([reads, details, page.data.reelSlides.length], [6, 0, 76])
+})
+
 test('合辑放映只收有效照片，明信片和异步请求随离页清理', async () => {
   let page, release, failSigning
   const calls = []
   const session = { status: 'ready', openid: 'reader', coupleId: 'home', role: 'B' }
   const modules = {
     session: { getSession: () => session }, theme: { getThemeStyle: () => '', syncTheme() {} }, haptics: { lightHaptic() {} },
+    'cloud-api': { getHomeWriteRevision: () => 0 },
     store: { getMoment: async id => {
       assert.equal(id, 'picture')
       return { mood: 'sunset', voices: [{ fileID: 'cloud://voice', duration: 8 }] }
@@ -315,13 +414,7 @@ test('合辑放映只收有效照片，明信片和异步请求随离页清理',
       if (failSigning) throw new Error('voice unavailable')
       return { 'cloud://voice': 'https://media.test/voice.mp3' }
     } },
-    ...Object.fromEntries(['moods', 'async-pool'].map(name => {
-      const exports = {}
-      const source = fs.readFileSync(require.resolve(`../miniprogram/utils/${name}.ts`), 'utf8')
-      vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } }).outputText,
-        { exports })
-      return [name, exports]
-    })),
+    ...reelUtils(),
     'collection-covers': { readCollectionCover: async (id, version) => {
       calls.push([id, version])
       if (id === 'locked') return null
@@ -339,13 +432,14 @@ test('合辑放映只收有效照片，明信片和异步请求随离页清理',
     { id: 'explicitly-locked', hasPhoto: true, capsuleLocked: true, voices: [{ fileID: 'cloud://locked', duration: 8 }] },
     { id: 'picture', hasPhoto: true, momentDate: '2025-04-02', location: { name: '公园' } }, { id: 'bad', hasPhoto: true },
   ] }
+  page.bookSnapshot = { id: 'book', version: 2, at: Date.now(), revision: 0 }
   const open = page.openReel()
-  release({ src: 'https://media.test/picture.jpg', fileID: 'cloud://original', excerpt: '去公园散步' })
+  release({ src: 'https://media.test/picture.jpg', original: 'https://media.test/full.jpg', fileID: 'cloud://original', excerpt: '去公园散步' })
   await open
   assert.deepEqual(calls, [['locked', 2], ['picture', 2], ['bad', 2]])
   const [slide] = page.data.reelSlides
   assert.equal(page.data.reelSlides.length, 1)
-  assert.deepEqual({ ...slide }, { id: 'picture', momentId: 'picture', src: 'https://media.test/picture.jpg', fileID: 'cloud://original',
+  assert.deepEqual({ ...slide }, { id: 'picture', momentId: 'picture', src: 'https://media.test/picture.jpg', printSource: 'https://media.test/full.jpg', fileID: 'cloud://original',
     dateLabel: '2025-04-02', location: '公园', excerpt: '去公园散步', moodLabel: '晚霞',
     voiceUrl: 'https://media.test/voice.mp3', voiceDuration: 8 })
   page.openReelPostcard({ detail: { slide } })
@@ -368,9 +462,11 @@ test('合辑放映只收有效照片，明信片和异步请求随离页清理',
   page.onHide()
   assert.equal(page.data.postcardFrame, null)
   failSigning = true
+  page.data.book.items.find(item => item.id === 'picture').content = ''
   const silent = page.openReel()
-  release({ src: 'https://media.test/picture.jpg' })
+  release({ src: 'https://media.test/picture.jpg', excerpt: '已删旧配文' })
   await silent
+  assert.equal(page.data.reelSlides[0].excerpt, '')
   assert.equal(page.data.reelSlides[0].voiceUrl, '')
   assert.equal(page.data.reelSlides[0].moodLabel, '晚霞')
   assert.match(wxml, /initial-index=[^>]+initial-pace=[^>]+initial-ambient=/)
@@ -385,10 +481,8 @@ test('合辑放映只收有效照片，明信片和异步请求随离页清理',
   assert.equal(page.data.reelStart.index, 1)
   assert.equal(page.data.reelStart.paused, true)
   assert.equal(page.data.reelStart.pace, 'brisk')
-  const paused = []
-  page.selectComponent = () => ({ setPlayback: playing => paused.push(playing) })
-  page.onReelReady({ detail: { attempt: 2 } })
-  assert.deepEqual(paused, [false])
+  assert.match(wxml, /<memory-reel[^>]+initial-paused="{{reelStart.paused \|\| false}}"/)
+  assert.match(wxml, /<input[^>]+disabled="{{busy}}"[^>]+bindinput="inputTitle"/)
   page.openMoment = id => assert.equal(id, 'picture')
   page.openReelMoment({ detail: { slide: frame } })
   assert.equal(page.data.bookmark.index, 1)
@@ -399,6 +493,8 @@ test('合辑放映只收有效照片，明信片和异步请求随离页清理',
   await resume
   assert.equal(page.data.reelStart.index, 0)
   assert.equal(page.data.reelSlides[0].src, 'https://media.test/fresh.jpg')
+  assert.equal(page.data.reelSlides[0].printSource, 'cloud://original')
+  assert.match(wxml, /image-url="{{postcardFrame.printSource[^>]+expect-photo="{{true}}"/)
   assert.equal(page.data.bookmark, null)
   const late = page.openReel()
   page.onUnload()
@@ -419,7 +515,7 @@ test('专页跨页选入、返回、打开原文及离页过期响应', async ()
     editBook: async (space, book, change) => { assert.equal(space, 'home'); assert.equal(change.momentId, 'older'); added = true },
     listCandidates: async (_, cursor) => { calls.push(cursor); return cursor ? { items: [{ id: 'older' }] } : { items: [{ id: 'newer' }], nextCursor: { id: 'newer' } } },
   }
-  const modules = { 'curated-service': service, session: { getSession: () => session },
+  const modules = { 'cloud-api': { getHomeWriteRevision: () => 0 }, 'curated-service': service, session: { getSession: () => session },
     store: { getCouple: () => ({ id: 'home', memberA: { nickname: '甲' }, memberB: { nickname: '乙' } }) },
     'page-boot': { ensureCloudReadyState: async () => 'ready' }, theme: { getThemeStyle: () => 'dark', syncTheme() {} }, haptics: { lightHaptic() {} } }
   const source = fs.readFileSync(require.resolve('../miniprogram/subpages/curated/curated.ts'), 'utf8')
@@ -535,6 +631,7 @@ test('新建先保留书架，收录失败可重试，收录成功但返回失�
   const notices = []
   const session = { status: 'ready', openid: 'reader', coupleId: 'home', role: 'A' }
   const modules = {
+    'cloud-api': { getHomeWriteRevision: () => 0 },
     'curated-service': {
       listBooks: async () => [],
       editBook: async (_, id, { title }) => { book = { id, title, version: 1, items: [] }; return id },
@@ -563,7 +660,12 @@ test('新建先保留书架，收录失败可重试，收录成功但返回失�
   await page.refresh()
   page.toggleCreate()
   page.inputTitle({ detail: { value: '新合辑' } })
-  page.create(); await tick()
+  page.create()
+  assert.equal(page.data.busy, true)
+  page.inputTitle({ detail: { value: '' } })
+  assert.equal(page.titleDraft, '新合辑')
+  assert.equal(page.data.canCreate, true)
+  await tick()
   assert.equal(page.pendingId, '')
   assert.equal(page.titleDraft, '')
   assert.equal(page.data.creating, false)
@@ -606,7 +708,7 @@ test('改名或删除遇旧版本后回读书名、版本与条目，第二次�
         serverBook = null
       },
     }
-    const modules = { 'curated-service': service, session: { getSession: () => session }, store: { getCouple: () => null },
+    const modules = { 'cloud-api': { getHomeWriteRevision: () => 0 }, 'curated-service': service, session: { getSession: () => session }, store: { getCouple: () => null },
       'page-boot': { ensureCloudReadyState: async () => 'ready' }, theme: { getThemeStyle: () => 'dark' } }
     const dialogs = []
     vm.runInNewContext(script, { Error, exports: {}, require: name => modules[name.split('/').pop()],
@@ -657,7 +759,7 @@ test('改名、删除或刷新遇到合辑已删时返回书架并清空筛选',
         throw new Error(deletedDuring === 'removeBook' ? '合辑不存在' : '合辑已有更新，请刷新后再试')
       },
     }
-    const modules = { 'curated-service': service, session: { getSession: () => session }, store: { getCouple: () => null },
+    const modules = { 'cloud-api': { getHomeWriteRevision: () => 0 }, 'curated-service': service, session: { getSession: () => session }, store: { getCouple: () => null },
       'page-boot': { ensureCloudReadyState: async () => 'ready' }, theme: { getThemeStyle: () => 'dark' } }
     vm.runInNewContext(script, { Error, exports: {}, require: name => modules[name.split('/').pop()],
       Page: def => { page = def }, wx: {
@@ -685,4 +787,31 @@ test('改名、删除或刷新遇到合辑已删时返回书架并清空筛选',
     assert.equal(lists, 2)
   }
   assert.deepEqual(toasts, Array(4).fill('这本合辑已被删除'))
+})
+
+test('合辑冲印按候选携带发生日期和地点，换组不锁定首张日期', async () => {
+  let page
+  const modules = {
+    session: { getSession: () => ({ status: 'ready', openid: 'reader', coupleId: 'home', role: 'B' }) },
+    theme: { getThemeStyle: () => '' },
+    'collection-covers': { readCollectionCover: async id => ({ src: 'https://preview/' + id, original: 'cloud://full/' + id, excerpt: '旧配文' }) },
+  }
+  const source = fs.readFileSync(require.resolve('../miniprogram/subpages/curated/curated.ts'), 'utf8')
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } }).outputText,
+    { exports: {}, require: name => modules[name.split('/').pop()], Page: def => { page = def }, wx: {}, setTimeout, clearTimeout })
+  page.setData = patch => Object.assign(page.data, patch)
+  page.reader = JSON.stringify(['reader', 'home', 'B'])
+  page.data.book = { id: 'b', title: '跨年', version: 1, items: [
+    { id: 'one', content: '', momentDate: '2025-12-31', location: { name: ' 杭州 ' }, hasPhoto: true },
+    { id: 'two', momentDate: '2026-01-01', location: { address: '上海' }, hasPhoto: true },
+  ] }
+  await page.openFilm()
+  try {
+    assert.deepEqual(Array.from(page.data.filmDraft.photos, p => p.caption), ['', '旧配文'])
+    assert.deepEqual(Array.from(page.data.filmDraft.photos, p => [p.date, p.location, p.url]), [
+      ['2025-12-31', '杭州', 'cloud://full/one'], ['2026-01-01', '上海', 'cloud://full/two'],
+    ])
+    const template = fs.readFileSync(require.resolve('../miniprogram/subpages/curated/curated.wxml'), 'utf8')
+    assert.doesNotMatch(template, /fixed-date="{{true}}"|▶/)
+  } finally { page.closeFilm() }
 })

@@ -35,8 +35,8 @@ export function recordPickDraw(coupleId: string, pickId: string): Promise<PickWr
   return callOurs('recordPickDraw', { coupleId, pickId })
 }
 
-export async function listOpenWishes(): Promise<WishListResponse> {
-  const model = await listWishes({ fresh: true })
+export async function listOpenWishes(): Promise<WishListResponse & { supported?: boolean }> {
+  const model = await listWishes({ fresh: true, openOnly: true })
   return { ...model, items: model.items.filter(wish => !wish.fulfilled) }
 }
 

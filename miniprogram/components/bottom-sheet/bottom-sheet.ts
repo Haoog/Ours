@@ -4,6 +4,7 @@ const attachedSheets = new WeakSet<object>()
 const hiddenPages = new WeakSet<object>()
 const hiddenTabBars = new WeakMap<object, HideableTabBar>()
 
+const gripResets = new WeakMap<object, ReturnType<typeof setTimeout>>()
 const grips = new WeakMap<object, { x: number; y: number; time: number; id: number }>()
 
 Component({
@@ -17,10 +18,10 @@ Component({
   },
   observers: {
     draggable(enabled: boolean) {
-      if (!enabled && grips.has(this)) this.resetGrip()
+      if (!enabled) this.resetGrip()
     },
     visible(visible: boolean) {
-      if (!visible && grips.has(this)) this.resetGrip()
+      if (!visible) this.resetGrip()
       if (attachedSheets.has(this)) this.syncTabBar(visible)
     },
   },
@@ -31,7 +32,7 @@ Component({
     },
     detached() {
       attachedSheets.delete(this)
-      grips.delete(this)
+      this.resetGrip()
       this.syncTabBar(false)
       hiddenPages.delete(this)
     },
@@ -43,12 +44,15 @@ Component({
     },
     hide() {
       hiddenPages.add(this)
-      if (grips.has(this)) this.resetGrip()
+      this.resetGrip()
       this.syncTabBar(false)
     },
   },
   methods: {
     resetGrip() {
+      const timer = gripResets.get(this)
+      if (timer !== undefined) clearTimeout(timer)
+      gripResets.delete(this)
       grips.delete(this)
       if (this.data.dragY) this.setData({ dragY: 0 })
     },
@@ -70,12 +74,22 @@ Component({
     },
     onGripEnd(e: WechatMiniprogram.TouchEvent) {
       const start = grips.get(this)
-      this.resetGrip()
+      if (!start) return
       const point = e.changedTouches[0]
-      if (!start || !point || point.identifier !== start.id || e.touches.length) return
+      if (!point || point.identifier !== start.id || e.touches.length) return this.resetGrip()
       const dy = point.clientY - start.y
       const ms = e.timeStamp - start.time
-      if (dy > Math.abs(point.clientX - start.x) && (dy > 64 || (dy >= 20 && ms > 0 && dy / ms >= 0.6))) this.onClose()
+      if (dy > Math.abs(point.clientX - start.x) && (dy > 64 || (dy >= 20 && ms > 0 && dy / ms >= 0.6))) {
+        grips.delete(this)
+        // Keep the last frame until the parent hides us. A stale close may be rejected.
+        if (this.data.dragY) {
+          const timer = setTimeout(() => {
+            if (gripResets.get(this) === timer && this.properties.visible) this.resetGrip()
+          }, 220)
+          gripResets.set(this, timer)
+        }
+        this.onClose()
+      } else this.resetGrip()
     },
     syncTabBar(visible: boolean) {
       const hidden = hiddenTabBars.get(this)

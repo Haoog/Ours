@@ -20,6 +20,49 @@ const themeSource = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText
 
+const coverSource = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../miniprogram/utils/couple-cover.ts'), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText
+
+const ticketSource = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../miniprogram/utils/picked-ticket.ts'), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText
+
+function verifyPickedTicketScope() {
+  const tickets = {}
+  let stored
+  vm.runInNewContext(ticketSource, { exports: tickets, wx: {
+    getStorageSync: () => stored, setStorageSync(key, value) { stored = value }, removeStorageSync() { stored = undefined },
+  } })
+  const day = '2026-12-12'
+  const ticket = { day, title: ' 看海 ', mode: 'wishes', id: ' same ', pickedAt: '42' }
+  const read = (space = 'a', scope = 'first') => tickets.readPickedTicketForReopen(space, day, scope, true)
+  stored = JSON.stringify(ticket)
+  assert.equal(read().id, 'same')
+  assert.equal(read().pickedAt, 42)
+  assert.equal(read('b'), null)
+  assert.equal(read('a', 'other'), null)
+  assert.equal(read('a', ''), null)
+  assert.equal(typeof stored, 'string', '无归属单张票根不能写回到空间映射')
+  assert.equal(tickets.clearPickedTicketIfMatch('a', { mode: 'wishes', id: 'same' }), false)
+  for (const fields of [{ id: ' ' }, { id: 1 }, { pickedAt: 0 }, { pickedAt: -1 }, { pickedAt: 1.5 },
+    { pickedAt: '0x10' }, { pickedAt: null }, { pickedAt: undefined }, { day: '2026-12-11' }, { coupleId: 'b' }]) {
+    stored = { a: { ...ticket, ...fields } }
+    assert.equal(read(), null)
+  }
+  stored = { ...ticket, spaceId: 'a' }
+  assert.equal(read().title, '看海')
+  assert.equal(stored.a.wishId, 'same')
+  const snapshot = tickets.pickedTicketTime('a', 'wishes', 'same')
+  stored = JSON.stringify({ a: { ...ticket, pickedAt: 43 }, b: ticket })
+  assert.equal(read().pickedAt, 43)
+  assert.equal(tickets.clearPickedTicketIfMatch('a', { mode: 'wishes', id: 'same', pickedAt: snapshot }), false)
+  assert.equal(tickets.clearPickedTicketIfMatch('a', { mode: 'food', id: 'same', pickedAt: 43 }), false)
+  assert.equal(tickets.clearPickedTicketIfMatch('a', { mode: 'wishes', id: 'same', pickedAt: 43 }), true)
+  assert.deepEqual(JSON.parse(JSON.stringify(stored)), { b: ticket })
+}
+verifyPickedTicketScope()
+
 const avatarSource = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../miniprogram/utils/avatar.ts'), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText
@@ -76,8 +119,10 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
   }
   let page
   let calendarTimer
+  const fadeTimers = new Set()
   let refreshes = 0
   let writeRevision = 0
+  let coverWriteRevision = 0
   let now = Date.now()
   let pullStops = 0
   let verifiedSession
@@ -125,12 +170,18 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
   function toDisplayUrl(file) {
     if (!file.startsWith('cloud://')) return Promise.resolve(file)
     if (useAvatarUrlCache && cachedUrls.has(file)) return Promise.resolve(cachedUrls.get(file))
-    return new Promise(resolve => requests.push({ file, resolve }))
+    return new Promise((resolve, reject) => requests.push({ file, resolve, reject }))
   }
   const globalData = {}
+  const tickets = {}
+  vm.runInNewContext(ticketSource, { exports: tickets, wx: { getStorageSync: key => globalData[key] } })
   const modules = {
+    '../../utils/picked-ticket': tickets,
     '../../app': { getAppInstance: () => ({ globalData, waitBoot: async () => {} }) },
-    '../../services/cloud-api': { getHomeWriteRevision: () => writeRevision },
+    '../../services/cloud-api': {
+      getHomeWriteRevision: () => writeRevision,
+      getCoupleCoverWriteRevision: () => coverWriteRevision,
+    },
     '../../services/session': {
       getSession: () => session,
       getVerifiedReadySession: () => verifiedSession === session && session.status === 'ready' ? session : null,
@@ -210,6 +261,11 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
       },
     },
   }
+  const coverUtils = modules['../../utils/couple-cover'] = {}
+  vm.runInNewContext(coverSource, { exports: coverUtils, require(id) {
+    assert.equal(id, './cloud-url-cache')
+    return modules['../../utils/cloud-url-cache']
+  } })
   vm.runInNewContext(avatarSource, {
     exports: modules['../../utils/avatar'],
     Error,
@@ -244,8 +300,19 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
   vm.runInNewContext(source, {
     exports: {}, Error, require: id => id === '../../utils/curated-sheet' ? sheetModule : modules[id], Page: value => { page = value },
     Date: class extends Date { static now() { return now } },
-    setTimeout: callback => { calendarTimer = callback; return callback },
-    clearTimeout: timer => { if (timer === calendarTimer) calendarTimer = undefined },
+    setTimeout: (callback, delay) => {
+      if (delay === 200) {
+        const entry = { delay, callback }
+        fadeTimers.add(entry)
+        return entry
+      }
+      calendarTimer = callback
+      return callback
+    },
+    clearTimeout: timer => {
+      if (timer === calendarTimer) calendarTimer = undefined
+      else fadeTimers.delete(timer)
+    },
     wx: {
       showModal(options) {
         if (nextModalError) {
@@ -279,6 +346,14 @@ function harness(initialTheme = '', useAvatarUrlCache = false, todayKey = () => 
     get refreshes() { return refreshes },
     get pullStops() { return pullStops },
     setWriteRevision: value => { writeRevision = value },
+    setCoverWriteRevision: value => { coverWriteRevision = value },
+    fadeTimers,
+    flushFadeTimers: () => {
+      for (const entry of [...fadeTimers]) {
+        fadeTimers.delete(entry)
+        entry.callback()
+      }
+    },
     advanceTime: ms => { now += ms },
     sessionForces, avatarBatches,
     reuseSession: value => { reuseFreshSession = value },
@@ -541,9 +616,14 @@ async function verifyProfileTabCache() {
     const initial = run.refreshes
     const initialAvatarReads = run.avatarBatches.length
     page.onHide()
+    run.globalData.ours_picked_ticket_v1 = { space: { day: '2026-11-20', mode: 'food', title: '寿喜烧', id: 'suki', pickedAt: 1 } }
     run.advanceTime(14_999)
     const start = run.writes.length
     await page.onShow()
+    assert.equal(page.data.pickedTicket.subtitle, '今晚去吃 · 寿喜烧')
+    page.onTapPicks()
+    assert.equal(run.navigations.at(-1).url, '/subpages/picks/picks?mode=food&ticket=1')
+    delete run.globalData.ours_picked_ticket_v1
     assert.equal(run.refreshes, initial, '有效期内切 Tab 不发 bootstrap')
     assert.equal(run.avatarBatches.length, initialAvatarReads, '有效期内切 Tab 不重新解析头像')
     assert.equal(run.writes.slice(start).some(patch => patch.profileConfirmation === 'checking'), false, '切 Tab 不闪回连线状态')
@@ -552,6 +632,7 @@ async function verifyProfileTabCache() {
     page.onHide()
     run.advanceTime(1)
     await page.onShow()
+    assert.equal(page.data.pickedTicket, null)
     assert.equal(run.refreshes, initial + 1, '缓存满 15 秒强制刷新')
     assert.equal(run.sessionForces.at(-1), true)
 
@@ -743,7 +824,7 @@ async function verifyPostcardNativeFallback() {
     }
   } }
   const canvasText = {}
-  const typographySource = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../miniprogram/utils/canvas-text.ts'), 'utf8'), {
+  const typographySource = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../miniprogram/subpages/curated/components/postcard-sheet/canvas-text.ts'), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText
   vm.runInNewContext(typographySource, { exports: canvasText, require: sandbox.require })
@@ -881,7 +962,14 @@ async function verifyPostcardNativeFallback() {
   const saves = []
   wx.saveImageToPhotosAlbum = ({ filePath, success }) => { saves.push(filePath); success() }
   await card.onSave()
-  assert.deepEqual(saves, ['/postcard.png'], '失败后的文字卡片仍可保存')
+  assert.deepEqual(saves, [], '缺图时禁止静默保存文字卡片')
+  wx.showModal = ({ success }) => success({ confirm: true })
+  card.onTextOnly()
+  await card.onSave()
+  assert.deepEqual(saves, ['/postcard.png'], '确认切换后的文字卡片仍可保存')
+  wx.getImageInfo = ({ fail }) => fail()
+  card.refreshPreview()
+  await previews.get(card).ready
   wx.getImageInfo = ({ success }) => success({ path: '/cover.png' })
   card.onRetryPhoto()
   await previews.get(card).ready
@@ -2073,6 +2161,9 @@ async function verifyThemeControl({ render, find, inClass }) {
   tap(button('darkroom'))
   assert.deepEqual(tabUpdates, [2, 'darkroom'])
   assertSelection(run, 'darkroom', '暗房')
+  assert.equal(run.theme.getDaylightGlow(), 'radial-gradient(ellipse at 76% 24%, rgba(244, 179, 116, 0.055), transparent 70%)')
+  assert.match(css, /\.theme-auto__switch\s*\{[^}]*transition: background-color 180ms ease;/)
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.theme-auto__switch,\s*\.theme-auto__switch::after\s*\{\s*transition: none;/)
   assertProfileTheme(run, 'darkroom', '暗房', '#171514')
   const reopened = harness(run.storedTheme)
   await showProfile(reopened)
@@ -3229,7 +3320,397 @@ async function verifyPartnerAvatarReturnCase({ render, find, inClass }, mode) {
   assert.equal(avatar('them'), recovered, '上一张图的迟到事件不得清除新图')
 }
 
+async function verifyProfileCovers({ render, find, inClass }) {
+  const fileID = 'cloud://fixture/covers/space/paired.jpg'
+  const photo = { fileID, width: 1352, height: 560, source: 'album', schemaVersion: 1, bytes: 888,
+    profile: { fit: 'fill', x: .75, y: .25, scale: 2 }, home: { fit: 'contain', x: .5, y: .5, scale: 1 } }
+  const portrait = { ...photo, width: 560, height: 1120, profile: photo.home }
+  const pair = (cover = photo, coverVersion = 1, role = 'A') => ({
+    ...sessionFor({ ...paired, cover, coverVersion }, role), coupleCoverSupported: true, capabilities: { coupleCover: true },
+  })
+  const css = fs.readFileSync(path.join(__dirname, '../miniprogram/pages/profile/profile.wxss'), 'utf8')
+  const byClass = (root, name) => find(root, node => inClass(node, name))
+  const button = root => find(root, node => node.attr?.bindtap === 'onTapCover')
+  const image = root => find(root, node => node.tag === 'wx-image')
+  let passed = 0
+  async function check(name, exercise, initial = pair()) {
+    const run = harness('', true)
+    const { page, cachedUrls } = run
+    cachedUrls.set(memberA.avatarUrl, '/self.png')
+    run.switchSession(initial)
+    const tree = () => render(page.data)
+    const node = name => byClass(tree(), name)
+    const window = () => node('folio')
+    const row = () => button(node('theme-setting'))
+    const event = (type, item = image(window())) => page[item.attr[`bind${type}`]]({
+      type, currentTarget: { dataset: { token: item.attr['data-token'] } },
+    })
+    try {
+      await exercise({ ...run, run, tree, node, window, row, event })
+      assert.equal(run.saves.length + run.uploads.length, 0)
+      passed++
+    } catch (err) {
+      throw new Error(`扉页回归失败 · ${name}`, { cause: err })
+    } finally {
+      page.onUnload()
+    }
+  }
+
+  for (const [name, initial] of [
+    ['单人', { ...sessionFor({ ...unbound, cover: photo }), coupleCoverSupported: true }],
+    ['旧云', sessionFor(paired)], ['撤回能力', { ...pair(), coupleCoverSupported: false }],
+  ]) {
+    await check(name, async ({ page, node, window, row, navigations, requests }) => {
+      await page.onShow()
+      assert.equal(row(), undefined)
+      assert.equal(window(), undefined)
+      assert.equal(!!node('hero__invite'), !initial.couple.memberB)
+      page.onTapCover()
+      assert.equal(navigations.length + requests.length, 0)
+    }, initial)
+  }
+  for (const cover of [null, { ...photo, fileID: ' ' }, { ...photo, width: 0 },
+    { ...photo, fileID: [fileID] }, { ...photo, fileID: 'https://fixture.invalid/not-a-cloud-id' }]) {
+    await check('无封面或无效数据', async ({ page, node, row, window, requests }) => {
+      await page.onShow()
+      assert.equal(requests.length, 0)
+      assert.equal(window(), undefined)
+      assert.ok(!inClass(node('couple-hero'), 'framed'))
+      assert.equal(node('hero__title').children[0], '我们的时光')
+      assert.equal(image(row()), undefined)
+      assert.equal(byClass(row(), 'settings-value').children[0], '去设置')
+      assert.equal(row().children.at(-1).children[0], '›')
+    }, pair(cover))
+  }
+
+  const sameNames = pair(photo, 3, 'B')
+  Object.assign(sameNames.couple, {
+    memberB: { ...memberB, nickname: memberA.nickname }, startDate: '', usage: { momentCount: 12, mediaItems: 9 },
+    capsule: { locked: true, content: '不公开的胶囊', unlockDate: '2099-12-31', images: ['cloud://fixture/secret.jpg'] },
+  })
+  await check('双人同名、缺日期、用量及私密字段隔离', async ({ page, node, tree, cachedUrls, run }) => {
+    cachedUrls.set(fileID, '/personal.jpg')
+    await page.onShow()
+    assert.equal(page.data.role, 'B')
+    assert.equal(page.data.youName, page.data.themName)
+    assert.equal(page.data.youAvatarSrc, memberB.avatarUrl)
+    assert.equal(page.data.themAvatarSrc, '/self.png')
+    for (const author of ['me', 'partner']) {
+      const entry = find(tree(), el => el.attr?.['data-author'] === author)
+      assert.equal(entry.attr.ariaLabel, `查看${memberA.nickname}写的回忆`)
+      assert.equal(entry.attr.bindtap, 'onTapAuthorMemories')
+    }
+    assert.match(node('hero__since-date').children[0], /开始日期未设置/)
+    assert.equal(page.data.spaceStats.colophon, '已珍藏 12 篇 · 9 份影像')
+    assert.doesNotMatch(JSON.stringify([run.writes, tree()]), /不公开的胶囊|2099-12-31|secret\.jpg/)
+    assert.doesNotMatch(JSON.stringify(page.onShareAppMessage()), /personal\.jpg|cloud:|胶囊|2099/)
+  }, sameNames)
+
+  await check('冷启动、双入口顺序、离线和私密分享', async ({ page, run, cachedUrls, node, window, row, event }) => {
+    cachedUrls.set(fileID, '/private.jpg')
+    const slow = run.deferSessionRead()
+    const show = page.onShow()
+    const layout = node('page')
+    const grid = layout.children.findIndex(child => inClass(child, 'quick-card-row'))
+    const hero = layout.children.findIndex(child => byClass(child, 'couple-hero'))
+    assert.ok(hero >= 0 && hero < grid)
+    assert.equal(layout.children[grid].children.length, 6)
+    const eyebrow = layout.children[grid + 1], theme = layout.children[grid + 2]
+    assert.ok(inClass(eyebrow, 'profile-settings-eyebrow') && inClass(theme, 'theme-setting'))
+    assert.equal(eyebrow.children[0], '外观与空间')
+    assert.ok(button(theme.children[0]))
+    assert.ok(inClass(theme.children[1], 'theme-setting__head'))
+    const action = button(window())
+    assert.equal(action.tag, 'wx-button')
+    assert.equal(action.attr.ariaLabel, '管理我们的扉页')
+    assert.equal(row().tag, 'wx-button')
+    assert.equal(row().attr.ariaLabel, '我们的扉页，两个人共同使用')
+    assert.equal(byClass(row(), 'settings-heading').children[0], '我们的扉页')
+    assert.equal(byClass(row(), 'settings-hint').children[0], '两个人共同使用')
+    assert.equal(image(row()).attr.src, '/private.jpg')
+    assert.equal(node('hero__status').children[0].children[0], '正在连线…')
+    assert.equal(window().children.length, 2)
+    assert.ok(!byClass(window(), 'hero__people') && !byClass(window(), 'hero__status'))
+    assert.ok(node('hero__title') && node('hero__avatar-wrap') && node('hero__since-picker') && node('hero__postcard'))
+    const first = image(window()).attr
+    assert.equal(first.src, '/private.jpg')
+    assert.equal(first.lazyLoad, false)
+    assert.equal(first.ariaHidden, true)
+    assert.equal(first.style, 'width:1352rpx;height:560rpx;transform:translate3d(-676rpx,0rpx,0);transform-origin:0 0;')
+    assert.ok(!inClass(window(), 'ready'))
+    event('load')
+    assert.ok(inClass(window(), 'ready'))
+    await nextTurn()
+    slow.reject(new Error('offline'))
+    await show
+    assert.equal(node('hero__status').children[0].children[0], '离线浏览中')
+    assert.equal(run.requests.length, 0)
+    assert.deepEqual({ ...page.onShareAppMessage() }, {
+      title: '打开我们的「Ours」', path: '/pages/home/home', imageUrl: '/assets/share-cover.png',
+    })
+  })
+
+  await check('触控边界、纸色、压光与减弱动态', async ({ page, cachedUrls, node, window }) => {
+    cachedUrls.set(fileID, '/portrait.jpg')
+    await page.onShow()
+    assert.equal(image(window()).attr.style, 'width:140rpx;height:280rpx;transform:translate3d(268rpx,0rpx,0);transform-origin:0 0;')
+    assert.ok(inClass(node('couple-hero'), 'framed'))
+    assert.match(css, /\.folio\s*\{[^}]*height:\s*280rpx;[^}]*opacity:\s*0;[^}]*transition:\s*opacity 160ms/)
+    const hit = css.match(/\.folio button\.profile-action\s*\{([^}]+)\}/)[1]
+    const top = Number(css.match(/\.framed \.hero__people\s*\{[^}]*margin-top:\s*(-?\d+)rpx/)[1]) + 280
+    assert.match(hit, /min-height:\s*44px/)
+    assert.match(hit, /top:\s*0;/)
+    assert.ok(Number(hit.match(/\bheight:\s*(\d+)rpx/)[1]) <= top && top < 280 && top + 73 - 15 >= 280)
+    assert.match(css, /\.folio__layers,\s*\.folio__layer,\s*\.folio::after\s*\{[^}]*pointer-events:\s*none/)
+    assert.match(css, /\.folio__image,\s*\.folio__dim\s*\{[^}]*position:\s*absolute;\s*top:\s*0;\s*left:\s*0;\s*pointer-events:\s*none/)
+    assert.doesNotMatch(css, /\.folio\s+image\s*\{[^}]*inset:\s*0/)
+    assert.match(css, /\.folio__dim\s*\{\s*background:\s*rgba\(0,0,0,var\(--c-cover-dim, 0\)\);\s*\}/)
+    assert.match(css, /\.folio::after\s*\{[^}]*linear-gradient\(rgba\(var\(--c-surface-rgb\),0\) 60%,.*\.45\) 78%,.*\.96\) 95%,var\(--c-surface\) 100%\);/)
+    assert.doesNotMatch(css, /\.folio::after\s*\{[^}]*--c-cover-dim/)
+    assert.match(css, /\.framed \.hero__people\s*\{[^}]*z-index:\s*2;/)
+    assert.doesNotMatch(css, /\.framed \.hero__top\s*\{[^}]*order:\s*1/)
+    assert.match(css, /button\.settings-row\s*\{[^}]*min-height:\s*44px;[^}]*padding:\s*20rpx 0;[^}]*border-bottom:\s*1rpx solid var\(--c-divider\)/)
+    assert.match(css, /\.theme-setting image\s*\{[^}]*width:\s*88rpx;[^}]*height:\s*56rpx;[^}]*border-radius:\s*8rpx;/)
+    const reduced = css.match(/@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.folio,.*\.folio__layer,.*\.folio__image,.*\.folio__dim,.*hero__postcard-label.*hero__postcard ui-icon.*transition:\s*none/)
+    assert.ok(reduced && reduced.index > css.lastIndexOf('var(--speed,160ms)'), '普通过渡不能覆盖减弱动态规则')
+    assert.match(css, /\.hero__postcard\.u-press\s*\{[^}]*--edge:var\(--foil\);\s*--speed:90ms/)
+    assert.doesNotMatch(css, /\.gilt\b/)
+    assert.equal(node('couple-hero').attr.hoverClass, undefined)
+    assert.equal(node('hero__postcard').attr.hoverClass, 'u-press')
+    assert.equal(byClass(window(), 'folio__dim').attr.style, 'width:140rpx;height:280rpx;transform:translate3d(268rpx,0rpx,0);transform-origin:0 0;')
+    assert.doesNotMatch(css, /object-position|head__settings|hero__status-dot|\binfinite\b/)
+    page.onSelectTheme({ currentTarget: { dataset: { theme: 'darkroom', themeShowToken: page.data.themeShowToken } } })
+    assert.ok(inClass(node('couple-hero'), 'darkroom'))
+    assert.match(page.data.themeStyle, /--c-cover-dim:0\.12/)
+  }, pair(portrait, 2, 'B'))
+
+  await check('两入口共锁、分包失败、迟到回调与重入', async ({ run, page, cachedUrls, window, row, navigations }) => {
+    cachedUrls.set(fileID, '/first.jpg')
+    await page.onShow()
+    const tap = el => page[el.attr.bindtap]()
+    tap(button(window()))
+    tap(row())
+    assert.equal(navigations.length, 1)
+    const first = navigations[0]
+    assert.equal(first.url, '/subpages/cover/cover')
+    first.complete({ errMsg: 'navigateTo:fail package' })
+    tap(row())
+    first.fail()
+    tap(button(window()))
+    assert.equal(navigations.length, 2)
+    assert.deepEqual(run.toasts, ['未能打开扉页，请重试'])
+    navigations[1].success()
+    tap(row())
+    page.onHide()
+    tap(row())
+    assert.equal(navigations.length, 2)
+    assert.equal(run.calendarTimer, undefined)
+    await page.onShow()
+    tap(row())
+    assert.deepEqual(navigations.map(n => n.url), Array(3).fill('/subpages/cover/cover'))
+    page.onUnload()
+    navigations[2].fail()
+    assert.equal(page.navigation, null)
+    assert.equal(run.toasts.length, 1)
+  })
+
+  await check('分包修改和移除在缓存期内同步生效', async ({ run, page, cachedUrls, row, window, event, node }) => {
+    await page.onShow()
+    page[row().attr.bindtap]()
+    run.navigations[0].success()
+    page.onHide()
+    run.switchSession(pair(photo, 2))
+    cachedUrls.set(fileID, '/edited.jpg')
+    const slow = run.deferSessionRead({ expireCache: false })
+    const showing = page.onShow()
+    const edited = image(window())
+    assert.equal(edited.attr.src, '/edited.jpg')
+    assert.equal(image(row()).attr.src, '/edited.jpg')
+    event('load')
+    slow.resolve()
+    await showing
+    page[button(window()).attr.bindtap]()
+    run.navigations[1].success()
+    page.onHide()
+    run.switchSession(pair(null, 3))
+    const removed = page.onShow()
+    assert.equal(window(), undefined)
+    assert.equal(image(row()), undefined)
+    event('load', edited)
+    event('error', edited)
+    await removed
+    assert.equal(window(), undefined)
+    assert.ok(!inClass(node('couple-hero'), 'framed'))
+    assert.equal(run.requests.length, 0)
+  }, pair(null))
+
+  await check('对方只改同一张图的构图，再换图和清空', async ({ run, page, cachedUrls, row, window, event }) => {
+    cachedUrls.set(fileID, '/before.jpg')
+    await page.onShow()
+    const before = image(window())
+    event('load')
+    page.onHide()
+    run.setServer(pair({ ...photo, profile: portrait.profile }, 2))
+    await page.onShow()
+    assert.equal(run.refreshes, 1, '15 秒缓存期内切回不重刷')
+    page.onHide()
+    run.advanceTime(15_000)
+    const writeStart = run.writes.length
+    await page.onShow()
+    assert.notEqual(image(window()).attr.style, before.attr.style)
+    assert.equal(image(window()).attr['data-token'], before.attr['data-token'], '同文件仅调构图原地更新 style，不换 token 不重挂载')
+    assert.equal(inClass(window(), 'ready'), true)
+    assert.equal(run.writes.slice(writeStart).some(patch => patch.cover === null), false, '调构图绝不卸载 .folio')
+    const next = { ...photo, fileID: 'cloud://fixture/covers/space/other.jpg' }
+    cachedUrls.set(next.fileID, '/partner.jpg')
+    run.switchSession(pair(next, 3))
+    const swapStart = run.writes.length
+    page.onSessionRecovered()
+    assert.equal(run.writes.slice(swapStart).some(patch => patch.cover === null), false, '换图绝不先置 null 塌陷')
+    assert.equal(image(window()).attr.src, '/partner.jpg')
+    assert.equal(image(row()).attr.src, '/partner.jpg')
+    assert.equal(byClass(window(), 'folio__layer--outgoing')?.children[0]?.attr.src, '/before.jpg')
+    event('error', before)
+    assert.deepEqual(run.invalidated, [])
+    event('load')
+    page.onCoverLayerTransitionEnd({ currentTarget: { dataset: { token: image(window()).attr['data-token'] } } })
+    assert.equal(byClass(window(), 'folio__layer--outgoing'), undefined)
+    run.setServer(pair(null, 4))
+    await page.onPullDownRefresh()
+    assert.equal(run.pullStops, 1)
+    assert.equal(window(), undefined)
+    assert.equal(image(row()), undefined)
+  })
+
+  await check('一次受控重签、重复旧事件、二次坏图回纸面', async ({ page, run, cachedUrls, requests, window, row, event }) => {
+    cachedUrls.set(fileID, '/stale.jpg')
+    await page.onShow()
+    const stale = image(window())
+    event('error', stale)
+    event('error', stale)
+    assert.deepEqual(run.invalidated, [fileID])
+    assert.deepEqual(requests.map(r => r.file), [fileID])
+    cachedUrls.set(fileID, '/signed.jpg')
+    requests[0].resolve('/signed.jpg')
+    await nextTurn()
+    event('load', stale)
+    event('error', stale)
+    assert.equal(image(window()).attr.src, '/signed.jpg')
+    assert.ok(!inClass(window(), 'ready'))
+    event('error')
+    page.onSessionRecovered()
+    await nextTurn()
+    assert.deepEqual(run.invalidated, [fileID, fileID])
+    assert.equal(requests.length, 1)
+    assert.equal(window(), undefined)
+    assert.equal(image(row()), undefined)
+    assert.equal(page.data.profileError, '')
+    assert.deepEqual(run.toasts, [])
+  })
+
+  await check('更新后的签名不能被旧图清除', async ({ page, run, cachedUrls, window, event }) => {
+    cachedUrls.set(fileID, '/previous.jpg')
+    await page.onShow()
+    cachedUrls.set(fileID, '/newer.jpg')
+    event('error')
+    assert.equal(image(window()).attr.src, '/newer.jpg')
+    event('load')
+    assert.ok(inClass(window(), 'ready'))
+    assert.equal(run.requests.length, 0)
+    assert.deepEqual(run.invalidated, [])
+  })
+
+  await check('缩略图和主图同时失效共用一次重签', async ({ page, run, cachedUrls, requests, window, row, event }) => {
+    cachedUrls.set(fileID, '/bad.jpg')
+    await page.onShow()
+    const main = image(window()), thumb = image(row())
+    event('load', main)
+    event('error', thumb)
+    event('error', main)
+    assert.equal(requests.length, 1)
+    requests[0].resolve('/retry.jpg')
+    await nextTurn()
+    event('error', thumb)
+    assert.equal(image(row()).attr.src, '/retry.jpg')
+    event('load')
+    assert.ok(inClass(window(), 'ready'))
+    assert.deepEqual(run.invalidated, [fileID])
+    assert.equal(requests.length, 1)
+  })
+
+  await check('缓存期解除绑定后恢复单人邀请，旧按钮不能导航', async ({ run, page, cachedUrls, window, row, node }) => {
+    cachedUrls.set(fileID, '/paired.jpg')
+    await page.onShow()
+    const previous = row()
+    page.onHide()
+    run.switchSession({ ...sessionFor(unbound), coupleCoverSupported: true })
+    await page.onShow()
+    page[previous.attr.bindtap]()
+    assert.equal(run.navigations.length, 0)
+    assert.equal(row(), undefined)
+    assert.equal(window(), undefined)
+    assert.ok(node('hero__invite'))
+  })
+
+  await check('签名超时后再返回空链接', async ({ page, run, requests, window, row }) => {
+    await page.onShow()
+    assert.equal(requests.length, 1)
+    requests[0].reject(new Error('timeout'))
+    await nextTurn()
+    requests[1].resolve('')
+    await nextTurn()
+    assert.equal(requests.length, 2)
+    assert.equal(window(), undefined)
+    assert.ok(row())
+    assert.deepEqual(run.toasts, [])
+    run.cachedUrls.set(fileID, '/recovered.jpg')
+    await page.onPullDownRefresh()
+    assert.equal(image(window()).attr.src, '/recovered.jpg')
+    assert.equal(requests.length, 2)
+  })
+
+  for (const mode of ['同图改版', '删除', '身份往返', '退后台', '卸载']) {
+    await check(`慢签名失效 · ${mode}`, async ({ page, run, requests, window, event }) => {
+      await page.onShow()
+      assert.equal(requests.length, 1)
+      if (mode === '同图改版') {
+        run.switchSession(pair(portrait, 2))
+        page.onSessionRecovered()
+        requests[1].resolve('/latest.jpg')
+        await nextTurn()
+        event('load')
+      } else if (mode === '删除') {
+        run.switchSession(pair(null, 2))
+        page.onSessionRecovered()
+      } else if (mode === '身份往返') {
+        run.switchSession(pair(photo, 1, 'B'))
+        run.switchSession(pair())
+      } else if (mode === '退后台') page.onHide()
+      else page.onUnload()
+      const writes = run.writes.length
+      requests[0].resolve('/obsolete.jpg')
+      await nextTurn()
+      assert.equal(run.writes.length, writes)
+      assert.equal(image(window())?.attr.src, mode === '同图改版' ? '/latest.jpg' : undefined)
+      if (mode === '退后台') {
+        await page.onShow()
+        requests[1].resolve('/resumed.jpg')
+        await nextTurn()
+        assert.equal(image(window()).attr.src, '/resumed.jpg')
+      }
+    })
+  }
+  assert.equal(passed, 24, '扉页专项漏跑')
+  console.log(`我们页扉页专项 ${passed}/24 通过，0 失败，0 跳过`)
+}
+
 async function verifyQuickLinksAfterProfile({ render, find, inClass }) {
+  const style = fs.readFileSync(path.join(__dirname, '../miniprogram/pages/profile/profile.wxss'), 'utf8')
+  const titleStyle = style.match(/\.quick-card__title\s*\{([^}]+)\}/)?.[1] ?? ''
+  assert.match(titleStyle, /min-width:\s*0;/)
+  assert.match(titleStyle, /white-space:\s*nowrap;/)
+  assert.match(titleStyle, /overflow:\s*hidden;/)
+  assert.match(titleStyle, /text-overflow:\s*ellipsis;/)
   const links = [
     { label: '纪念日', subtitle: '重要日子与倒计时', handler: 'onTapAnniversaries', url: '/subpages/anniversaries/anniversaries', failure: '未能打开纪念日，请重试' },
     { label: '我们的足迹', subtitle: '一起走过的城与地', handler: 'onTapMap', url: '/subpages/map/map', failure: '未能打开足迹，请重试' },
@@ -4233,6 +4714,143 @@ async function verifyTogetherAnniversary({ render, find, inClass }) {
   if (failures.length) throw new AggregateError(failures.map(result => result.reason), '相伴周年专项失败')
 }
 
+async function verifyProfileR7Upgrades({ render, find, inClass }) {
+  const fileA = 'cloud://fixture/covers/space/r7-a.jpg'
+  const fileB = 'cloud://fixture/covers/space/r7-b.jpg'
+  const photoA = {
+    fileID: fileA, width: 1352, height: 560, source: 'album', schemaVersion: 1, bytes: 512,
+    profile: { fit: 'fill', x: 0.5, y: 0.5, scale: 1 }, home: { fit: 'fill', x: 0.5, y: 0.5, scale: 1 },
+  }
+  const photoB = { ...photoA, fileID: fileB }
+  const portraitA = { ...photoA, width: 560, height: 1120, profile: { fit: 'contain', x: 0.5, y: 0.5, scale: 1 } }
+  const pair = (cover = photoA, coverVersion = 1, couple = paired) => ({
+    ...sessionFor({ ...couple, cover, coverVersion }), coupleCoverSupported: true, capabilities: { coupleCover: true },
+  })
+
+  // P5 + U1 + U3 status layout: 冷启动封面与双人头像单次合并批签，且离线/连线中状态条位于头像区下方实纸区
+  {
+    const run = harness('', true)
+    const { page } = run
+    const partnerAvatar = 'cloud://r7-partner-avatar'
+    const couple = { ...paired, memberB: { ...memberB, avatarUrl: partnerAvatar } }
+    run.switchSession(pair(portraitA, 1, couple))
+    const slowBoot = run.deferSessionRead({ expireCache: false })
+    const showing = page.onShow()
+    await nextTurn()
+    const checkingHero = find(render(page.data), n => inClass(n, 'couple-hero'))
+    const peopleIdx = checkingHero.children.findIndex(n => inClass(n, 'hero__people'))
+    const topIdx = checkingHero.children.findIndex(n => inClass(n, 'hero__top'))
+    const footerIdx = checkingHero.children.findIndex(n => inClass(n, 'hero__footer'))
+    assert.ok(peopleIdx >= 0 && topIdx === peopleIdx + 1 && topIdx < footerIdx, 'framed 状态条必须紧跟双人头像区且在底部操作区之前')
+    assert.equal(find(checkingHero.children[topIdx], n => inClass(n, 'hero__status')).children[0].children[0], '正在连线…')
+
+    slowBoot.resolve()
+    await nextTurn()
+    assert.equal(run.avatarBatches.length, 1, 'P5: 冷启动双人头像与封面应合并为单次 resolveCloudUrls 批签')
+    assert.deepEqual(run.avatarBatches[0], [memberA.avatarUrl, partnerAvatar, fileA])
+    for (const { file, resolve } of run.requests) {
+      const url = file === fileA ? '/r7-a.jpg' : `${file.replace('cloud://', '/')}.png`
+      run.cachedUrls.set(file, url)
+      resolve(url)
+    }
+    await showing
+    assert.equal(page.data.youAvatarSrc, '/a.png')
+    assert.equal(page.data.themAvatarSrc, '/r7-partner-avatar.png')
+    assert.equal(page.data.cover.src, '/r7-a.jpg')
+    assert.equal(run.avatarBatches.length, 1)
+
+    // U2: 暗房模式下竖图 contain 的遮罩严格限定在照片实际矩形，与两侧留白零接缝
+    page.onSelectTheme({ currentTarget: { dataset: { theme: 'darkroom', themeShowToken: page.data.themeShowToken } } })
+    const tree = render(page.data)
+    const dim = find(tree, n => inClass(n, 'folio__dim'))
+    const img = find(tree, n => inClass(n, 'folio__image'))
+    assert.equal(dim.attr.style, img.attr.style)
+    assert.equal(dim.attr.style, 'width:140rpx;height:280rpx;transform:translate3d(268rpx,0rpx,0);transform-origin:0 0;')
+
+    // U1: 同文件仅调构图，不置 null、不重签、token 不变
+    page[img.attr.bindload]({ type: 'load', currentTarget: { dataset: { token: img.attr['data-token'] } } })
+    const initialToken = page.data.cover.token
+    run.switchSession(pair({ ...portraitA, profile: { fit: 'fill', x: 0.2, y: 0.8, scale: 1.5 } }, 2, couple))
+    const cropStart = run.writes.length
+    page.onSessionRecovered()
+    assert.equal(run.writes.slice(cropStart).some(p => p.cover === null), false)
+    assert.equal(page.data.cover.token, initialToken)
+    assert.equal(page.data.cover.ready, true)
+    assert.equal(run.avatarBatches.length, 1)
+
+    // U1: 换新图保留旧图垫底，bindload 后由减弱动态兜底定时器清理旧图
+    const writeStart = run.writes.length
+    run.switchSession(pair(photoB, 3, couple))
+    page.onSessionRecovered()
+    assert.equal(run.writes.slice(writeStart).some(p => p.cover === null), false, '异步签名期间也不得塌陷')
+    assert.equal(page.data.cover.src, '/r7-a.jpg')
+    await nextTurn()
+    run.requests.at(-1).resolve('/r7-b.jpg')
+    await nextTurn()
+    assert.equal(run.writes.slice(writeStart).some(p => p.cover === null), false)
+    assert.equal(page.data.cover.src, '/r7-b.jpg')
+    assert.equal(page.data.cover.ready, false)
+    assert.equal(page.data.coverOutgoing.src, '/r7-a.jpg')
+    assert.ok(inClass(find(render(page.data), n => inClass(n, 'folio')), 'ready'), '垫底旧图存在时 .folio 保持可见')
+    page.onCoverImage({ type: 'load', currentTarget: { dataset: { token: page.data.cover.token } } })
+    assert.equal(page.data.cover.ready, true)
+    assert.equal(run.fadeTimers.size, 1, 'prefers-reduced-motion 下补齐 200ms 兜底定时器')
+    run.flushFadeTimers()
+    assert.equal(page.data.coverOutgoing, null, '兜底定时器触发后清理旧图')
+    page.onUnload()
+  }
+
+  // P4: 带封面的已绑定空间在 15s 缓存期内切回 0 次 bootstrap；从封面页返回/写版本变更/下拉/过期保留强制刷新
+  {
+    const run = harness('', true)
+    const { page } = run
+    run.reuseSession(true)
+    run.cachedUrls.set(memberA.avatarUrl, '/a.png')
+    run.cachedUrls.set(fileA, '/p4-a.jpg')
+    run.switchSession(pair(photoA, 1))
+    await page.onShow()
+    assert.equal(run.refreshes, 1)
+
+    page.onHide()
+    run.advanceTime(14_999)
+    const tabStart = run.writes.length
+    await page.onShow()
+    assert.equal(run.refreshes, 1, 'P4: 15s 缓存期内切回我们页 0 次 bootstrap')
+    assert.equal(run.writes.slice(tabStart).some(p => p.profileConfirmation === 'checking'), false)
+
+    // 从 /subpages/cover/cover 编辑返回必须强制刷新
+    page.onTapCover()
+    assert.equal(run.navigations.at(-1).url, '/subpages/cover/cover')
+    run.navigations.at(-1).success()
+    page.onHide()
+    run.setServer(pair(photoB, 2))
+    run.cachedUrls.set(fileB, '/p4-b.jpg')
+    await page.onShow()
+    assert.equal(run.refreshes, 2, '从封面编辑页返回触发强制刷新')
+    assert.equal(run.sessionForces.at(-1), true)
+    assert.equal(page.data.cover.src, '/p4-b.jpg')
+
+    // 返回后再切 Tab（仍在 15s 内）恢复 0 次 bootstrap
+    page.onHide()
+    run.advanceTime(5_000)
+    await page.onShow()
+    assert.equal(run.refreshes, 2, '返回校准后再次切 Tab 仍命中 15s 缓存')
+
+    // 封面写版本变化触发强制刷新
+    page.onHide()
+    run.setCoverWriteRevision(1)
+    await page.onShow()
+    assert.equal(run.refreshes, 3, '封面写版本变更跳过缓存')
+
+    // 主动下拉刷新触发强制刷新
+    await page.onPullDownRefresh()
+    assert.equal(run.refreshes, 4, '下拉刷新强制校准')
+    assert.equal(run.pullStops, 1)
+    page.onUnload()
+  }
+  console.log('R7 我们页 U1-U3 / P4-P5 专项通过')
+}
+
 async function verifyAvatarPreviewSingleOpen({ render, find }) {
   const run = harness('', true)
   const { page } = run
@@ -4317,6 +4935,7 @@ async function main() {
   await verifyNicknameDraftAfterOlderSave()
   await verifyProfileEditRetries()
   const profileView = compileProfileView()
+  await verifyProfileCovers(profileView)
   verifySharedViews()
   await verifyPostcardIntent(profileView)
   await verifyPostcardProfileReturn(profileView)
@@ -4362,6 +4981,7 @@ async function main() {
   await verifyDateChangePreview(profileView)
   await verifyTogetherAnniversary(profileView)
   await verifyFreshProfileSessionAndAvatarBatch()
+  await verifyProfileR7Upgrades(profileView)
   console.log('我们页完整专项通过')
 }
 

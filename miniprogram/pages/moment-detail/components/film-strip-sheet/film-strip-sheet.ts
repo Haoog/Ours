@@ -16,7 +16,7 @@ const filmStocks = [
 ] as const
 type FilmStock = typeof filmStocks[number]['key']
 type FilmEffects = { filmStock: FilmStock; grain: boolean }
-type FilmPhoto = { id?: string; fileID?: string; url: string; caption?: string; date?: string }
+type FilmPhoto = { thumbnail?: string; id?: string; fileID?: string; url: string; caption?: string; date?: string; location?: string }
 type Frame = { x: number; y: number; width: number; height: number }
 type Inscription = { title: string; dateLabel: string; location: string; authorLine: string }
 
@@ -64,6 +64,27 @@ function aspectFill(width: number, height: number, frame: Frame): Frame {
 function dateStamp(value: string) {
   const parts = /^(\d{4})[.\/年-](\d{1,2})[.\/月-](\d{1,2})(?:日|$)/.exec(value)
   return parts ? [parts[1].slice(-2), parts[2].padStart(2, '0'), parts[3].padStart(2, '0')].join(' ') : value
+}
+
+const months = 'JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC'.split(' ')
+function selectedDate(photos: FilmPhoto[]) {
+  const dates: string[] = []
+  for (const { date } of photos) {
+    if (typeof date !== 'string') continue
+    const parts = /^(\d{4})[.\/年-](\d{1,2})[.\/月-](\d{1,2})日?$/.exec(date.trim())
+    if (!parts) continue
+    const key = [parts[1], parts[2].padStart(2, '0'), parts[3].padStart(2, '0')].join('-')
+    const day = new Date(key + 'T00:00:00Z')
+    if (Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === key) dates.push(key)
+  }
+  dates.sort()
+  if (!dates.length) return 'OURS FILM'
+  const first = dates[0], last = dates[dates.length - 1]
+  if (first === last) return dateStamp(first)
+  const year = first.slice(0, 4), endYear = last.slice(0, 4)
+  if (year !== endYear) return year + ' — ' + endYear
+  const start = months[Number(first.slice(5, 7)) - 1], end = months[Number(last.slice(5, 7)) - 1]
+  return (start === end ? start : start + ' — ' + end) + ' ' + year
 }
 
 function filmLut(saturation: number, curve: (value: number) => [number, number, number]) {
@@ -165,9 +186,17 @@ function treatPhoto(ctx: Context, frame: Frame, scale: number, { filmStock, grai
   }
 }
 
-function drawFilm(canvas: Canvas, layout: Layout, stock: Stock, photos: (Image | undefined)[], selected: number[], inscription: Inscription, effects: FilmEffects, preview = false) {
+function drawPhoto(ctx: Context, photo: Image | undefined, frame: Frame) {
+  if (!photo) return false
+  const crop = aspectFill(photo.width, photo.height, frame)
+  try {
+    ctx.drawImage(photo, crop.x, crop.y, crop.width, crop.height, frame.x, frame.y, frame.width, frame.height)
+    return true
+  } catch { return false }
+}
+
+function drawFilm(canvas: Canvas, layout: Layout, stock: Stock, selected: number[], inscription: Inscription, effects: FilmEffects, preview: boolean, drawn: boolean[]) {
   const { width, height, cells, label } = formats[layout]
-  let rendered = 0
   const scale = preview ? 0.5 : 1
   if (canvas.width !== width * scale) canvas.width = width * scale
   if (canvas.height !== height * scale) canvas.height = height * scale
@@ -195,23 +224,6 @@ function drawFilm(canvas: Canvas, layout: Layout, stock: Stock, photos: (Image |
       ctx.fillStyle = color
       ctx.fillText(line, x, y)
     }
-    ctx.fillStyle = palette.paper
-    ctx.fillRect(0, 0, width, height)
-    // Decoding skips blank slots. Advance only when a slot actually has a photo.
-    let cursor = 0
-    const drawn = cells.map((frame, index) => {
-      const { x, y, width: w, height: h } = frame
-      const photo = selected[index] >= 0 ? photos[cursor++] : undefined
-      if (photo) {
-        const crop = aspectFill(photo.width, photo.height, frame)
-        try {
-          ctx.drawImage(photo, crop.x, crop.y, crop.width, crop.height, x, y, w, h)
-          rendered++
-          return true
-        } catch { /* Treat a frame the canvas cannot draw as a failed photo. */ }
-      }
-      return false
-    })
     cells.forEach((frame, index) => {
       if (drawn[index]) treatPhoto(ctx, frame, scale, effects)
     })
@@ -268,7 +280,7 @@ function drawFilm(canvas: Canvas, layout: Layout, stock: Stock, photos: (Image |
       ctx.strokeRect(713, 1148, 287, 128)
       ctx.strokeRect(721, 1156, 271, 112)
       ctx.textAlign = 'center'
-      text(date || '400', 856.5, 1197, 36, palette.stamp, 242)
+      text(date === 'OURS FILM' ? '400' : date, 856.5, 1197, date.length > 10 ? 24 : 36, palette.stamp, 242)
       text('OURS FILM', 856.5, 1240, 21, palette.stamp, 242)
       ctx.restore()
     } else {
@@ -288,12 +300,16 @@ function drawFilm(canvas: Canvas, layout: Layout, stock: Stock, photos: (Image |
       }
       ctx.fillStyle = palette.edge
       ctx.fillRect(margin, footer, width - 2 * margin, 1)
-      text(title, margin, footer + 58, 44, palette.ink, width - 2 * margin - 220, serif)
+      const stampWidth = date.length > 10 ? 265 : 195
+      text(title, margin, footer + 58, 44, palette.ink, width - 2 * margin - stampWidth - 25, serif)
       text(byline, margin, footer + 112, 25, palette.muted, width - 2 * margin - 220, serif)
       ctx.textAlign = 'right'
-      text(date || 'OURS FILM', width - margin, footer + 58, 25, palette.stamp, 195)
+      text(date || 'OURS FILM', width - margin, footer + 58, 25, palette.stamp, stampWidth)
     }
-    return rendered
+    return selected.reduce<number[]>((failed, choice, slot) => {
+      if (choice >= 0 && !drawn[slot]) failed.push(slot + 1)
+      return failed
+    }, [])
   } finally { ctx.restore() }
 }
 
@@ -303,11 +319,15 @@ function slotStyles(layout: Layout) {
 }
 
 interface PrintSession {
-  full?: { key: string; filePath: string; failedCount: number }
+  failure?: { revision: number; slots: string; token: number }
+  full?: { key: string; filePath: string; failedCount: number; failedSlots: string }
   previous?: { group: number; selected: number[] }
   cancel: Set<() => void>
   paths: Map<string, Promise<string | undefined>>
-  previewImages: Map<string, { pending: Promise<Image | undefined>; image?: Image }>
+  previewPaths: Map<string, string>
+  largeFiles: Map<string, 'width' | 'height'>
+  reduced: Map<string, string>
+  previewWorkers: Promise<void>[]
   thumbnailUrls: Record<string, string>
   retriedThumbnails: Set<string>
   renderedRevision?: number
@@ -317,6 +337,7 @@ interface PrintSession {
   closed: boolean
   revision: number
 }
+let failureToken = 0
 const sessions = new WeakMap<object, PrintSession>()
 const attached = new WeakMap<object, () => void>()
 
@@ -344,9 +365,11 @@ async function localPhoto(session: PrintSession, photo: FilmPhoto, renew = false
   const source = photo.url
   const fileID = cloudID(photo)
   const info = (src: string) => stage<string>(session, 5000, finish => {
-    wx.getImageInfo({ src, success: ({ path }) => {
+    wx.getImageInfo({ src, success: ({ path, width, height }) => {
       // Bundled assets come back as mini-program-root relative paths.
-      finish(path && !/^(?:\/|[\w-]+:\/\/)/.test(path) ? `/${path}` : path)
+      const local = path && !/^(?:\/|[\w-]+:\/\/)/.test(path) ? '/' + path : path
+      if (local && Math.max(width, height) > 1024) session.largeFiles.set(local, width >= height ? 'width' : 'height')
+      finish(local)
     }, fail: () => finish() })
   })
   const remote = async (url: string) => (await info(url)) || stage<string>(session, 6500, finish => {
@@ -396,9 +419,13 @@ async function imageAtPath(canvas: Canvas, session: PrintSession, path: string |
   return image
 }
 
+function previewPhoto(photo: FilmPhoto): FilmPhoto {
+  return photo.thumbnail && photo.thumbnail !== photo.fileID ? { url: photo.thumbnail } : photo
+}
+
 function photoKey(photo: FilmPhoto) { return cloudID(photo) || photo.url }
 
-async function decodePhoto(canvas: Canvas, session: PrintSession, photo: FilmPhoto) {
+async function decodePhoto(canvas: Canvas, session: PrintSession, photo: FilmPhoto, previewCurrent?: () => boolean) {
   const key = photoKey(photo)
   let pending = session.paths.get(key)
   if (!pending) {
@@ -406,8 +433,26 @@ async function decodePhoto(canvas: Canvas, session: PrintSession, photo: FilmPho
     session.paths.set(key, pending)
   }
   const path = await pending
+  if (previewCurrent && !previewCurrent()) return
+  const axis = path && session.largeFiles.get(path)
+  if (previewCurrent && path && axis && wx.compressImage) {
+    const small = session.reduced.get(path) || await stage<string>(session, 2500, finish => wx.compressImage({
+      src: path, quality: 84, ...(axis === 'width' ? { compressedWidth: 900 } : { compressedHeight: 900 }),
+      success: result => finish(result.tempFilePath), fail: () => finish(),
+    }))
+    if (!previewCurrent()) return
+    if (small && small !== path) {
+      const image = await imageAtPath(canvas, session, small)
+      if (image) {
+        session.reduced.set(path, small)
+        return image
+      }
+      session.reduced.delete(path)
+      if (!previewCurrent()) return
+    }
+  }
   let image = await imageAtPath(canvas, session, path)
-  if (image || session.closed) return image
+  if (image || session.closed || (previewCurrent && !previewCurrent())) return image
   if (path && cloudID(photo)) {
     let renewed = session.paths.get(key)
     if (!renewed || renewed === pending) {
@@ -455,6 +500,7 @@ Component({
     photos: { type: Array, value: [] as FilmPhoto[] },
     title: String,
     dateLabel: String,
+    fixedDate: Boolean,
     location: String,
     authorLine: String,
   },
@@ -464,7 +510,7 @@ Component({
     activeSlot: -1, slots: slotStyles('duo'), trayIndex: 0, canUndo: false, filmError: '',
     candidates: [] as FilmPhoto[], selected: [] as number[], selectedCount: 0, group: 0,
     tray: [] as { index: number; url: string; label: string; order: number; mark: string }[],
-    busy: false, previewing: false, loading: false, failedCount: 0, canvasError: false,
+    busy: false, previewing: false, loading: false, failedCount: 0, failedSlots: '', failureToken: 0, canvasError: false,
   },
   observers: {
     'visible, photos, initialIndex': function (visible: boolean) {
@@ -472,7 +518,7 @@ Component({
       if (visible) this.startPrint()
       else this.stopPrint()
     },
-    'title, dateLabel, location, authorLine': function () {
+    'title, dateLabel, fixedDate, location, authorLine': function () {
       if (sessions.get(this)?.previewStarted) void this.paintPreview()
     },
   },
@@ -504,14 +550,15 @@ Component({
       const { label, cells } = formats[layout]
       const capacity = cells.length
       const selected = candidates.map((_, index) => (trayIndex + index) % candidates.length).slice(0, capacity)
-      const session: PrintSession = { closed: false, cancel: new Set(), paths: new Map(), previewImages: new Map(), thumbnailUrls: {},
+      const session: PrintSession = { closed: false, cancel: new Set(), paths: new Map(), previewPaths: new Map(), previewWorkers: [],
+        largeFiles: new Map(), reduced: new Map(), thumbnailUrls: {},
         retriedThumbnails: new Set(), previewStarted: false, readySent: false, revision: 0 }
       sessions.set(this, session)
       this.setData({ opened: true, candidates, selected, selectedCount: selected.length, trayIndex, slots: slotStyles(layout), activeSlot: -1, canUndo: false, filmError: '', tray: this.makeTray(selected, candidates), layout, layoutLabel: label, capacity,
-        stock: 'darkroom', filmStock: 'original', grain: false, group: 0, busy: false, previewing: false, loading: true, failedCount: 0, canvasError: false }, () => {
+        stock: 'darkroom', filmStock: 'original', grain: false, group: 0, busy: false, previewing: false, loading: true, failedCount: 0, failedSlots: '', failureToken: 0, canvasError: false }, () => {
         if (!session.closed) this.beginPreview()
       })
-      const cloudIds = [...new Set(candidates.map(photo => photo.url).filter(url => url.startsWith('cloud://')))]
+      const cloudIds = [...new Set(candidates.map(photo => previewPhoto(photo).url).filter(url => url.startsWith('cloud://')))]
       if (cloudIds.length) void resolveCloudUrls(cloudIds).then(urls => {
         if (session.closed) return
         session.thumbnailUrls = { ...urls, ...session.thumbnailUrls }
@@ -582,8 +629,9 @@ Component({
       const session = sessions.get(this)
       return (candidates ?? this.data.candidates).map((photo, index) => {
         const order = selected.indexOf(index) + 1
-        const local = session?.previewImages.get(photoKey(photo))?.image?.src
-        const url = local || session?.thumbnailUrls[cloudID(photo)] || photo.url
+        const local = session?.previewPaths.get(photoKey(photo))
+        const preview = previewPhoto(photo)
+        const url = local || session?.thumbnailUrls[cloudID(preview)] || preview.url
         return { index, url, order, mark: orderMarks[order], label: photo.caption?.trim() || `照片 ${index + 1}` }
       })
     },
@@ -592,15 +640,14 @@ Component({
       const session = sessions.get(this)
       const photo = this.data.candidates[Number(index)]
       if (!session || !photo || !src || this.data.tray[Number(index)]?.url !== src) return
-      const fileID = cloudID(photo)
+      const fileID = cloudID(previewPhoto(photo)) || cloudID(photo)
       if (!fileID || session.retriedThumbnails.has(fileID)) return
       session.retriedThumbnails.add(fileID)
       invalidateCachedUrl(fileID)
       const url = await stage<string>(session, 4000, finish => { void resolveCloudUrl(fileID).then(finish, () => finish()) })
       if (!session.closed && url && url !== src && this.data.tray[Number(index)]?.url === src) {
         session.thumbnailUrls[fileID] = url
-        const entry = session.previewImages.get(photoKey(photo))
-        if (entry?.image?.src === src) session.previewImages.delete(photoKey(photo))
+        if (session.previewPaths.get(photoKey(photo)) === src) session.previewPaths.delete(photoKey(photo))
         this.setData({ tray: this.makeTray(this.data.selected) })
       }
     },
@@ -672,7 +719,12 @@ Component({
     selectedPhotos() { return this.data.selected.filter(index => index >= 0).map(index => this.data.candidates[index]) },
     inscription(photos: FilmPhoto[]): Inscription {
       const { title, dateLabel, location, authorLine } = this.properties
-      return { title, dateLabel: dateLabel.trim() || photos.find(photo => photo.date?.trim())?.date || '', location, authorLine }
+      const { candidates } = this.data
+      const dynamic = !this.properties.fixedDate && candidates.some(photo => photo.date !== undefined)
+      const places = new Set(photos.map(photo => typeof photo.location === 'string' ? photo.location.trim() : ''))
+      const usePlaces = photos.some(photo => photo.location !== undefined) || candidates.some(photo => photo.location !== undefined)
+      return { title, dateLabel: dynamic ? selectedDate(photos) : dateLabel.trim() || 'OURS FILM',
+        location: usePlaces ? (places.size === 1 ? [...places][0] : '') : location, authorLine }
     },
     async queryCanvas(session: PrintSession, id: string) {
       for (let attempt = 0; attempt < 3 && !session.closed; attempt++) {
@@ -688,40 +740,55 @@ Component({
       const session = sessions.get(this)
       if (!session) return
       session.full = undefined
-      if (this.data.filmError) this.setData({ filmError: '' })
+      session.failure = undefined
+      if (this.data.filmError || this.data.failedSlots) this.setData({ filmError: '', failedSlots: '', failureToken: 0 })
       const revision = ++session.revision
       const current = () => !session.closed && session.revision === revision
       const { layout, stock, filmStock, grain } = this.data
       const photos = this.selectedPhotos()
       const art = this.inscription(photos)
-      if (photos.some(photo => !session.previewImages.get(photoKey(photo))?.image)) {
-        this.setData({ loading: true, failedCount: 0 })
-      }
+      this.setData({ loading: true, failedCount: 0 })
+      session.previewPaths.clear()
       try {
         const canvas = await (session.previewNode ??= this.queryCanvas(session, '#film-preview'))
         if (!current()) return
         if (!canvas) throw new Error('无法加载预览画布')
-        const keys = photos.map(photoKey)
-        for (const key of session.previewImages.keys()) {
-          if (!keys.includes(key)) session.previewImages.delete(key)
-        }
-        const images = keys.map(key => session.previewImages.get(key)?.image)
-        let rendered = drawFilm(canvas, layout, stock, images, this.data.selected, art, { filmStock, grain }, true)
+        const { width, height, cells } = formats[layout]
+        const selected = this.data.selected.slice()
+        const slots = cells.map((_, i) => i).filter(i => selected[i] >= 0)
+        const drawn = cells.map(() => false)
+        if (canvas.width !== width / 2) canvas.width = width / 2
+        if (canvas.height !== height / 2) canvas.height = height / 2
+        const ctx = canvas.getContext('2d')
+        ctx.fillStyle = stocks[stock].paper
+        ctx.fillRect(0, 0, canvas.width, canvas.height)
         this.notifyReady(session)
-        await Promise.all(photos.map(async (photo, index) => {
-          if (images[index]) return
-          const key = keys[index]
-          let entry = session.previewImages.get(key)
-          if (!entry) {
-            entry = { pending: decodePhoto(canvas, session, photo) }
-            session.previewImages.set(key, entry)
-          }
-          images[index] = entry.image = await entry.pending
-          if (current() && images[index]) rendered = drawFilm(canvas, layout, stock, images, this.data.selected, art, { filmStock, grain }, true)
-        }))
+        // Workers carry no decoded images across frames. Repaints share both lanes,
+        // so switching stock or group cannot start nine more decodes behind the old ones.
+        let cursor = 0
+        const paintSlot = async (slot: number) => {
+          const photo = this.data.candidates[selected[slot]]
+          const small = previewPhoto(photo)
+          let image = await decodePhoto(canvas, session, small, current)
+          if (!image && small !== photo && current()) image = await decodePhoto(canvas, session, photo, current)
+          if (!current() || !image) return
+          ctx.save()
+          try {
+            ctx.scale(.5, .5)
+            drawn[slot] = drawPhoto(ctx, image, cells[slot])
+            if (drawn[slot]) session.previewPaths.set(photoKey(photo), image.src)
+          } finally { ctx.restore() }
+        }
+        const worker = async () => {
+          while (current() && cursor < slots.length) await paintSlot(slots[cursor++])
+        }
+        const workers = [0, 1].map(index => (session.previewWorkers[index] ?? Promise.resolve()).then(worker))
+        session.previewWorkers = workers.map(work => work.catch(() => {}))
+        await Promise.all(workers)
         if (current()) {
+          const failed = drawFilm(canvas, layout, stock, selected, art, { filmStock, grain }, true, drawn)
           session.renderedRevision = revision
-          this.setData({ failedCount: photos.length - rendered, tray: this.makeTray(this.data.selected) })
+          this.setData({ failedCount: failed.length, failedSlots: failed.join('、'), tray: this.makeTray(this.data.selected) })
         }
       } catch (error) {
         if (current()) {
@@ -740,23 +807,33 @@ Component({
       const session = sessions.get(this)
       if (!session || this.data.busy || this.data.loading) return
       session.previewNode = undefined
-      session.previewImages.clear()
       this.setData({ canvasError: false, loading: true }, () => { if (!session.closed) void this.paintPreview() })
     },
     onRetryPhotos() {
       const session = sessions.get(this)
       if (!session || this.data.busy || this.data.loading) return
-      for (const photo of this.selectedPhotos()) {
+      for (const number of this.data.failedSlots.split('、')) {
+        const photo = this.data.candidates[this.data.selected[Number(number) - 1]]
+        if (!photo) continue
         const key = photoKey(photo)
         session.paths.delete(key)
-        session.previewImages.delete(key)
+        session.paths.delete(photoKey(previewPhoto(photo)))
+        session.previewPaths.delete(key)
       }
       void this.paintPreview()
     },
     async onPreviewLarge() {
       const session = sessions.get(this)
       const { busy, previewing, loading, canvasError } = this.data
-      if (!session || busy || previewing || loading || canvasError || session.renderedRevision !== session.revision) return
+      if (!session || busy || previewing || loading || canvasError || this.data.selectedCount - this.data.failedCount < 2 || session.renderedRevision !== session.revision) return
+      if (this.data.failedCount) {
+        if (!this.data.failureToken) return this.onRetryPhotos()
+        // A thumbnail can be healthy even when its original failed. Retry the actual print.
+        for (const slot of this.data.failedSlots.split('、')) {
+          const photo = this.data.candidates[this.data.selected[Number(slot) - 1]]
+          if (photo) session.paths.delete(photoKey(photo))
+        }
+      }
       const revision = session.revision
       const current = () => !session.closed && session.revision === revision
       this.setData({ previewing: true })
@@ -788,46 +865,77 @@ Component({
       if (!filePath) throw new Error(filePath === undefined ? '生成胶片超时，请重试' : '生成胶片失败，请重试')
       return filePath
     },
-    async fullPrint(session: PrintSession) {
+    async fullPrint(session: PrintSession, approvedSlots = '') {
       const revision = session.revision
       const current = () => !session.closed && revision === session.revision
       const photos = this.selectedPhotos()
       const { layout, stock, filmStock, grain } = this.data
       const art = this.inscription(photos)
       const key = JSON.stringify([layout, stock, filmStock, grain, this.data.selected, photos.map(photoKey), art])
-      if (session.full?.key === key) return session.full
+      if (session.full?.key === key && (!session.full.failedCount ||
+          (approvedSlots && session.full.failedSlots === approvedSlots))) return session.full
       const canvas = await this.queryCanvas(session, '#film-print')
       if (!current()) return
       if (!canvas) throw new Error('冲印画布暂不可用，请重试')
-      const images = await Promise.all(photos.map(photo => decodePhoto(canvas, session, photo)))
-      if (!current()) return
-      let rendered: number
+      // Paint in pairs so at most two full-resolution sources are retained at a time.
+      const { width, height, cells } = formats[layout]
+      if (canvas.width !== width) canvas.width = width
+      if (canvas.height !== height) canvas.height = height
+      const ctx = canvas.getContext('2d')
+      ctx.fillStyle = stocks[stock].paper
+      ctx.fillRect(0, 0, width, height)
+      const selected = this.data.selected
+      const drawn = cells.map(() => false)
+      const slots = cells.map((_, i) => i).filter(i => selected[i] >= 0)
+      for (let i = 0; i < slots.length; i += 2) {
+        const batch = slots.slice(i, i + 2)
+        const images = await Promise.all(batch.map(slot => decodePhoto(canvas, session, this.data.candidates[selected[slot]])))
+        if (!current()) return
+        batch.forEach((slot, j) => { drawn[slot] = drawPhoto(ctx, images[j], cells[slot]) })
+        images.length = 0
+      }
+      let failed: number[]
       try {
-        rendered = drawFilm(canvas, layout, stock, images, this.data.selected, art, { filmStock, grain })
+        failed = drawFilm(canvas, layout, stock, selected, art, { filmStock, grain }, false, drawn)
       } catch (error) {
         if (current() && error instanceof Error && error.message === unsupportedSilver) {
           this.setData({ filmError: unsupportedSilver })
         }
         throw error
       }
-      const failedCount = photos.length - rendered
-      this.setData({ failedCount })
-      if (rendered < 2) {
+      const failedCount = failed.length
+      const failedSlots = failed.join('、')
+      const blocked = failedCount > 0 && (failedSlots !== approvedSlots || photos.length - failedCount < 2)
+      session.failure = blocked ? { revision, slots: failedSlots, token: ++failureToken } : undefined
+      this.setData({ failedCount, failedSlots, failureToken: session.failure?.token ?? 0 })
+      if (photos.length - failedCount < 2) {
         wx.showToast({ title: '至少需要两张照片加载成功', icon: 'none' })
+        return
+      }
+      if (blocked) {
+        wx.showToast({ title: '第 ' + failedSlots + ' 格未冲印成功，请重试或确认保留空格', icon: 'none' })
         return
       }
       const filePath = await this.exportPng(session, canvas)
       if (!current()) return
-      return session.full = { key, filePath, failedCount }
+      return session.full = { key, filePath, failedCount, failedSlots }
     },
-    async onSave() {
+    onSave() { return this.savePrint() },
+    onSaveWithBlanks(event: WechatMiniprogram.BaseEvent) {
       const session = sessions.get(this)
-      if (!session || this.data.busy || this.data.previewing || this.data.selectedCount < 2) return
+      const failure = session?.failure
+      if (!session || !failure || failure.revision !== session.revision ||
+          failure.token !== Number(event.currentTarget.dataset.token) || this.data.selectedCount - this.data.failedCount < 2) return
+      return this.savePrint(failure.slots)
+    },
+    async savePrint(approvedSlots = '') {
+      const session = sessions.get(this)
+      if (!session || this.data.busy || this.data.previewing || this.data.selectedCount - this.data.failedCount < 2) return
       if (this.data.filmError) return wx.showToast({ title: this.data.filmError, icon: 'none' })
       this.beginPreview()
       this.setData({ busy: true })
       try {
-        const resultFile = await this.fullPrint(session)
+        const resultFile = await this.fullPrint(session, approvedSlots)
         if (!resultFile || session.closed) return
         const { filePath, failedCount } = resultFile
         const save = () => stage<{ ok: true } | { ok: false; error: unknown }>(session, 12_000, finish => {

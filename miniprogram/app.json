@@ -2,8 +2,7 @@
   "pages": [
     "pages/home/home",
     "pages/moments/moments",
-    "pages/profile/profile",
-    "pages/setup/setup"
+    "pages/profile/profile"
   ],
   "window": {
     "backgroundTextStyle": "dark",
@@ -53,6 +52,11 @@
       "pages": ["compose"]
     },
     {
+      "root": "pages/setup",
+      "name": "setup",
+      "pages": ["setup"]
+    },
+    {
       "root": "pages/bind",
       "name": "bind",
       "pages": ["bind"]
@@ -98,6 +102,11 @@
       "pages": ["backup"]
     },
     {
+      "root": "subpages/cover",
+      "name": "cover",
+      "pages": ["cover"]
+    },
+    {
       "root": "cos-trial",
       "pages": ["trial"],
       "independent": true
@@ -106,7 +115,7 @@
   "preloadRule": {
     "pages/home/home": {
       "network": "all",
-      "packages": ["moment-detail", "compose", "anniversaries", "wishes", "curated", "picks"]
+      "packages": ["moment-detail", "compose"]
     },
     "pages/moments/moments": {
       "network": "all",

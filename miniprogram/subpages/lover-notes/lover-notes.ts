@@ -313,6 +313,7 @@ Page({
     if (!item) return
     tapLight()
     this.sheetVersion = this.model.version
+    this.copyRevision++
     this.setData({ menuId: item.id, menuCard: this.toCard(item), sheetError: '', conflict: false, conflictNeedsRead: false })
   },
   closeMenu() {
@@ -328,7 +329,14 @@ Page({
     const item = this.data.menuCard
     if (!item || !this.canAct()) return
     tapLight()
-    wx.setClipboardData({ data: item.value, fail: () => wx.showToast({ title: '暂时复制不了，请重试', icon: 'none' }) })
+    const revision = ++this.copyRevision
+    const version = this.sheetVersion
+    const current = () => revision === this.copyRevision && this.data.menuId === item.id &&
+      this.sheetVersion === version && this.canAct()
+    wx.setClipboardData({ data: item.value,
+      success: () => { if (current()) this.closeMenu() },
+      fail: () => { if (current()) wx.showToast({ title: '暂时复制不了，请重试', icon: 'none' }) },
+    })
   },
   togglePin() {
     const item = this.data.menuCard

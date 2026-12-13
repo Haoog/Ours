@@ -20,6 +20,8 @@ export interface Entry {
   hasPhoto?: boolean
   mediaLabel?: string
   unavailable?: boolean
+  mood?: Moment['mood']
+  voices?: Moment['voices']
   location?: Pick<NonNullable<Moment['location']>, 'name' | 'address'>
 }
 export interface Book { id: string; title: string; version: number; items: Entry[] }

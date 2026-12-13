@@ -1,5 +1,5 @@
-import { MapPlace } from '../../services/types'
-import { getMapTheme, ThemeId } from '../../services/theme'
+import { MapPlace } from '../../../../services/types'
+import { getMapTheme, ThemeId } from '../../../../services/theme'
 
 declare global {
   namespace WechatMiniprogram {
@@ -19,11 +19,18 @@ type MarkerState = {
   indices: Map<string, number>
   selectedIndex: number
   colors: ReturnType<typeof getMapTheme>
+  signature: string
 }
 
 const markerStates = new WeakMap<object, MarkerState>()
 const mapContexts = new WeakMap<object, WechatMiniprogram.MapContext>()
 const clusteredMaps = new WeakSet<object>()
+
+function markerSignature(places: (MapPlace & { chipAddress?: string })[], themeId: ThemeId): string {
+  return `${themeId}|${places.map(place =>
+    `${place.id}:${place.latitude}:${place.longitude}:${place.name}:${place.momentCount}:${place.chipAddress ?? place.address ?? ''}`
+  ).join('\n')}`
+}
 
 function calloutStyle(selected: boolean, colors: MarkerState['colors']) {
   return {
@@ -67,9 +74,27 @@ Component({
   observers: {
     'places, themeId'(places: (MapPlace & { chipAddress?: string })[], themeId: ThemeId) {
       const previous = markerStates.get(this)
+      const signature = markerSignature(places, themeId)
+      if (previous && previous.signature === signature && this.data.markers.length === places.length) {
+        const nextIndex = previous.indices.get(this.properties.selectedId) ?? 0
+        if (nextIndex !== previous.selectedIndex) {
+          const selected = this.data.markers[nextIndex]
+          if (selected) {
+            const patch: Record<string, unknown> = { latitude: selected.latitude, longitude: selected.longitude }
+            for (const position of [previous.selectedIndex, nextIndex]) {
+              for (const [key, value] of Object.entries(calloutStyle(position === nextIndex, previous.colors))) {
+                patch[`markers[${position}].callout.${key}`] = value
+              }
+            }
+            previous.selectedIndex = nextIndex
+            this.setData(patch)
+          }
+        }
+        return
+      }
       const state: MarkerState = {
         nextId: previous?.nextId ?? 1,
-        ids: new Map(), indices: new Map(), selectedIndex: 0, colors: getMapTheme(themeId),
+        ids: new Map(), indices: new Map(), selectedIndex: 0, colors: getMapTheme(themeId), signature,
       }
       const nameCounts = new Map<string, number>()
       for (const [index, { id, name }] of places.entries()) {
